@@ -29,6 +29,65 @@ namespace adaptor {
 namespace deep_ep {
 
 constexpr uint32_t kMxBlockSize = 32;
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+// Workspace size constant (mirrors zbal_kernel_fused_deep_moe_host.cpp)
+static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
+
+static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
+                                                     int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
+                                                     int64_t maxOutputSize, uint32_t aicNum)
+{
+    uint32_t M = static_cast<uint32_t>(bs);
+    uint32_t K = static_cast<uint32_t>(h);
+    uint32_t N = static_cast<uint32_t>(ffnDim);
+    uint32_t EP = static_cast<uint32_t>(epRankSize);
+    uint32_t expertPerRank = static_cast<uint32_t>(numLocalExperts);
+    uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
+    uint32_t topKU = static_cast<uint32_t>(topK);
+    uint32_t n2 = K;
+    uint32_t k2 = N / 2;
+
+    auto ceilUp = [](size_t x, size_t y) { return (x + y - 1) / y * y; };
+    size_t expandedRowIdxSize = ceilUp(static_cast<size_t>((M + 255) / 256 * 256) * topKU * sizeof(int32_t), 512);
+    size_t moeExpertTokenCountSize = ceilUp(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t), 512);
+    size_t cumsumMMSize = ceilUp(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t), 512);
+    uint32_t numPerCore = ((EP * expertPerRank + 127) / 128) * 128;
+    size_t tokenPerExpertSize = ceilUp(static_cast<size_t>(EP) * numPerCore * sizeof(int32_t), 512);
+    size_t perTokenScale1Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
+    size_t perTokenScale2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
+    size_t ptrCSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * N * sizeof(int16_t), 512);
+    size_t ptrC2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * n2 * sizeof(int16_t), 512);
+    size_t ptrASize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int8_t), 512);
+    size_t permutedStride = ceilUp(static_cast<size_t>(k2) * sizeof(int8_t), 512);
+    size_t ptrPermutedTokenSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * permutedStride, 512);
+    size_t sumBeforeRankSize = ceilUp(static_cast<size_t>(EP) * sizeof(int32_t) * 16, 512);
+    size_t softFlagBaseSize = ceilUp(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16, 512);
+
+    // Moe local workspace: quantized tokens + per-token dynamic quant scales.
+    // These replace the old exchange-window offsets in the original HCCL version.
+    size_t moeExpandedXSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * (K + 512), 512);
+    size_t moePerTokenScaleSizeW = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
+    // Combine local workspace: dequantized output (replaces offsetD in exchange window).
+    size_t ptrCombineOutputSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int16_t), 512);
+
+    size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
+                          perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
+                          ptrPermutedTokenSize + sumBeforeRankSize + softFlagBaseSize + moeExpandedXSize +
+                          moePerTokenScaleSizeW + ptrCombineOutputSize;
+
+    size_t initRoutingWorkspace =
+        static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
+        static_cast<size_t>(aicNum * 2) * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
+
+    // MOE scratch must NOT overlap with the coc region because the migrated zbal
+    // version places moe output buffers inside the coc workspace.  In the original
+    // HCCL version these outputs lived in the HCCL exchange window, so max() was
+    // safe.  Here we allocate initRouting scratch immediately after coc.
+    return kDfcSystemNeedWorkspace + cocWorkspace + initRoutingWorkspace;
+}
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
+
 #if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
 // Workspace size constants (mirrors zbal_kernel_fused_deep_moe_host.cpp)
 static constexpr uint32_t kSystemNeedWorkspace = 16 * 1024 * 1024;
@@ -892,6 +951,66 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::fused_deep_moe(
     return {output, share_output, expert_token_nums};
 }
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
+
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
+    const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
+    const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
+    int64_t num_experts, int64_t quant_mode) const
+{
+    auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
+    int64_t flags = 0;
+
+    int64_t bs = x.size(0);
+    int64_t h = x.size(1);
+    int64_t ep_rank_size = static_cast<int64_t>(num_ranks);
+    int64_t num_local_experts = num_experts / ep_rank_size;
+    int64_t topk = expert_ids.size(1);
+
+    at::Tensor output = at::empty({bs, h}, x.options());
+    at::Tensor expert_token_nums = at::empty({num_local_experts}, at::TensorOptions().dtype(torch::kInt32).device(x.device()));
+
+    uint32_t aic_num = 0;
+    auto aic_ret = aclrtGetResInCurrentThread(static_cast<aclrtDevResLimitType>(ACL_RT_DEV_RES_CUBE_CORE), &aic_num);
+    if (aic_ret != 0 || aic_num == 0) {
+        aic_num = 40;
+    }
+    int64_t ffn_dim = weight1.size(2);
+    int64_t ws_bytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
+        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num));
+    at::Tensor workspace = at::empty({ws_bytes}, at::dtype(at::kChar).device(x.device()));
+
+    auto x_info = transfer_tensor_info(x);
+    auto weight1_info = transfer_tensor_info(weight1);
+    auto weight2_info = transfer_tensor_info(weight2);
+    auto expert_ids_info = transfer_tensor_info(expert_ids);
+    auto scale1_info = transfer_tensor_info(scale1);
+    auto scale2_info = transfer_tensor_info(scale2);
+    auto expert_scales_info = transfer_tensor_info(expert_scales);
+    auto output_info = transfer_tensor_info(output);
+    auto expert_token_nums_info = transfer_tensor_info(expert_token_nums);
+    auto workspace_info = transfer_tensor_info(workspace);
+
+    bool is_weight_nz = true;
+    bool is_transpose_b = false;
+
+    std::function<int()> acl_call_dispatch_ffn_combine;
+    acl_call_dispatch_ffn_combine = [this, x_info, weight1_info, weight2_info, expert_ids_info, scale1_info, scale2_info,
+                                     expert_scales_info, output_info, expert_token_nums_info, workspace_info,
+                                     max_output_size, num_experts, quant_mode, is_transpose_b, is_weight_nz,
+                                     acl_stream, flags]() mutable -> int {
+        return zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
+                                         &scale2_info, &expert_scales_info, &output_info, &expert_token_nums_info,
+                                         &workspace_info, max_output_size, num_experts, quant_mode,
+                                         static_cast<int64_t>(is_transpose_b), static_cast<int64_t>(is_weight_nz),
+                                         this->comm_, acl_stream, flags);
+    };
+
+    at_npu::native::OpCommand::RunOpApiV2("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine);
+
+    return {output, expert_token_nums, workspace};
+}
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 } // namespace deep_ep
 } // namespace adaptor
 } // namespace zbal

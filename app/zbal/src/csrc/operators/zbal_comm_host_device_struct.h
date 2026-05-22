@@ -75,6 +75,16 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_WAIT_STAT,
     ZBAL_PROF_GM_2_UB,
     ZBAL_PROF_UB_2_GM,
+
+    ZBAL_PROF_DFC_KERNEL_ALL,
+    ZBAL_PROF_DFC_INIT_ROUTING,
+    ZBAL_PROF_DFC_PUBLISH_META,
+    ZBAL_PROF_DFC_CROSS_RANK_SYNC,
+    ZBAL_PROF_DFC_DISPATCH,
+    ZBAL_PROF_DFC_SWIGLU,
+    ZBAL_PROF_DFC_COMBINE,
+    ZBAL_PROF_DFC_COMBINE_DONE,
+
     ZBAL_PROF_BUTT,
 };
 
@@ -110,6 +120,11 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"EXCHANGE_ADDR", true},    {"WAIT_FLAG", true},
     {"WRITE_STAT", true},       {"WAIT_STAT", true},
     {"GM_2_UB", false},         {"UB_2_GM", false},
+
+    {"DFC_KERNEL_ALL", true},    {"DFC_INIT_ROUTING", false},
+    {"DFC_PUBLISH_META", false}, {"DFC_CROSS_RANK_SYNC", false},
+    {"DFC_DISPATCH", false},     {"DFC_SWIGLU", false},
+    {"DFC_COMBINE", false},      {"DFC_COMBINE_DONE", false},
 };
 
 struct RankCoreMapping {

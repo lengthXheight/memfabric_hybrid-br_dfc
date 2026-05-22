@@ -44,6 +44,9 @@
 #include "zbal_pytorch_util.h"
 
 constexpr int ZBAL_DMA_NUM2 = 2;
+#ifndef ACL_IPC_HANDLE_SIZE
+#define ACL_IPC_HANDLE_SIZE 64
+#endif
 
 std::string format_size(uint64_t size)
 {

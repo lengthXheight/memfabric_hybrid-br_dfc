@@ -719,6 +719,7 @@ class Buffer:
 
         Returns:
             output: combined output tokens, shape [bs, h], same dtype as x.
+            share_output: shared expert output (None if no shared experts).
             expert_token_nums: token count per local expert, shape [moeExpertNumPerRank], dtype int64.
         """
         # C++ pybind signature order:
@@ -761,5 +762,74 @@ class Buffer:
             global_bs,
             share_gmm1_h_len,
             is_tensor_list,
+        )
+        return output, expert_token_nums
+
+    def dispatch_ffn_combine(
+            self,
+            x: torch.Tensor,
+            topk_idx: torch.Tensor,
+            weight1: torch.Tensor,
+            scale1: torch.Tensor,
+            weight2: torch.Tensor,
+            scale2: torch.Tensor,
+            topk_weights: torch.Tensor,
+            max_output_size: int,
+            num_experts: int,
+            quant_mode: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
+
+        Performs: x → INT8 quant → dispatch metadata exchange → GMM1 → dequant → SwiGLU →
+                  INT8 quant → GMM2 → dequant → combine → output
+
+        Arguments:
+            x: input tokens, shape [bs, h], dtype bfloat16 or float16.
+            topk_idx: top-K expert IDs, shape [bs, topK], dtype int64.
+            weight1: GMM1 weight, shape [numLocalExperts, h, ffn_dim] (INT8).
+            scale1: GMM1 weight scale, shape [numLocalExperts, ffn_dim].
+                Accepts float32 (auto bit-cast to int64) or int64 (kernel native).
+            weight2: GMM2 weight, shape [numLocalExperts, ffn_dim // 2, h] (INT8).
+            scale2: GMM2 weight scale, shape [numLocalExperts, h].
+                Accepts float32 (auto bit-cast to int64) or int64 (kernel native).
+            topk_weights: per-token expert weights, shape [bs, topK], dtype float.
+            max_output_size: reserved max number of output tokens per rank.
+            num_experts: total number of MoE experts.
+            quant_mode: quantization mode (default 1 = INT8).
+
+        Returns:
+            output: combined output tokens, shape [bs, h], same dtype as x.
+            expert_token_nums: token count per local expert, shape [num_experts // group_size], dtype int32.
+        """
+        topk_idx = topk_idx.int()
+
+        # The NPU kernel expects int64-packed scales (bit-cast from float32).
+        # Convert transparently if the caller supplies float scales.
+        def _pack_scale(scale):
+            if scale.dtype == torch.int64:
+                return scale
+            if scale.dtype != torch.float32:
+                scale = scale.float()
+            import numpy as np
+            packed = torch.from_numpy(
+                np.frombuffer(scale.cpu().numpy().tobytes(), dtype=np.int32).astype(np.int64)
+            ).to(scale.device)
+            return packed
+
+        scale1 = _pack_scale(scale1)
+        scale2 = _pack_scale(scale2)
+
+        output, expert_token_nums, _ = self.runtime.dispatch_ffn_combine(
+            x,
+            topk_idx,
+            weight1,
+            scale1,
+            weight2,
+            scale2,
+            topk_weights,
+            max_output_size,
+            num_experts,
+            quant_mode,
         )
         return output, expert_token_nums

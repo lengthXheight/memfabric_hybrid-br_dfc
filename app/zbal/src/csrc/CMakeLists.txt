@@ -43,6 +43,10 @@ if(ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
     include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/host/fused_deep_moe)
 endif()
 
+if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
+    include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/host/dispatch_ffn_combine)
+endif()
+
 # python setup need disable those settings
 option(DISABLE_ADAPTOR_COMPILE "Disable the adapter module" OFF)
 option(DISABLE_ALLOCATOR_COMPILE "Disable the allocator module" OFF)
@@ -91,6 +95,11 @@ if(ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
     file(GLOB FUSED_DEEP_MOE_HOST_SRCS
         ${ZBAL_SRC_DIR}/csrc/operators/npu/host/fused_deep_moe/*.cpp)
     list(APPEND OPERATORS_SRC ${FUSED_DEEP_MOE_HOST_SRCS})
+endif()
+if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
+    file(GLOB DISPATCH_FFN_COMBINE_HOST_SRCS
+        ${ZBAL_SRC_DIR}/csrc/operators/npu/host/dispatch_ffn_combine/*.cpp)
+    list(APPEND OPERATORS_SRC ${DISPATCH_FFN_COMBINE_HOST_SRCS})
 endif()
 message(STATUS "app/zbal: [ut] operators_objects: including npu backend")
 add_library(operators_objects OBJECT ${OPERATORS_SRC})

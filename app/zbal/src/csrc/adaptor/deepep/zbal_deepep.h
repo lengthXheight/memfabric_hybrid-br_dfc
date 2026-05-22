@@ -94,6 +94,13 @@ public:
         int64_t quant_mode, int64_t global_bs, int64_t share_gmm1_h_len, bool is_tensor_list);
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
 
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    std::tuple<at::Tensor, at::Tensor, at::Tensor> dispatch_ffn_combine(
+        const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
+        const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
+        int64_t num_experts, int64_t quant_mode) const;
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
 private:
     int device_id;
     int rank, rdma_rank, nvl_rank;

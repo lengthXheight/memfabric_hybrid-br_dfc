@@ -174,6 +174,37 @@ public:
         return Z_OK;
     }
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
+
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                               const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                               const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                               const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                               const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                               int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
+                               bool isWeightNz, aclrtStream stream, int64_t flags) noexcept override
+    {
+        (void)x;
+        (void)weight1;
+        (void)weight2;
+        (void)expertIds;
+        (void)scale1;
+        (void)scale2;
+        (void)probs;
+        (void)output;
+        (void)expertTokenNums;
+        (void)workspace;
+        (void)maxOutputSize;
+        (void)numExperts;
+        (void)quantMode;
+        (void)isTransposeB;
+        (void)isWeightNz;
+        (void)stream;
+        (void)flags;
+
+        return Z_OK;
+    }
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 };
 } // namespace operators
 } // namespace zbal

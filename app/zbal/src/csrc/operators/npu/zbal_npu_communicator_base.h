@@ -95,6 +95,16 @@ public:
                          int64_t shareGmm1HLen, bool isTensorList, aclrtStream stream, int64_t flags) noexcept;
 #endif
 
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                               const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                               const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                               const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                               const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                               int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
+                               bool isWeightNz, aclrtStream stream, int64_t flags) noexcept;
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
 protected:
     struct GatherParams {
         const void *sendBuff;

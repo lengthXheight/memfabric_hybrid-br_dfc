@@ -19,26 +19,29 @@ logger = logging.getLogger(__name__)
 def register_zbal(local_rank, rank, world_size, ip, port):
     from zbal import zbal_init, zbal_set_logger_level
 
-    local_mem_size = 50 * 1024 * 1024 * 1024
-    local_meta_size = 2048
+    # Keep the original 10 GB default (same as perf_fused_deep_moe.py) for
+    # compatibility, but allow overriding via ZBAL_LOCAL_MEM_SIZE (bytes) or
+    # ZBAL_LOCAL_MEM_SIZE_MB when memory-constrained test environments fail
+    # to allocate the slice.
+    local_mem_size_mb = int(os.getenv("ZBAL_LOCAL_MEM_SIZE_MB", "10240"))
+    local_mem_size = int(os.getenv("ZBAL_LOCAL_MEM_SIZE", str(local_mem_size_mb * 1024 * 1024)))
+    # dispatch_ffn_combine uses 1/3 of the exchange space as the zbal state
+    # window; 2048 KB is too small for the soft-sync offset. 8192 KB gives
+    # ~2.6 MB state window, which is enough. Unit is KB.
+    local_meta_size = int(os.getenv("ZBAL_COMM_META_SPACE_SIZE_KB", "8192"))
     g_ip_port = f"tcp://{ip}:23350"
     zbal_set_logger_level(3)
 
-    zbal_init(
-        world_size,
-        local_rank,
-        rank,
-        device_mem_size=local_mem_size,
-        comm_meta_space_size=local_meta_size,
-        ip_port=g_ip_port,
-    )
+    zbal_init(world_size, local_rank, rank, device_mem_size=local_mem_size,
+              comm_meta_space_size=local_meta_size,
+              ip_port=g_ip_port)
     meta_addr = 0
 
     npu_tensor = torch.zeros(10, device="npu")
-    logging.info(f"rank[{rank}] register zbal, {meta_addr=} {npu_tensor=}")
+    logging.info(f"rank[{rank}] register zbal, {meta_addr=} {local_mem_size=} {local_meta_size=} {npu_tensor=}")
 
 
-def init_dist(local_rank: int, num_local_ranks: int):
+def init_dist(local_rank: int, num_local_ranks: int, backend="zbal"):
     # NOTES: you may rewrite this function with your own cluster settings
     ip = os.getenv("MASTER_ADDR", "127.0.0.1")
     port = int(os.getenv("MASTER_PORT", "8365"))
@@ -47,19 +50,20 @@ def init_dist(local_rank: int, num_local_ranks: int):
 
     global_rank = node_rank * num_local_ranks + local_rank
     world_size = num_nodes * num_local_ranks
-    register_zbal(local_rank, global_rank, world_size, ip, port)
+    if backend == "zbal":
+        register_zbal(local_rank, global_rank, world_size, ip, port)
 
     torch.npu.set_device(local_rank)
     device = torch.device(f"npu:{local_rank}")
 
     # 切换 hccl/zbal
     dist.init_process_group(
-        backend="zbal",
+        backend=backend,
         init_method=f"tcp://{ip}:{port}",
         world_size=world_size,
         rank=global_rank,
     )
-    logging.info(f"init zbal group success on rank {local_rank=} {world_size=}")
+    logging.info(f"init group success on rank {local_rank=} {world_size=}")
 
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device(device)
@@ -193,20 +197,21 @@ class SuppressStdoutStderr:
 
 
 def bench_kineto(
-    fn,
-    kernel_names: Union[str, tuple],
-    num_tests: int = 100,
-    suppress_kineto_output: bool = False,
-    trace_path: Optional[str] = None,
-    barrier_comm_profiling: bool = False,
-    num_kernels_per_period: int = 1,
+        fn,
+        kernel_names: Union[str, tuple],
+        num_tests: int = 100,
+        suppress_kineto_output: bool = False,
+        trace_path: Optional[str] = None,
+        barrier_comm_profiling: bool = False,
+        num_kernels_per_period: int = 1,
+        return_raw: bool = False,
 ):
     # Profile
     suppress = SuppressStdoutStderr if suppress_kineto_output else EmptySuppress
     with suppress():
         schedule = torch_npu.profiler.schedule(wait=1, warmup=0, active=1, repeat=1)
         with torch_npu.profiler.profile(
-            activities=[torch_npu.profiler.ProfilerActivity.NPU], schedule=schedule
+                activities=[torch_npu.profiler.ProfilerActivity.NPU], schedule=schedule
         ) as prof:
             for i in range(2):
                 # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
@@ -215,6 +220,7 @@ def bench_kineto(
                     rhs = torch.randn((8192, 8192), dtype=torch.float, device="npu")
                     lhs @ rhs
                     dist.all_reduce(torch.ones(1, dtype=torch.float, device="npu"))
+                dist.barrier()
                 for _ in range(num_tests):
                     fn()
                 torch.npu.synchronize()
@@ -242,15 +248,22 @@ def bench_kineto(
         events = [event for event in profile_data if event["name"].startswith(kernel_prefix)]
         assert len(events) > 0, f"No kernel with prefix '{kernel_prefix}' found in trace"
         matched_names = set(event["name"] for event in events)
-        assert len(matched_names) == 1, f"Prefix '{kernel_prefix}' matches multiple kernels: {matched_names}"
+        assert len(matched_names) == 1, (
+            f"Prefix '{kernel_prefix}' matches multiple kernels: {matched_names}"
+        )
         events = sorted(events, key=lambda event: event["ts"])
-        durations = [event["dur"] / 1e6 for event in events]
-        logging.info(f"[PROF] Kernel duration {durations}")
+        durations = [event["dur"] / 1e6 for event in events]  # seconds (from chrome trace µs)
+        dur_us = [f"{d * 1e6:.1f}" for d in durations]         # µs for logging
+        logging.info(f"[PROF] Kernel duration (us) = [{', '.join(dur_us)}]")
+
         if num_kernels_per_period > 1:
             assert len(durations) % num_kernels_per_period == 0
             num_kernel_patterns = len(durations) // num_kernels_per_period
             kernel_durations.append(
-                [sum(durations[j::num_kernels_per_period]) / num_kernel_patterns for j in range(num_kernels_per_period)]
+                [
+                    sum(durations[j::num_kernels_per_period]) / num_kernel_patterns
+                    for j in range(num_kernels_per_period)
+                ]
             )
         else:
             num_kernel_patterns = len(durations)
@@ -262,8 +275,10 @@ def bench_kineto(
 
     os.unlink(temp_path)
 
-    # Return execution durations
-    return kernel_durations if is_tuple else kernel_durations[0]
+    # Return execution durations (seconds)
+    result = kernel_durations if is_tuple else kernel_durations[0]
+    # If raw durations requested, also return the list for stats
+    return (result, durations) if return_raw else result
 
 
 def hash_tensor(t: torch.Tensor):
@@ -387,7 +402,9 @@ def calculate_avg_stats(
     )
 
     # 创建用于 all_gather 的输出张量（[num_ranks, 4]）
-    gather_stats = torch.zeros((num_ranks, 4), dtype=torch.float64, device="npu")
+    gather_stats = torch.zeros(
+        (num_ranks, 4), dtype=torch.float64, device="npu"
+    )
     dist.all_gather_into_tensor(gather_stats, local_stats, group=None)
     if rank == root_rank:
         dispatch_latency = gather_stats[:, 0]  # us

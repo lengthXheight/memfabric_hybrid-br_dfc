@@ -288,6 +288,21 @@ public:
                                  int64_t flags) noexcept = 0;
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
 
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    /**
+     * @brief Fused dispatch+FFN+combine MoE operation with zbal pull-style EP.
+     *
+     * @return 0 if successful
+     */
+    virtual int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                                       const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                                       const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                                       const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                                       const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                                       int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+                                       bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags) noexcept = 0;
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
     /**
      * @brief Assign group id and gathered group info
      *

@@ -115,9 +115,11 @@ is_manylinux = _check_env_flag("IS_MANYLINUX", "FALSE")
 is_debug_mode = _check_env_flag("DEBUG_MODE", "FALSE")
 build_ut = _check_env_flag("ENABLE_ZBAL_UT", "OFF")
 build_filter = os.getenv("ZBAL_OP_BUILD_FILTER", "").strip()
-_op_aliases = {"dcn": "dispatch_combine_normal", "dcll": "dispatch_combine_low_latency", "fmoe": "fused_deep_moe"}
+_op_aliases = {"dcn": "dispatch_combine_normal", "dcll": "dispatch_combine_low_latency", "fmoe": "fused_deep_moe",
+               "dfc": "dispatch_ffn_combine"}
 filter_ops = [_op_aliases.get(op.strip(), op.strip()) for op in build_filter.split(",") if op.strip()]
 fused_deep_moe_enabled = not filter_ops or "fused_deep_moe" in filter_ops
+dispatch_ffn_combine_enabled = not filter_ops or "dispatch_ffn_combine" in filter_ops
 
 chip_variants = _get_chip_variants()
 
@@ -141,6 +143,7 @@ include_dirs = [
     f"{zbal_root}/src/csrc/",
     f"{zbal_root}/src/csrc/operators",
     f"{zbal_root}/src/csrc/operators/npu",
+    f"{zbal_root}/src/csrc/operators/npu/host",
     f"{zbal_root}/src/csrc/common",
     f"{zbal_root}/src/csrc/sma",
     f"{zbal_root}/src/csrc/under_api/cann",
@@ -157,6 +160,9 @@ def _variant_include_dirs(chip):
     dirs = list(include_dirs)
     if chip == "A3" and fused_deep_moe_enabled:
         dirs.append(f"{zbal_root}/src/csrc/operators/npu/host/fused_deep_moe")
+    if dispatch_ffn_combine_enabled:
+        # dispatch_ffn_combine builds for both chip types (A3 int8, A5 int8/fp8).
+        dirs.append(f"{zbal_root}/src/csrc/operators/npu/host/dispatch_ffn_combine")
     return dirs
 
 
@@ -167,6 +173,8 @@ def _variant_define_macros(chip):
     macros = [(f"ZBAL_ASCEND_NPU_{chip}", "1")]
     if chip == "A3" and fused_deep_moe_enabled:
         macros.append(("ZBAL_FUSED_DEEP_MOE_ENABLED", "1"))
+    if dispatch_ffn_combine_enabled:
+        macros.append(("ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED", "1"))
     return macros
 
 

@@ -353,8 +353,45 @@ int32_t zbal_fused_deep_moe(const zbal_tensor_info_t *x, const zbal_tensor_info_
                             int64_t flags);
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
 
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+/**
+ * @brief Fused dispatch+FFN+combine MoE operation with zbal pull-style EP.
+ *
+ * Performs: input → INT8 quant → dispatch metadata exchange → GMM1 → dequant → SwiGLU
+ *           → INT8 quant → GMM2 → dequant → combine → output
+ *
+ * @param x                   [in] input tokens [bs, h]
+ * @param weight1             [in] GMM1 weight [numLocalExperts, h, ffnDim]
+ * @param weight2             [in] GMM2 weight [numLocalExperts, ffnDim/2, h]
+ * @param expertIds           [in] topK expert IDs [bs, topK]
+ * @param scale1              [in] GMM1 weight scale [numLocalExperts, ffnDim]
+ * @param scale2              [in] GMM2 weight scale [numLocalExperts, h]
+ * @param probs               [in] per-token expert weights [bs, topK]
+ * @param output              [out] output tokens [bs, h]
+ * @param expertTokenNums     [out] token count per local expert [numExperts/numRanks]
+ * @param workspace           [in/out] scratch buffer
+ * @param maxOutputSize       [in] reserved max output tokens per rank
+ * @param numExperts          [in] total number of MoE experts
+ * @param quantMode           [in] quantization mode
+ * @param isTransposeB        [in] whether to transpose B in GMM
+ * @param isWeightNz          [in] whether weights are in NZ format
+ * @param comm                [in] zbal communicator handle
+ * @param stream              [in] compute stream
+ * @param flags               [in] optional flags, reserved
+ * @return 0 if successful
+ */
+int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                                  const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                                  const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                                  const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                                  const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, int64_t isTransposeB,
+                                  int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags);
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif // ZBAL_OPERATIONS_H_
+

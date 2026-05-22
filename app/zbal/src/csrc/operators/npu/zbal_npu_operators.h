@@ -100,6 +100,17 @@ int32_t ZBALOpFusedDeepMoe(const zbal_tensor_info_t *x, const zbal_tensor_info_t
                            int64_t flags, bool needTilingCopy = true);
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
 
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                                 const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                                 const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                                 const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                                 const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                                 int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
+                                 bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
+                                 const CommGroupInfo &epGroupInfo, int64_t flags, bool needTilingCopy = true);
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
 // When an operator group is filtered out (see ZBAL_OP_BUILD_FILTER), its device launcher
 // declared above is not built. Redirect the host call sites to an inline error stub so the
 // host objects emit no undefined reference to the missing group.
@@ -142,6 +153,10 @@ inline int32_t ZBALOpUnavailable(const char *op, const char *group) noexcept
 #if !defined(ZBAL_OP_DISPATCH_LOW_LATENCY_ENABLED)
 #define ZBALOpDispatchLowLatency(...) ZBAL_OP_MISSING("DispatchLowLatency", "dispatch_combine_low_latency")
 #define ZBALOpCombineLowLatency(...)  ZBAL_OP_MISSING("CombineLowLatency", "dispatch_combine_low_latency")
+#endif
+
+#if !defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+#define ZBALOpDispatchFFNCombine(...) ZBAL_OP_MISSING("DispatchFFNCombine", "dispatch_ffn_combine")
 #endif
 
 #endif // ZBAL_NPU_OPERATORS_H

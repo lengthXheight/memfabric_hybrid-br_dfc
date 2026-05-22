@@ -18,6 +18,9 @@
 #if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
 #include "zbal_kernel_fused_deep_moe_tiling.h"
 #endif
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+#include "zbal_kernel_dispatch_ffn_combine_tiling.h"
+#endif
 
 #include "dl_cann_api.h"
 
@@ -453,6 +456,74 @@ int32_t NpuCommunicatorBase::FusedDeepMoe(
     return result;
 }
 #endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
+
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+// ---------------------------------------------------------------------------
+// Per-operator state for dispatch_ffn_combine.
+// ---------------------------------------------------------------------------
+struct DispatchFFNCombineTilingState : public OpTilingBase {
+    static constexpr uint32_t kMaxSlots = 512;
+
+    void *devBuf = nullptr;               // base of kMaxSlots × sizeof(TilingData) device buffer
+    std::map<int64_t, uint32_t> bsToSlot; // batch_size → slot index
+    uint32_t nextSlot = 0;                // next free slot index
+
+    ~DispatchFFNCombineTilingState() override
+    {
+        if (devBuf != nullptr) {
+            DlCannApi::AclrtFree(devBuf);
+            devBuf = nullptr;
+        }
+    }
+};
+
+int32_t NpuCommunicatorBase::DispatchFFNCombine(
+    const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
+    const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+    const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
+    const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags) noexcept
+{
+    auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>("dispatch_ffn_combine");
+
+    if (tiling.devBuf == nullptr) {
+        size_t totalSize = static_cast<size_t>(DispatchFFNCombineTilingState::kMaxSlots) *
+                           sizeof(ZbalCam::DispatchFFNCombineTilingData);
+        auto ret = DlCannApi::AclrtMalloc(&tiling.devBuf, totalSize, ACL_MEM_MALLOC_NORMAL_ONLY);
+        if (ret != 0 || tiling.devBuf == nullptr) {
+            ZBAL_LOG_ERROR("DispatchFFNCombine: failed to allocate device tiling buffer ("
+                           << DispatchFFNCombineTilingState::kMaxSlots << " slots, " << totalSize << " bytes), ret="
+                           << ret);
+            return static_cast<int32_t>(ret);
+        }
+    }
+
+    int64_t bs = static_cast<int64_t>(x->shape[0]);
+
+    uint32_t slotIdx = 0;
+    bool needTilingCopy = true;
+    auto it = tiling.bsToSlot.find(bs);
+    if (it != tiling.bsToSlot.end()) {
+        slotIdx = it->second;
+        needTilingCopy = false;
+    } else {
+        if (tiling.nextSlot >= DispatchFFNCombineTilingState::kMaxSlots) {
+            ZBAL_LOG_ERROR("DispatchFFNCombine: out of tiling slots (max="
+                           << DispatchFFNCombineTilingState::kMaxSlots << ")");
+            return -1;
+        }
+        slotIdx = tiling.nextSlot++;
+        tiling.bsToSlot[bs] = slotIdx;
+    }
+
+    void *slotAddr = static_cast<uint8_t *>(tiling.devBuf) +
+                     static_cast<size_t>(slotIdx) * sizeof(ZbalCam::DispatchFFNCombineTilingData);
+
+    return ZBALOpDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
+                                    workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr,
+                                    options_.name, stream, GetMetaInfo(), flags, needTilingCopy);
+}
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 } // namespace operators
 } // namespace zbal
