@@ -18,10 +18,6 @@
 #include "zbal_common_includes.h"
 #include "zbal_operations.h"
 #include "dl_cann_api.h"
-
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-#include "zbal_kernel_fused_deep_moe_tiling.h"
-#endif
 #include "zbal_deepep.h"
 
 namespace zbal {
@@ -30,7 +26,7 @@ namespace deep_ep {
 
 constexpr uint32_t kMxBlockSize = 32;
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-// Workspace size constant (mirrors zbal_kernel_fused_deep_moe_host.cpp)
+// Workspace size constant (must match the host-side kSystemNeedWorkspace)
 static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
@@ -60,20 +56,30 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t ptrASize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int8_t), 512);
     size_t permutedStride = ceilUp(static_cast<size_t>(k2) * sizeof(int8_t), 512);
     size_t ptrPermutedTokenSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * permutedStride, 512);
+    // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))] — mirrors the
+    // host-side CalcDispatchFFNCombineWorkspaceSize slot placed right after
+    // ptrPermutedToken (all copies of this layout must stay in lockstep).
+    size_t xScale2Row = ((static_cast<size_t>(k2) + 31) / 32 + 31) & ~static_cast<size_t>(31);
+    size_t xScale2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * xScale2Row, 512);
     size_t sumBeforeRankSize = ceilUp(static_cast<size_t>(EP) * sizeof(int32_t) * 16, 512);
     size_t softFlagBaseSize = ceilUp(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16, 512);
 
     // Moe local workspace: quantized tokens + per-token dynamic quant scales.
     // These replace the old exchange-window offsets in the original HCCL version.
     size_t moeExpandedXSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * (K + 512), 512);
+    // MXFP8 e8m0 rows: [maxOutputSize, Align32(Ceil(K/32))] — mirrors the host-side
+    // CalcDispatchFFNCombineWorkspaceSize slot placed right after moeExpandedX (all three
+    // copies of this layout must stay in lockstep).
+    size_t mxScaleRow = ((static_cast<size_t>(K) + 31) / 32 + 31) & ~static_cast<size_t>(31);
+    size_t moeXScale8Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * mxScaleRow, 512);
     size_t moePerTokenScaleSizeW = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
     // Combine local workspace: dequantized output (replaces offsetD in exchange window).
     size_t ptrCombineOutputSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int16_t), 512);
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
-                          ptrPermutedTokenSize + sumBeforeRankSize + softFlagBaseSize + moeExpandedXSize +
-                          moePerTokenScaleSizeW + ptrCombineOutputSize;
+                          ptrPermutedTokenSize + xScale2Size + sumBeforeRankSize + softFlagBaseSize +
+                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
@@ -87,65 +93,6 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
-
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-// Workspace size constants (mirrors zbal_kernel_fused_deep_moe_host.cpp)
-static constexpr uint32_t kSystemNeedWorkspace = 16 * 1024 * 1024;
-static constexpr uint32_t kGmAlignSize = 512;
-static constexpr uint32_t kTokenDtypeByteSize = 2; // bfloat16_t
-static constexpr uint32_t kL1TileByteSize = 32 * 1024;
-static constexpr uint32_t kCubeWorkspaceStage = 4;
-static constexpr uint32_t kReservedWorkspaceSize = 256 * 1024;
-
-static inline size_t CeilUp(size_t x, size_t y)
-{
-    return (x + y - 1) / y * y;
-}
-
-static size_t ComputeWorkspaceSize(int64_t bs, int64_t h, int64_t gmm1HLen, int64_t shareGmm1HLen,
-                                   int64_t moeExpertNumPerRank, int64_t epRankSize, int64_t topK, int64_t globalBs,
-                                   uint32_t aicNum)
-{
-    uint32_t maxBatchSize = static_cast<uint32_t>(globalBs) / static_cast<uint32_t>(epRankSize);
-    uint32_t minTopkPerRank = (static_cast<uint32_t>(topK) < static_cast<uint32_t>(moeExpertNumPerRank))
-                                  ? static_cast<uint32_t>(topK)
-                                  : static_cast<uint32_t>(moeExpertNumPerRank);
-    size_t maxTokenNum = static_cast<size_t>(maxBatchSize) * static_cast<uint32_t>(epRankSize) * minTopkPerRank;
-    uint64_t gmm2HLen = static_cast<uint64_t>(gmm1HLen) / 2;
-    uint64_t shGmm2HLen = static_cast<uint64_t>(shareGmm1HLen) / 2;
-    uint32_t shareExpertTokenNum = (shareGmm1HLen > 0) ? static_cast<uint32_t>(bs) : 0;
-    size_t maxHandleTokenNum = maxTokenNum + shareExpertTokenNum;
-
-    size_t x1TokenSize = CeilUp(maxHandleTokenNum * static_cast<uint32_t>(h) * sizeof(int8_t), kGmAlignSize);
-    size_t x2TokenSize =
-        CeilUp((maxTokenNum * gmm2HLen + shareExpertTokenNum * shGmm2HLen) * sizeof(int8_t), kGmAlignSize);
-    size_t maxTokenSize = (x1TokenSize > x2TokenSize) ? x1TokenSize : x2TokenSize;
-    size_t tokenScaleSize = CeilUp(maxHandleTokenNum * sizeof(float), kGmAlignSize);
-    size_t cvSwapSize =
-        CeilUp(static_cast<size_t>(aicNum) * kL1TileByteSize * kCubeWorkspaceStage * sizeof(int32_t), kGmAlignSize);
-    size_t swigluOutSize =
-        (maxTokenNum * static_cast<uint64_t>(gmm1HLen) + shareExpertTokenNum * static_cast<uint64_t>(shareGmm1HLen)) *
-        sizeof(float);
-    size_t gmm2DepOutSize = maxTokenNum * static_cast<uint32_t>(h) * kTokenDtypeByteSize;
-    size_t maxSwigluGmm2Size = CeilUp((swigluOutSize > gmm2DepOutSize) ? swigluOutSize : gmm2DepOutSize, kGmAlignSize);
-    size_t groupListSize = CeilUp(static_cast<size_t>(moeExpertNumPerRank) * sizeof(int64_t), kGmAlignSize);
-    size_t expandIdxSize =
-        CeilUp(static_cast<size_t>(bs) * static_cast<uint32_t>(topK) * sizeof(int32_t), kGmAlignSize);
-    size_t epSendCountSize = CeilUp(
-        static_cast<size_t>(epRankSize) * static_cast<size_t>(moeExpertNumPerRank) * sizeof(int32_t), kGmAlignSize);
-    size_t reservedSize = CeilUp(kReservedWorkspaceSize, kGmAlignSize);
-    size_t quantTokenCount = static_cast<size_t>(bs) * static_cast<uint32_t>(topK);
-    size_t quantTokenStride = CeilUp(static_cast<uint32_t>(h) * sizeof(int8_t) + sizeof(float), kGmAlignSize);
-    size_t quantWsSize = CeilUp(quantTokenCount * quantTokenStride, kGmAlignSize);
-    size_t combineWsSize = CeilUp(static_cast<size_t>(moeExpertNumPerRank) * static_cast<uint32_t>(epRankSize) *
-                                      maxBatchSize * static_cast<uint32_t>(h) * kTokenDtypeByteSize,
-                                  kGmAlignSize);
-
-    size_t usrSize = maxTokenSize + tokenScaleSize + cvSwapSize + maxSwigluGmm2Size + groupListSize + expandIdxSize +
-                     epSendCountSize + reservedSize + quantWsSize + combineWsSize;
-    return kSystemNeedWorkspace + usrSize;
-}
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
 constexpr int PADDING_SIZE = 1;
 constexpr size_t COMM_NAME_LEN = 128;
 constexpr int A2_MAX_HCCS_PEERS = 8;
@@ -804,159 +751,11 @@ Buffer::low_latency_combine(const at::Tensor &x, const at::Tensor &topk_idx, con
     return {combined_x, event, std::function<void()>([] {})};
 }
 
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::fused_deep_moe(
-    const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &gmm1_weight, const at::Tensor &gmm1_scale,
-    const at::Tensor &gmm2_weight, const at::Tensor &gmm2_scale, const at::Tensor &expert_scales,
-    int64_t moe_expert_num, int64_t gmm1_h_len, const std::optional<at::Tensor> &expert_smooth_scales,
-    const std::optional<at::Tensor> &share_gmm1_weight, const std::optional<at::Tensor> &share_gmm1_scale,
-    const std::optional<at::Tensor> &share_gmm2_weight, const std::optional<at::Tensor> &share_gmm2_scale,
-    const std::optional<at::Tensor> &share_smooth_scales, const std::optional<at::Tensor> &x_active_mask,
-    int64_t quant_mode, int64_t global_bs, int64_t share_gmm1_h_len, bool is_tensor_list)
-{
-    auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
-    int64_t flags = 0;
-
-    /* Determine output shapes */
-    int64_t bs = x.size(0);
-    int64_t h = x.size(1);
-    int64_t ep_rank_size = static_cast<int64_t>(num_ranks);
-    int64_t moe_per_rank = moe_expert_num / ep_rank_size;
-
-    /* Allocate or reuse output tensors (use at::empty to avoid
-       aclnnInplaceZero which pollutes L2 cache between kernel calls) */
-    if (cached_fdm_output_.numel() == 0 || cached_fdm_output_.size(0) != bs || cached_fdm_output_.size(1) != h ||
-        cached_fdm_output_.scalar_type() != x.scalar_type()) {
-        cached_fdm_output_ = at::empty({bs, h}, x.options());
-    }
-    at::Tensor output = cached_fdm_output_;
-
-    if (cached_fdm_expert_token_nums_.numel() == 0 || cached_fdm_expert_token_nums_.size(0) != moe_per_rank) {
-        cached_fdm_expert_token_nums_ =
-            at::empty({moe_per_rank}, at::TensorOptions().dtype(torch::kInt64).device(x.device()));
-    }
-    at::Tensor expert_token_nums = cached_fdm_expert_token_nums_;
-
-    /* Allocate workspace internally (instead of requiring Python to pre-allocate) */
-    int64_t topk = expert_ids.size(1);
-    int64_t effective_global_bs = (global_bs > 0) ? global_bs : (ep_rank_size * bs);
-    uint32_t aic_num = 0;
-    auto aic_ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aic_num);
-    if (aic_ret != 0 || aic_num == 0) {
-        aic_num = 40; // fallback default
-    }
-    int64_t ws_bytes = static_cast<int64_t>(ComputeWorkspaceSize(bs, h, gmm1_h_len, share_gmm1_h_len, moe_per_rank,
-                                                                 ep_rank_size, topk, effective_global_bs, aic_num));
-    at::Tensor workspace = at::empty({ws_bytes}, at::dtype(at::kChar).device(x.device()));
-
-    /* Allocate share output tensor if share weights are present */
-    at::Tensor share_output;
-    bool has_share_weights = share_gmm1_weight.has_value();
-    if (has_share_weights) {
-        if (cached_fdm_share_output_.numel() == 0 || cached_fdm_share_output_.size(0) != bs ||
-            cached_fdm_share_output_.size(1) != h || cached_fdm_share_output_.scalar_type() != x.scalar_type()) {
-            cached_fdm_share_output_ = at::empty({bs, h}, x.options());
-        }
-        share_output = cached_fdm_share_output_;
-    }
-
-    /* Convert tensors to zbal_tensor_info_t */
-    auto x_info = transfer_tensor_info(x);
-    auto expert_ids_info = transfer_tensor_info(expert_ids);
-    auto gmm1_weight_info = transfer_tensor_info(gmm1_weight);
-    auto gmm1_scale_info = transfer_tensor_info(gmm1_scale);
-    auto gmm2_weight_info = transfer_tensor_info(gmm2_weight);
-    auto gmm2_scale_info = transfer_tensor_info(gmm2_scale);
-    auto expert_scales_info = transfer_tensor_info(expert_scales);
-    auto output_info = transfer_tensor_info(output);
-    auto expert_token_nums_info = transfer_tensor_info(expert_token_nums);
-    auto workspace_info = transfer_tensor_info(workspace);
-
-    /* Optional tensors: pass pointer only if present */
-    zbal_tensor_info_t smooth_scales_info{};
-    const zbal_tensor_info_t *smooth_scales_ptr = nullptr;
-    if (expert_smooth_scales.has_value()) {
-        smooth_scales_info = transfer_tensor_info(*expert_smooth_scales);
-        smooth_scales_ptr = &smooth_scales_info;
-    }
-
-    zbal_tensor_info_t share_gmm1_weight_info{};
-    const zbal_tensor_info_t *share_gmm1_weight_ptr = nullptr;
-    if (share_gmm1_weight.has_value()) {
-        share_gmm1_weight_info = transfer_tensor_info(*share_gmm1_weight);
-        share_gmm1_weight_ptr = &share_gmm1_weight_info;
-    }
-
-    zbal_tensor_info_t share_gmm1_scale_info{};
-    const zbal_tensor_info_t *share_gmm1_scale_ptr = nullptr;
-    if (share_gmm1_scale.has_value()) {
-        share_gmm1_scale_info = transfer_tensor_info(*share_gmm1_scale);
-        share_gmm1_scale_ptr = &share_gmm1_scale_info;
-    }
-
-    zbal_tensor_info_t share_gmm2_weight_info{};
-    const zbal_tensor_info_t *share_gmm2_weight_ptr = nullptr;
-    if (share_gmm2_weight.has_value()) {
-        share_gmm2_weight_info = transfer_tensor_info(*share_gmm2_weight);
-        share_gmm2_weight_ptr = &share_gmm2_weight_info;
-    }
-
-    zbal_tensor_info_t share_gmm2_scale_info{};
-    const zbal_tensor_info_t *share_gmm2_scale_ptr = nullptr;
-    if (share_gmm2_scale.has_value()) {
-        share_gmm2_scale_info = transfer_tensor_info(*share_gmm2_scale);
-        share_gmm2_scale_ptr = &share_gmm2_scale_info;
-    }
-
-    zbal_tensor_info_t share_smooth_scales_info{};
-    const zbal_tensor_info_t *share_smooth_scales_ptr = nullptr;
-    if (share_smooth_scales.has_value()) {
-        share_smooth_scales_info = transfer_tensor_info(*share_smooth_scales);
-        share_smooth_scales_ptr = &share_smooth_scales_info;
-    }
-
-    zbal_tensor_info_t share_output_info{};
-    const zbal_tensor_info_t *share_output_ptr = nullptr;
-    if (has_share_weights) {
-        share_output_info = transfer_tensor_info(share_output);
-        share_output_ptr = &share_output_info;
-    }
-
-    zbal_tensor_info_t x_active_mask_info{};
-    const zbal_tensor_info_t *x_active_mask_ptr = nullptr;
-    if (x_active_mask.has_value()) {
-        x_active_mask_info = transfer_tensor_info(*x_active_mask);
-        x_active_mask_ptr = &x_active_mask_info;
-    }
-
-    // zbal framework path (with zbal communicator)
-    std::function<int()> acl_call_fused_deep_moe;
-    acl_call_fused_deep_moe =
-        [this, x_info, expert_ids_info, gmm1_weight_info, gmm1_scale_info, gmm2_weight_info, gmm2_scale_info,
-         expert_scales_info, smooth_scales_info, smooth_scales_ptr, share_gmm1_weight_info, share_gmm1_weight_ptr,
-         share_gmm1_scale_info, share_gmm1_scale_ptr, share_gmm2_weight_info, share_gmm2_weight_ptr,
-         share_gmm2_scale_info, share_gmm2_scale_ptr, share_smooth_scales_info, share_smooth_scales_ptr,
-         share_output_info, share_output_ptr, x_active_mask_info, x_active_mask_ptr, output_info,
-         expert_token_nums_info, workspace_info, moe_expert_num, quant_mode, global_bs, gmm1_h_len, share_gmm1_h_len,
-         is_tensor_list, acl_stream, flags]() mutable -> int {
-        return zbal_fused_deep_moe(
-            &x_info, &expert_ids_info, &gmm1_weight_info, &gmm1_scale_info, &gmm2_weight_info, &gmm2_scale_info,
-            &expert_scales_info, smooth_scales_ptr, share_gmm1_weight_ptr, share_gmm1_scale_ptr, share_gmm2_weight_ptr,
-            share_gmm2_scale_ptr, share_smooth_scales_ptr, x_active_mask_ptr, &output_info, share_output_ptr,
-            &expert_token_nums_info, &workspace_info, moe_expert_num, quant_mode, global_bs, gmm1_h_len,
-            share_gmm1_h_len, static_cast<int64_t>(is_tensor_list), this->comm_, acl_stream, flags);
-    };
-    at_npu::native::OpCommand::RunOpApiV2("hccl_fused_deep_moe", acl_call_fused_deep_moe);
-
-    return {output, share_output, expert_token_nums};
-}
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
-
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
 std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
-    int64_t num_experts, int64_t quant_mode) const
+    int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const
 {
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
@@ -971,13 +770,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     at::Tensor expert_token_nums = at::empty({num_local_experts}, at::TensorOptions().dtype(torch::kInt32).device(x.device()));
 
     uint32_t aic_num = 0;
-    auto aic_ret = aclrtGetResInCurrentThread(static_cast<aclrtDevResLimitType>(ACL_RT_DEV_RES_CUBE_CORE), &aic_num);
-    if (aic_ret != 0 || aic_num == 0) {
-        aic_num = 40;
-    }
-    int64_t ffn_dim = weight1.size(2);
+    auto aic_ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aic_num);
+    ZBAL_CHECK_S(aic_ret == 0 && aic_num > 0,
+                 "dispatch_ffn_combine: Get AIC count failed, ret=", aic_ret, ", aicNum=", aic_num);
+    // MXFP8 ND payload weights are [nle, N, K] (transposed bytes); the int8 zN
+    // weights stay [nle, K, N] - N rides in dim 1 for fp8.
+    const bool w1Fp8Nd = weight1.scalar_type() == at::kFloat8_e4m3fn ||
+                         weight1.scalar_type() == at::kFloat8_e5m2;
+    int64_t ffn_dim = w1Fp8Nd ? weight1.size(1) : weight1.size(2);
     int64_t ws_bytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
         bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num));
+    // Print only when the size changes: bench loops enter here 100+ times per config
+    // and the size depends solely on the shape params, so one line per distinct size.
+    static int64_t lastPrintedWsBytes = -1;
+    if (ws_bytes != lastPrintedWsBytes) {
+        lastPrintedWsBytes = ws_bytes;
+        printf("[dispatch_ffn_combine] workspace size=%.2f GB (%lld bytes), bs=%lld h=%lld ffn=%lld ep=%lld topk=%lld "
+               "maxOut=%lld\n",
+               (double)ws_bytes / (1024.0 * 1024.0 * 1024.0), (long long)ws_bytes, (long long)bs, (long long)h,
+               (long long)ffn_dim, (long long)ep_rank_size, (long long)topk, (long long)max_output_size);
+    }
     at::Tensor workspace = at::empty({ws_bytes}, at::dtype(at::kChar).device(x.device()));
 
     auto x_info = transfer_tensor_info(x);
@@ -998,12 +810,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     acl_call_dispatch_ffn_combine = [this, x_info, weight1_info, weight2_info, expert_ids_info, scale1_info, scale2_info,
                                      expert_scales_info, output_info, expert_token_nums_info, workspace_info,
                                      max_output_size, num_experts, quant_mode, is_transpose_b, is_weight_nz,
-                                     acl_stream, flags]() mutable -> int {
+                                     acl_stream, flags, ws_bytes, scenario_mode]() mutable -> int {
         return zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
                                          &scale2_info, &expert_scales_info, &output_info, &expert_token_nums_info,
                                          &workspace_info, max_output_size, num_experts, quant_mode,
                                          static_cast<int64_t>(is_transpose_b), static_cast<int64_t>(is_weight_nz),
-                                         this->comm_, acl_stream, flags);
+                                         this->comm_, acl_stream, flags, ws_bytes, scenario_mode);
     };
 
     at_npu::native::OpCommand::RunOpApiV2("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine);

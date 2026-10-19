@@ -19,17 +19,24 @@ logger = logging.getLogger(__name__)
 def register_zbal(local_rank, rank, world_size, ip, port):
     from zbal import zbal_init, zbal_set_logger_level
 
-    # Keep the original 10 GB default (same as perf_fused_deep_moe.py) for
-    # compatibility, but allow overriding via ZBAL_LOCAL_MEM_SIZE (bytes) or
+    # 60 GB default exchange-memory slice (raised from 40 GB, 2026-10-15:
+    # t=16384 base runs size the workspace by the maxOut worst case - fp8 needs
+    # 33.8 GiB and OOMed against the ~39.5 GiB effective cap of the 40 GB slice;
+    # 40 GB itself was raised from 20 GB for the t=8192 prefill runs, 2026-10-13).
+    # Ascend950PR (~123 GiB/card, 1 rank/card) fits 60 GB slice + 33.8 GiB
+    # workspace + weights. Override via ZBAL_LOCAL_MEM_SIZE (bytes) or
     # ZBAL_LOCAL_MEM_SIZE_MB when memory-constrained test environments fail
     # to allocate the slice.
-    local_mem_size_mb = int(os.getenv("ZBAL_LOCAL_MEM_SIZE_MB", "10240"))
+    local_mem_size_mb = int(os.getenv("ZBAL_LOCAL_MEM_SIZE_MB", "61440"))
     local_mem_size = int(os.getenv("ZBAL_LOCAL_MEM_SIZE", str(local_mem_size_mb * 1024 * 1024)))
     # dispatch_ffn_combine uses 1/3 of the exchange space as the zbal state
     # window; 2048 KB is too small for the soft-sync offset. 8192 KB gives
     # ~2.6 MB state window, which is enough. Unit is KB.
     local_meta_size = int(os.getenv("ZBAL_COMM_META_SPACE_SIZE_KB", "8192"))
-    g_ip_port = f"tcp://{ip}:23350"
+    # Fixed default for back-compat; ZBAL_STORE_PORT lets RC/batch runs dodge
+    # transient collisions when another process on the host holds 23350 (the
+    # smem TCP store bind failure cascades into "gva space not inited").
+    g_ip_port = f"tcp://{ip}:{os.getenv('ZBAL_STORE_PORT', '23350')}"
     zbal_set_logger_level(3)
 
     zbal_init(world_size, local_rank, rank, device_mem_size=local_mem_size,

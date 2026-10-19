@@ -230,6 +230,13 @@ public:
             // TODO: compare the efficiency of the two calculation methods
             ElementPerTokenScale GMubDequantScale = ubReduceMax.GetValue(0);
             AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
+            // An all-zero row (padding/masked token) yields scale 0, and the
+            // 127/scale multiplication below would turn the row into NaN (0*inf).
+            // Clamp to 1 like upstream sgl-kernel-npu: zeros then quantize and
+            // dequant back to exact zeros.
+            if (GMubDequantScale == 0) {
+                GMubDequantScale = 1;
+            }
 
             auto ubPerTokenScaleOutputOffset = loopIdx - loopStartIdx;
             ubPerTokenScaleOutput.SetValue(ubPerTokenScaleOutputOffset, GMubDequantScale / 127.f);

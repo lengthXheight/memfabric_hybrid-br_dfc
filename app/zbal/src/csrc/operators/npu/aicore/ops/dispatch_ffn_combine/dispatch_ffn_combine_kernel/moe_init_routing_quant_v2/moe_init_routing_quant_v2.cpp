@@ -22,8 +22,10 @@
 #include "moe_v2_src_to_dst_with_capacity.h"
 #include "moe_v2_fullload_quant.h"
 #include "moe_v2_fullload_dynamic_quant.h"
+#include "moe_v2_fullload_dynamic_mx_quant.h"
 #include "moe_v2_gather_quant.h"
 #include "moe_v2_gather_dynamic_quant.h"
+#include "moe_v2_gather_mx_quant.h"
 #include "moe_v2_src_to_dst_and_gather.h"
 
 using namespace AscendC;
@@ -35,8 +37,7 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
                                                  GM_ADDR expandedX, GM_ADDR expandedRowIdx,
                                                  GM_ADDR expertTokensCountOrCumsum, GM_ADDR expertTokensBeforeCapacity,
                                                  GM_ADDR dynamicQuantScale, GM_ADDR workspace,
-                                                 const MoeInitRoutingQuantV2TilingData *tilingData, uint64_t tilingKey,
-                                                 GM_ADDR debugGM)
+                                                 const MoeInitRoutingQuantV2TilingData *tilingData, uint64_t tilingKey)
 {
     if (g_coreType == AIC) {
         return;
@@ -45,27 +46,6 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
     if (workspace == nullptr) {
         return;
     }
-
-    // Debug: write tiling info to debug buffer (commented out for production)
-    // if (debugGM != nullptr) {
-    //     AscendC::GlobalTensor<uint64_t> dbg;
-    //     dbg.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(debugGM));
-    //     dbg.SetValue(0, tilingKey);
-    //     dbg.SetValue(1, 0xBABEL);
-    //     dbg.SetValue(2, static_cast<uint64_t>(tilingKey));
-    //     dbg.SetValue(3, static_cast<uint64_t>(tilingData->k));
-    //     dbg.SetValue(4, static_cast<uint64_t>(tilingData->n));
-    //     dbg.SetValue(5, static_cast<uint64_t>(tilingData->cols));
-    //     dbg.SetValue(6, static_cast<uint64_t>(tilingData->expertNum));
-    //     dbg.SetValue(7, static_cast<uint64_t>(tilingData->dropPadMode));
-    //     dbg.SetValue(8, static_cast<uint64_t>(tilingData->smoothType));
-    //     AscendC::GlobalTensor<uint8_t> dcci;
-    //     dcci.SetGlobalBuffer(reinterpret_cast<GM_ADDR>(debugGM));
-    //     __asm__ __volatile__("");
-    //     AscendC::DataCacheCleanAndInvalid<uint8_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-    //                                       AscendC::DcciDst::CACHELINE_OUT>(dcci);
-    //     __asm__ __volatile__("");
-    // }
 
     if (tilingKey == 20000) {  // quant full load
         TPipe sortPipe;
@@ -76,6 +56,25 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
         sortPipe.Destroy();
         return;
     }
+
+#ifdef __DAV_C310__
+    else if (tilingKey == 23000 || tilingKey == 24000) {  // MX fp8 quant full load (e4m3/e5m2)
+        TPipe sortPipe;
+        if (tilingKey == 23000) {
+            MoeV2FullLoadDynamicMxQuant<DTYPE_X, fp8_e4m3fn_t> op;
+            op.Init(x, expertIdx, expandedX, expandedRowIdx, expertTokensCountOrCumsum, scale, dynamicQuantScale,
+                    workspace, tilingData, &sortPipe);
+            op.Process();
+        } else {
+            MoeV2FullLoadDynamicMxQuant<DTYPE_X, fp8_e5m2_t> op;
+            op.Init(x, expertIdx, expandedX, expandedRowIdx, expertTokensCountOrCumsum, scale, dynamicQuantScale,
+                    workspace, tilingData, &sortPipe);
+            op.Process();
+        }
+        sortPipe.Destroy();
+        return;
+    }
+#endif  // __DAV_C310__
 
     else if (tilingKey == 21000) {  // dynamic quant full load
         TPipe sortPipe;
@@ -88,14 +87,16 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
     }
 
     // sort
-    if (tilingKey == 10000 || tilingKey == 10100 || tilingKey == 11000 || tilingKey == 11100) {
+    if (tilingKey == 10000 || tilingKey == 10100 || tilingKey == 11000 || tilingKey == 11100 ||
+        tilingKey == 13000 || tilingKey == 14000) {
         TPipe sortPipe;
         MoeV2SortOneCore op;
         op.Init<MoeInitRoutingQuantV2TilingData>(expertIdx, expertTokensCountOrCumsum, expertTokensBeforeCapacity,
                                                  workspace, tilingData, &sortPipe);
         op.Process();
         sortPipe.Destroy();
-    } else if (tilingKey == 10010 || tilingKey == 10110 || tilingKey == 11010 || tilingKey == 11110) {
+    } else if (tilingKey == 10010 || tilingKey == 10110 || tilingKey == 11010 || tilingKey == 11110 ||
+               tilingKey == 13010 || tilingKey == 14010) {
         TPipe sortPipe;
         MoeV2SortMultiCore op;
         op.Init<MoeInitRoutingQuantV2TilingData>(expertIdx, expertTokensCountOrCumsum, expertTokensBeforeCapacity,
@@ -104,7 +105,8 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
         sortPipe.Destroy();
     }
 
-    if (tilingKey == 10000 || tilingKey == 10010 || tilingKey == 11000 || tilingKey == 11010) {  // No drop scenario
+    if (tilingKey == 10000 || tilingKey == 10010 || tilingKey == 11000 || tilingKey == 11010 ||
+        tilingKey == 13000 || tilingKey == 13010 || tilingKey == 14000 || tilingKey == 14010) {  // No drop scenario
         if (tilingData->expertTokensCountOrCumsumFlag != EXERPT_TOKENS_NONE) {
             TPipe expertTokenOutPipe;
             MoeV2ExpertTokenOut expertTokenOutOp;
@@ -158,4 +160,23 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
         gatherDynamicQuantOp.Process();
         gatherPipe.Destroy();
     }
+#ifdef __DAV_C310__
+    else if (tilingKey == 13000 || tilingKey == 13010 || tilingKey == 14000 || tilingKey == 14010) {
+        // MX fp8 gather quant (e4m3/e5m2, non-full-load): the multi-core sort +
+        // srcToDst stages above produced the GM expandedRowIdx; this stage gathers
+        // x rows and MX-quantizes them into the same [payload|e8m0@256B] cols+512
+        // layout the full-load MX TU writes, lifting the M*topK full-load cap.
+        TPipe gatherPipe;
+        if (tilingKey == 13000 || tilingKey == 13010) {
+            MoeV2GatherMxQuant<DTYPE_X, fp8_e4m3fn_t> gatherMxQuantOp;
+            gatherMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe);
+            gatherMxQuantOp.Process();
+        } else {
+            MoeV2GatherMxQuant<DTYPE_X, fp8_e5m2_t> gatherMxQuantOp;
+            gatherMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe);
+            gatherMxQuantOp.Process();
+        }
+        gatherPipe.Destroy();
+    }
+#endif  // __DAV_C310__
 }

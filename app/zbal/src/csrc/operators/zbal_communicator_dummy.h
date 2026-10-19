@@ -158,23 +158,6 @@ public:
         return Z_OK;
     }
 
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-    int32_t FusedDeepMoe(const zbal_tensor_info_t *x, const zbal_tensor_info_t *expertIds,
-                         const zbal_tensor_info_t *gmm1Weight, const zbal_tensor_info_t *gmm1Scale,
-                         const zbal_tensor_info_t *gmm2Weight, const zbal_tensor_info_t *gmm2Scale,
-                         const zbal_tensor_info_t *expertScales, const zbal_tensor_info_t *expertSmoothScales,
-                         const zbal_tensor_info_t *shareGmm1Weight, const zbal_tensor_info_t *shareGmm1Scale,
-                         const zbal_tensor_info_t *shareGmm2Weight, const zbal_tensor_info_t *shareGmm2Scale,
-                         const zbal_tensor_info_t *shareSmoothScales, const zbal_tensor_info_t *xActiveMask,
-                         const zbal_tensor_info_t *output, const zbal_tensor_info_t *shareOutput,
-                         const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
-                         int64_t moeExpertNum, int64_t quantMode, int64_t globalBs, int64_t gmm1HLen,
-                         int64_t shareGmm1HLen, bool isTensorList, aclrtStream stream, int64_t flags) noexcept
-    {
-        return Z_OK;
-    }
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
-
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
                                const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
@@ -182,8 +165,11 @@ public:
                                const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
                                const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
-                               bool isWeightNz, aclrtStream stream, int64_t flags) noexcept override
+                               bool isWeightNz, aclrtStream stream, int64_t flags,
+                               int64_t workspaceBytes, int64_t scenarioMode) noexcept override
     {
+        (void)workspaceBytes;
+        (void)scenarioMode;
         (void)x;
         (void)weight1;
         (void)weight2;

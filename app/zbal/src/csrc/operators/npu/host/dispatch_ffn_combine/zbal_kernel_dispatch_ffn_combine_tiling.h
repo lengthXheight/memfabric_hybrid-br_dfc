@@ -16,7 +16,7 @@
 
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
-#include "../../aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling_data.h"
+#include "moe_init_routing_quant_v2_tiling_data.h"
 
 namespace ZbalCam {
 
@@ -34,22 +34,26 @@ struct DispatchFFNCombineInfo {
     uint32_t worldSize;
     uint32_t epRankId;
     uint32_t listLen;
-    uint32_t moeWorkspaceOffset; // offset to moe scratch within workspace
+    // offset to moe scratch within workspace - uint64: the coc region alone
+    // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)
+    uint64_t moeWorkspaceOffset;
+    uintptr_t profBufAddr;       // device GVA of ZBAL_PROF ring buffer (0 = profiling disabled)
+    uint64_t tracePointPerCore;  // ZBAL_PROF ring capacity per core, mirrors CommGroupInfo
 };
 
 struct CoCTiling {
-    int32_t m0 = 128;
-    int32_t k0 = 256;
-    int32_t n0 = 256;
-    int32_t swizzleDirect = 1;
-    int32_t swizzleOffset = 7;
-    int32_t ubMoveNum = 16 * 1024;
-    int32_t pValue = 1;
-    int32_t commNpuSplit = 1;
-    int32_t commDataSplit = 1;
-    int32_t lenPerLoop = 128 * 256 / 2;
-    uint64_t initRoutingQuantTilingKey = 0;
-    optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData;
+    int32_t m0 = 128;     // unused; epilogue uses a local m0=16 instead
+    int32_t k0 = 256;     // unused; K tile is compile-time GMM_L1K
+    int32_t n0 = 256;     // unused; N tile is compile-time GMM_L1N
+    int32_t swizzleDirect = 1;  // unused
+    int32_t swizzleOffset = 7;  // unused
+    int32_t ubMoveNum = 16 * 1024;  // elements per ping-pong chunk of GM<->UB dispatch/combine copies
+    int32_t pValue = 1;    // unused
+    int32_t commNpuSplit = 1;  // unused
+    int32_t commDataSplit = 1; // unused
+    int32_t lenPerLoop = 128 * 256 / 2;  // unused
+    uint64_t initRoutingQuantTilingKey = 0;  // tiling key selecting the moe_init_routing_quant_v2 specialization
+    optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData;  // routing+quant stage tiling blob
 };
 
 struct DispatchFFNCombineTilingData {

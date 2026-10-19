@@ -16,12 +16,11 @@ option(BUILD_ZBAL_MODULE_UT "build unit test for zbal library" OFF)
 # src/csrc/operators/npu/aicore/ops/ to compile. Empty means build all groups.
 set(ZBAL_OP_BUILD_FILTER "" CACHE STRING
         "Comma-separated operator groups to build (classic, dispatch_combine_normal, \
-dispatch_combine_low_latency, fused_deep_moe, dispatch_ffn_combine). Empty builds all groups.")
+dispatch_combine_low_latency, dispatch_ffn_combine). Empty builds all groups.")
 # Canonical group names, used for validation.
-set(ZBAL_OP_GROUPS classic dispatch_combine_normal dispatch_combine_low_latency fused_deep_moe
-        dispatch_ffn_combine)
+set(ZBAL_OP_GROUPS classic dispatch_combine_normal dispatch_combine_low_latency dispatch_ffn_combine)
 
-# Accepts both short aliases (classic, dcn, dcll, fmoe, dfc) and canonical group names,
+# Accepts both short aliases (classic, dcn, dcll, dfc) and canonical group names,
 # so every entry point (build.sh, setup.py, direct -DZBAL_OP_BUILD_FILTER=...) works
 # without a separate translation step. Unknown tokens pass through and are rejected below.
 function(zbal_op_normalize token out_var)
@@ -30,8 +29,6 @@ function(zbal_op_normalize token out_var)
         set(${out_var} "dispatch_combine_normal" PARENT_SCOPE)
     elseif (_op STREQUAL "dcll")
         set(${out_var} "dispatch_combine_low_latency" PARENT_SCOPE)
-    elseif (_op STREQUAL "fmoe")
-        set(${out_var} "fused_deep_moe" PARENT_SCOPE)
     elseif (_op STREQUAL "dfc")
         set(${out_var} "dispatch_ffn_combine" PARENT_SCOPE)
     else ()
@@ -52,7 +49,7 @@ list(REMOVE_DUPLICATES ZBAL_OP_BUILD_FILTER_LIST)
 foreach (_op IN LISTS ZBAL_OP_BUILD_FILTER_LIST)
     if (NOT _op IN_LIST ZBAL_OP_GROUPS)
         message(FATAL_ERROR "zbal: unknown operator group '${_op}' in ZBAL_OP_BUILD_FILTER "
-                "(valid: classic,dcn,dcll,fmoe,dfc or their full names)")
+                "(valid: classic,dcn,dcll,dfc or their full names)")
     endif ()
 endforeach ()
 
@@ -70,16 +67,10 @@ endfunction()
 zbal_op_enabled("classic" ZBAL_BUILD_OP_CLASSIC)
 zbal_op_enabled("dispatch_combine_normal" ZBAL_BUILD_OP_DISPATCH_COMBINE_NORMAL)
 zbal_op_enabled("dispatch_combine_low_latency" ZBAL_BUILD_OP_DISPATCH_COMBINE_LOW_LATENCY)
-zbal_op_enabled("fused_deep_moe" ZBAL_BUILD_OP_FUSED_DEEP_MOE)
 zbal_op_enabled("dispatch_ffn_combine" ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
 
-# UT mode skips device kernel compilation, so fused_deep_moe / dispatch_ffn_combine
-# have no launcher symbol to link against. Force them off to match the pre-filter
-# UT behavior.
-if (BUILD_ZBAL_MODULE_UT AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
-    message(STATUS "zbal: UT build forces fused_deep_moe off (device kernel is not compiled)")
-    set(ZBAL_BUILD_OP_FUSED_DEEP_MOE FALSE)
-endif ()
+# UT mode skips device kernel compilation, so dispatch_ffn_combine has no launcher
+# symbol to link against. Force it off to match the pre-filter UT behavior.
 if (BUILD_ZBAL_MODULE_UT AND ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     message(STATUS "zbal: UT build forces dispatch_ffn_combine off (device kernel is not compiled)")
     set(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE FALSE)
@@ -89,7 +80,6 @@ message(STATUS "zbal: operator build filter='${ZBAL_OP_BUILD_FILTER}' "
         "(classic=${ZBAL_BUILD_OP_CLASSIC}, "
         "dispatch_combine_normal=${ZBAL_BUILD_OP_DISPATCH_COMBINE_NORMAL}, "
         "dispatch_combine_low_latency=${ZBAL_BUILD_OP_DISPATCH_COMBINE_LOW_LATENCY}, "
-        "fused_deep_moe=${ZBAL_BUILD_OP_FUSED_DEEP_MOE}, "
         "dispatch_ffn_combine=${ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE})")
 
 set(CMAKE_CXX_STANDARD 17)
@@ -171,11 +161,6 @@ if (ZBAL_BUILD_OP_DISPATCH_COMBINE_LOW_LATENCY)
     add_compile_definitions(ZBAL_OP_DISPATCH_LOW_LATENCY_ENABLED)
 endif ()
 
-if (ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
-    add_compile_definitions(ZBAL_FUSED_DEEP_MOE_ENABLED)
-    message(STATUS "fused_deep_moe operator compilation ENABLED (selected by ZBAL_OP_BUILD_FILTER)")
-endif ()
-
 # dispatch_ffn_combine builds for both chip types: A3 runs the int8/bf16/fp16
 # merged-image kernels, A5 additionally runs the fp8 flavors from the FKL side
 # build (app/zbal/fkl).
@@ -184,11 +169,11 @@ if (ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     message(STATUS "dispatch_ffn_combine operator compilation ENABLED (selected by ZBAL_OP_BUILD_FILTER)")
 endif ()
 
-# prepare catlass source dir for fused_moe / dispatch_ffn_combine
+# prepare catlass source dir for dispatch_ffn_combine
 # catlass is NOT downloaded by CMake: script/build.sh clones it upfront (git clone, pinned tag,
 # repeated builds skip the clone when the key files exist) into third_party/catlass, the same dir
 # referenced below. Completeness is checked only there; CMake just points the include path at it.
-if (ZBAL_BUILD_OP_FUSED_DEEP_MOE OR ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
+if (ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     set(catlass_SOURCE_DIR "${ZBAL_BASE_DIR}/third_party/catlass")
     message(STATUS "CATLASS source dir: ${catlass_SOURCE_DIR}")
 endif ()

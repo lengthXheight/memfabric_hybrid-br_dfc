@@ -266,28 +266,6 @@ public:
                                       const zbal_tensor_info_t *expertScales, const zbal_tensor_info_t *xOut,
                                       int64_t moeExpertNum, aclrtStream stream, int64_t flags) noexcept = 0;
 
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-    /**
-     * @brief Fused dispatch+GMM1+SwiGLU+GMM2+combine MoE operation (HCCL baseline).
-     *        Input tokens are quantized, dispatched via HCCL winIn, processed through
-     *        GMM1→dequant→SwiGLU→quant→GMM2→dequant, then combined back.
-     *
-     * @return 0 if successful
-     */
-    virtual int32_t FusedDeepMoe(const zbal_tensor_info_t *x, const zbal_tensor_info_t *expertIds,
-                                 const zbal_tensor_info_t *gmm1Weight, const zbal_tensor_info_t *gmm1Scale,
-                                 const zbal_tensor_info_t *gmm2Weight, const zbal_tensor_info_t *gmm2Scale,
-                                 const zbal_tensor_info_t *expertScales, const zbal_tensor_info_t *expertSmoothScales,
-                                 const zbal_tensor_info_t *shareGmm1Weight, const zbal_tensor_info_t *shareGmm1Scale,
-                                 const zbal_tensor_info_t *shareGmm2Weight, const zbal_tensor_info_t *shareGmm2Scale,
-                                 const zbal_tensor_info_t *shareSmoothScales, const zbal_tensor_info_t *xActiveMask,
-                                 const zbal_tensor_info_t *output, const zbal_tensor_info_t *shareOutput,
-                                 const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
-                                 int64_t moeExpertNum, int64_t quantMode, int64_t globalBs, int64_t gmm1HLen,
-                                 int64_t shareGmm1HLen, bool isTensorList, aclrtStream stream,
-                                 int64_t flags) noexcept = 0;
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
-
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     /**
      * @brief Fused dispatch+FFN+combine MoE operation with zbal pull-style EP.
@@ -300,7 +278,8 @@ public:
                                        const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
                                        const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                        int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
-                                       bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags) noexcept = 0;
+                                       bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags,
+                                       int64_t workspaceBytes, int64_t scenarioMode = 0) noexcept = 0;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
     /**

@@ -115,10 +115,9 @@ is_manylinux = _check_env_flag("IS_MANYLINUX", "FALSE")
 is_debug_mode = _check_env_flag("DEBUG_MODE", "FALSE")
 build_ut = _check_env_flag("ENABLE_ZBAL_UT", "OFF")
 build_filter = os.getenv("ZBAL_OP_BUILD_FILTER", "").strip()
-_op_aliases = {"dcn": "dispatch_combine_normal", "dcll": "dispatch_combine_low_latency", "fmoe": "fused_deep_moe",
+_op_aliases = {"dcn": "dispatch_combine_normal", "dcll": "dispatch_combine_low_latency",
                "dfc": "dispatch_ffn_combine"}
 filter_ops = [_op_aliases.get(op.strip(), op.strip()) for op in build_filter.split(",") if op.strip()]
-fused_deep_moe_enabled = not filter_ops or "fused_deep_moe" in filter_ops
 dispatch_ffn_combine_enabled = not filter_ops or "dispatch_ffn_combine" in filter_ops
 
 chip_variants = _get_chip_variants()
@@ -158,8 +157,6 @@ include_dirs = [
 
 def _variant_include_dirs(chip):
     dirs = list(include_dirs)
-    if chip == "A3" and fused_deep_moe_enabled:
-        dirs.append(f"{zbal_root}/src/csrc/operators/npu/host/fused_deep_moe")
     if dispatch_ffn_combine_enabled:
         # dispatch_ffn_combine builds for both chip types (A3 int8, A5 int8/fp8).
         dirs.append(f"{zbal_root}/src/csrc/operators/npu/host/dispatch_ffn_combine")
@@ -167,12 +164,10 @@ def _variant_include_dirs(chip):
 
 
 def _variant_define_macros(chip):
-    # Mirrors CMakeLists.txt: `ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE` defines the
+    # Mirrors CMakeLists.txt: `ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE` defines the
     # same macro for the kernel archives; the pybind registration in zbal_deepep*.cpp is guarded
     # by it, so both sides must stay in sync or the extension fails to link/load.
     macros = [(f"ZBAL_ASCEND_NPU_{chip}", "1")]
-    if chip == "A3" and fused_deep_moe_enabled:
-        macros.append(("ZBAL_FUSED_DEEP_MOE_ENABLED", "1"))
     if dispatch_ffn_combine_enabled:
         macros.append(("ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED", "1"))
     return macros
@@ -327,6 +322,7 @@ class CustomBuildExtension(BuildExtension):
         # nested per-variant cmake invocations.
         shutil.rmtree(os.path.join(f"{root_dir}", "build"), ignore_errors=True)
         shutil.rmtree(os.path.join(f"{root_dir}", "output"), ignore_errors=True)
+        self._fkl_stage = None
         # Variants are fully isolated (own build/output dirs, own SOC_VERSION and chip
         # macros), so compile them concurrently: with N variants the kernel compilation
         # wall time drops from sum(T_i) to max(T_i).
@@ -344,6 +340,10 @@ class CustomBuildExtension(BuildExtension):
         os.makedirs(output_dir, exist_ok=True)
         logger.info(f"{tag} make build dir:{build_dir}")
         logger.info(f"{tag} make output dir:{output_dir}")
+
+        # Build the FKL fp8 kernel first: its build tree lives under build/ too, so it
+        # must be (re)built after the directory wipe above.
+        self._stage_fkl_kernels(root_dir, chip, tag)
 
         # cmake
         # Uppercase is mandatory: CMakeLists.txt matches `CMAKE_BUILD_TYPE MATCHES "RELEASE"`
@@ -391,9 +391,50 @@ class CustomBuildExtension(BuildExtension):
             shutil.copy2(x, dst)
             logger.info(f"{tag} copy {x} to {dst}")
 
+    def _stage_fkl_kernels(self, root_dir, chip, tag):
+        # A5 fp8 flavors run from libzbal_dfc_fp8.so - the dispatch_ffn_combine
+        # fp8 TUs compiled single-source with bisheng (-xasc, native dav-3510)
+        # by the side CMake project app/zbal/fkl. The .so is packed next to the
+        # zbal module (kernels/) and the dfc host TU resolves its exported
+        # launch wrappers via dlopen/dlsym.
+        if chip != "A5" or not dispatch_ffn_combine_enabled:
+            logger.info(f"{tag} fkl fp8 kernel build skipped (chip={chip}, "
+                        f"build_dfc={dispatch_ffn_combine_enabled})")
+            return
+        src_dir = os.path.join(f"{root_dir}", "fkl")
+        build_dir = os.path.join(f"{root_dir}", "build", "fkl")
+        fkl_env = dict(os.environ)
+        fkl_env.setdefault("ASCEND_HOME_PATH", f"{ascend_home}")
+        cfg = subprocess.run(["cmake", "-S", src_dir, "-B", build_dir], env=fkl_env)
+        if cfg.returncode != 0:
+            logger.error(f"{tag} fkl cmake configure failed ret code {cfg.returncode}, src {src_dir}, "
+                         f"ascend home {ascend_home}")
+            raise RuntimeError("fkl fp8 kernel cmake configure failed")
+        build = subprocess.run(["cmake", "--build", build_dir, "--parallel", "16"], env=fkl_env)
+        if build.returncode != 0:
+            logger.error(f"{tag} fkl cmake build failed ret code {build.returncode}, build dir {build_dir}")
+            raise RuntimeError("fkl fp8 kernel build failed")
+        so_path = os.path.join(build_dir, "libzbal_dfc_fp8.so")
+        if not os.path.isfile(so_path):
+            logger.error(f"{tag} fkl fp8 kernel .so missing after build, expected {so_path}")
+            raise RuntimeError("fkl fp8 kernel build incomplete")
+        self._fkl_stage = so_path
+
+    def _pack_staged_fkl_kernels(self):
+        # build_py has already run when build_ext gets here, so the fkl kernel
+        # .so is appended straight into the wheel staging tree (bdist_wheel
+        # packs whatever sits under build_lib): zbal/kernels/libzbal_dfc_fp8.so.
+        if self._fkl_stage is None:
+            return
+        kernels_dir = os.path.join(self.build_lib, "zbal", "kernels")
+        os.makedirs(kernels_dir, exist_ok=True)
+        shutil.copy2(self._fkl_stage, os.path.join(kernels_dir, "libzbal_dfc_fp8.so"))
+        logger.info(f"packed fkl fp8 kernel: {self._fkl_stage} -> {kernels_dir}")
+
     def run(self):
         self.build_base_zbal()
         super().run()
+        self._pack_staged_fkl_kernels()
 
 
 class BuildWheel(bdist_wheel):

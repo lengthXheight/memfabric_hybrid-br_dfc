@@ -248,6 +248,8 @@ __aicore__ inline void MoeV2FullLoadDynamicQuant<T>::Compute(LocalTensor<float> 
     ReduceMax(dynamicQuantLocal, tempLocal, tempLocal, this->cols_);
     PipeBarrier<PIPE_V>();
 
+    // dynamicQuantLocal is vector-written; the scalar read needs the V->S fence.
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     float maxValue = dynamicQuantLocal.GetValue(0) / 127.0f;
 
     Duplicate<float>(dynamicQuantLocal, maxValue, 8);
@@ -273,6 +275,10 @@ __aicore__ inline void MoeV2FullLoadDynamicQuant<T>::CopyOutXQuant1H()
     expandedExpertIdxCopyOutQueue_.FreeTensor(expandedExpertIdxLocal);
 
     LocalTensor<int32_t> expandedRowIdx = expandedRowIdxCopyOutQueue_.DeQue<int32_t>();
+    // expandedRowIdx is filled by the vector pipe (Extract in SortCompute); the scalar
+    // GetValue below must wait for it or the scatter destination goes stale (same idiom
+    // as ComputeExpertTokenCountOrCumsum).
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     int64_t curRowsStart = this->blockIdx_ * this->perCoreRows_;
     int64_t curRowsEnd = curRowsStart + this->coreRows_ - 1;
     int64_t startXRow = curRowsStart / this->k_;
@@ -313,6 +319,15 @@ __aicore__ inline void MoeV2FullLoadDynamicQuant<T>::CopyOutXQuant1H()
         xCopyInQueue_.FreeTensor(xLocal);
         inputXOutQueue.FreeTensor(outLocal);
     }
+    // Zero the permutation UB before releasing it: a later stage that copies
+    // this buffer to GM must not plant permutation values.  Fence V->MTE3 and
+    // V->S so every later reader on this core observes the zeros.
+    Duplicate(expandedRowIdx, 0, this->sortNum_);
+    PipeBarrier<PIPE_V>();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
     expandedRowIdxCopyOutQueue_.FreeTensor(expandedRowIdx);
 }
 

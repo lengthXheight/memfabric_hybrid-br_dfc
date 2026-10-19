@@ -11,24 +11,160 @@
  */
 /* Adapted from sgl-kernel-npu/csrc/deepep/ops/op_host/dispatch_ffn_combine_tiling.cpp */
 
+#include <cerrno>
 #include <cstring>
+#include <cstdlib>
+#include <cstdio>
 #include <string>
+#include <vector>
+#include <fstream>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <dlfcn.h>
 #include <acl/acl_rt.h>
 #include "dl_cann_api.h"
 #include "zbal_def.h"
+#include "zbal_functions.h"
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
-#include "../../aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling.h"
+#include "moe_init_routing_quant_v2_tiling.h"
 #include "zbal_comm_host_device_struct.h"
 
-// Forward declaration of the launch function compiled by tikcpp (in device/zbal_kernel_dispatch_ffn_combine.cpp)
-int32_t ZBALOpDispatchFFNCombineLaunch(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr, uint8_t *expertIdAddr,
-                                       uint8_t *scale1Addr, uint8_t *scale2Addr, uint8_t *probsAddr, uint8_t *outputAddr,
-                                       uint8_t *expertTokenNumsAddr, uint8_t *workspaceAddr, uint8_t *tilingDevAddr,
-                                       uint8_t *epMetaAddr, uint32_t execFlag, uint32_t srcDataType,
-                                       uint32_t aicNum, aclrtStream stream);
+// Per-dtype merged-image launch TUs (one dtype per TU so the heavy template
+// instantiations compile in parallel).
+int32_t ZBALOpDispatchFFNCombineLaunchBf16(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr,
+                                           uint8_t *expertIdAddr, uint8_t *scale1Addr, uint8_t *scale2Addr,
+                                           uint8_t *probsAddr, uint8_t *outputAddr, uint8_t *expertTokenNumsAddr,
+                                           uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
+                                           uint32_t execFlag, uint32_t srcDataType,
+                                           uint32_t aicNum, aclrtStream stream);
+int32_t ZBALOpDispatchFFNCombineLaunchFp16(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr,
+                                           uint8_t *expertIdAddr, uint8_t *scale1Addr, uint8_t *scale2Addr,
+                                           uint8_t *probsAddr, uint8_t *outputAddr, uint8_t *expertTokenNumsAddr,
+                                           uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
+                                           uint32_t execFlag, uint32_t srcDataType,
+                                           uint32_t aicNum, aclrtStream stream);
+// Decode scenario TUs (int8 merged image; fp8 decode rides the FKL .so below).
+int32_t ZBALOpDispatchFFNCombineLaunchBf16Decode(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr,
+                                                 uint8_t *expertIdAddr, uint8_t *scale1Addr, uint8_t *scale2Addr,
+                                                 uint8_t *probsAddr, uint8_t *outputAddr, uint8_t *expertTokenNumsAddr,
+                                                 uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
+                                                 uint32_t execFlag, uint32_t srcDataType, uint32_t aicNum,
+                                                 aclrtStream stream);
+int32_t ZBALOpDispatchFFNCombineLaunchFp16Decode(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr,
+                                                 uint8_t *expertIdAddr, uint8_t *scale1Addr, uint8_t *scale2Addr,
+                                                 uint8_t *probsAddr, uint8_t *outputAddr, uint8_t *expertTokenNumsAddr,
+                                                 uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
+                                                 uint32_t execFlag, uint32_t srcDataType, uint32_t aicNum,
+                                                 aclrtStream stream);
+// fp8 TUs (fp8e4m3/e5m2[_fp16].cpp) run only from libzbal_dfc_fp8.so; the
+// merged image has no valid MX codegen on A5.
 
 using namespace ZbalCam;
 using namespace zbal;
+
+namespace {
+// A5 FKL kernels: libzbal_dfc_fp8.so (bisheng -xasc side build, shipped in
+// the wheel as zbal/kernels/) exports extern "C" launch wrappers; resolved
+// here once per process via dlopen/dlsym. ZBAL_DFC_FKL_SO overrides the path.
+using ZbalDfcFklLaunchFn = int32_t (*)(uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *,
+                                       uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint32_t,
+                                       uint32_t, uint32_t, aclrtStream);
+
+struct FklLaunchers {
+    // A5
+    ZbalDfcFklLaunchFn e4m3bf16;
+    ZbalDfcFklLaunchFn e5m2bf16;
+    ZbalDfcFklLaunchFn e4m3fp16;
+    ZbalDfcFklLaunchFn e5m2fp16;
+    // A5 decode scenario TUs (mx decode keeps the prefill MX stage until the
+    // block-quant collector lands; the TU/scenario wiring is already distinct).
+    ZbalDfcFklLaunchFn e4m3bf16Decode;
+    ZbalDfcFklLaunchFn e5m2bf16Decode;
+    ZbalDfcFklLaunchFn e4m3fp16Decode;
+    ZbalDfcFklLaunchFn e5m2fp16Decode;
+    // A3
+    ZbalDfcFklLaunchFn bf16;
+    ZbalDfcFklLaunchFn fp16;
+};
+
+std::string GetZbalModuleDir()
+{
+    Dl_info info = {};
+    if (dladdr(reinterpret_cast<void *>(&GetZbalModuleDir), &info) == 0 || info.dli_fname == nullptr ||
+        info.dli_fname[0] == '\0') {
+        ZBAL_LOG_ERROR("GetZbalModuleDir: dladdr failed to resolve the zbal module path");
+        return "";
+    }
+    const char *slash = std::strrchr(info.dli_fname, '/');
+    if (slash == nullptr) {
+        ZBAL_LOG_ERROR("GetZbalModuleDir: module path has no directory, path=" << info.dli_fname);
+        return "";
+    }
+    return std::string(info.dli_fname, static_cast<size_t>(slash - info.dli_fname));
+}
+
+// nullptr entries mark a resolution failure; call sites fail loudly on that.
+const FklLaunchers *GetFklLaunchers()
+{
+    static const FklLaunchers launchers = []() {
+        FklLaunchers resolved{};
+        const char *envSo = std::getenv("ZBAL_DFC_FKL_SO");
+        const std::string soPath = (envSo != nullptr && envSo[0] != '\0')
+                                       ? std::string(envSo)
+                                       : GetZbalModuleDir() + "/kernels/libzbal_dfc_fp8.so";
+        void *handle = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (handle == nullptr) {
+            ZBAL_LOG_ERROR("GetFklLaunchers: dlopen failed, soPath=" << soPath << ", dlerror=" << dlerror());
+            return resolved;
+        }
+        // Symbol spellings must match the TU exports exactly (lowercase m in E4m3).
+        resolved.e4m3bf16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E4m3"));
+        resolved.e5m2bf16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E5M2"));
+        if (resolved.e4m3bf16 == nullptr || resolved.e5m2bf16 == nullptr) {
+            const char *dlsymErr = dlerror();  // consume once; a second call reads as empty
+            ZBAL_LOG_ERROR("GetFklLaunchers: launch symbols missing, soPath=" << soPath << ", e4m3bf16="
+                           << reinterpret_cast<void *>(resolved.e4m3bf16)
+                           << ", e5m2bf16=" << reinterpret_cast<void *>(resolved.e5m2bf16) << ", dlerror="
+                           << (dlsymErr != nullptr ? dlsymErr : "none"));
+            return FklLaunchers{};
+        }
+        // fp16-x symbols: optional (older .so builds); the fp8+fp16 call site errors on null.
+        resolved.e4m3fp16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E4m3Fp16"));
+        resolved.e5m2fp16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E5M2Fp16"));
+        // decode symbols: optional for the same reason; the fp8+decode call site errors on null.
+        resolved.e4m3bf16Decode = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E4m3Decode"));
+        resolved.e5m2bf16Decode = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E5M2Decode"));
+        resolved.e4m3fp16Decode =
+            reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E4m3Fp16Decode"));
+        resolved.e5m2fp16Decode =
+            reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E5M2Fp16Decode"));
+        // int8 symbols: optional; the ZBAL_DFC_INT8_FKL call sites fall back to the merged image.
+        resolved.bf16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchBf16"));
+        resolved.fp16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp16"));
+        return resolved;  // handle intentionally leaks: kernels live for the process
+    }();
+    return &launchers;
+}
+
+// ZBAL_DFC_INT8_FKL=1: int8 launches go through the FKL .so (dav-3510 official
+// GEMM); default 0 keeps the merged-image path (A3 + A5 fallback).
+ZbalDfcFklLaunchFn Int8FklLaunch(ZbalDfcFklLaunchFn candidate)
+{
+    static const bool gateOn = Func::GetEnv<uint32_t>("ZBAL_DFC_INT8_FKL", 0) != 0;
+    if (!gateOn) {
+        return nullptr;
+    }
+    if (candidate == nullptr) {
+        static const bool warnedOnce = []() {
+            ZBAL_LOG_ERROR("Int8FklLaunch: ZBAL_DFC_INT8_FKL=1 but libzbal_dfc_fp8.so has no int8 launch "
+                           "symbols (old wheel?); falling back to the merged-image int8 path");
+            return true;
+        }();
+        (void)warnedOnce;
+    }
+    return candidate;
+}
+}  // namespace
 
 namespace {
 
@@ -37,6 +173,9 @@ constexpr uint32_t GM_ALIGN_SIZE = 512;
 constexpr uint32_t TOKEN_DTYPE_BYTE_SIZE = 2;
 constexpr uint32_t FLAGSTRIDE = 16;
 constexpr float MB_SIZE = 1024.0 * 1024.0;
+// A5 (Ascend950) UB size; host TUs get no chip macro and cannot include the
+// device-side header (zbal_kernel_utils.h UB_MAX_SIZE, 192KB for A3).
+constexpr uint32_t UB_MAX_SIZE = 256 * 1024;
 
 static inline uint32_t AlignUp(uint32_t x, uint32_t y)
 {
@@ -47,7 +186,6 @@ static size_t CeilUpTiling(size_t x, size_t y)
 {
     return (x + y - 1) / y * y;
 }
-
 static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &tilingData)
 {
     const auto &info = tilingData.dispatchFFNCombineInfo;
@@ -63,8 +201,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     uint32_t k2 = N / 2;
 
     size_t expandedRowIdxSize = CeilUpTiling(static_cast<size_t>(AlignUp(M, 256)) * topK * sizeof(int32_t), GM_ALIGN_SIZE);
-    // Token counts go to the zbal exchange window (DFC_STATE_TOKEN_COUNTS_OFFSET),
-    // not to the COC workspace.  Removed moeExpertTokenCountSize.
+    // Token counts live in the zbal exchange window, not in this workspace.
     size_t cumsumMMSize =
         CeilUpTiling(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t), GM_ALIGN_SIZE);
     uint32_t numPerCoreHost = AlignUp(EP * expertPerRank, 128U);
@@ -77,37 +214,46 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t ptrASize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int8_t), GM_ALIGN_SIZE);
     size_t permutedStride = AlignUp(static_cast<size_t>(k2) * sizeof(int8_t), GM_ALIGN_SIZE);
     size_t ptrPermutedTokenSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * permutedStride, GM_ALIGN_SIZE);
-    size_t sumBeforeRankSize = CeilUpTiling(static_cast<size_t>(EP) * sizeof(int32_t) * FLAGSTRIDE, GM_ALIGN_SIZE);
+    // MXFP8 GMM2 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
+    size_t xScale2Bytes = (static_cast<size_t>(k2) + 31) / 32;
+    size_t xScale2Row = (xScale2Bytes + 31) & ~static_cast<size_t>(31);
+    size_t xScale2Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * xScale2Row, GM_ALIGN_SIZE);
+    // CrossRankSync writes EP rows of expertPerRank prefix sums (dst indexed by
+    // dstEpIdx * expertPerRank), so this slot must hold EP*expertPerRank int32;
+    // sizing it by FLAGSTRIDE caps it at 512B and the tail rows spill into the
+    // softFlag/moeExpandedX sections (row-0 payload corruption on e512 shapes).
+    size_t sumBeforeRankSize = CeilUpTiling(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t),
+                                            GM_ALIGN_SIZE);
     size_t softFlagBaseSize = CeilUpTiling(static_cast<size_t>(EP + 1) * sizeof(int32_t) * FLAGSTRIDE, GM_ALIGN_SIZE);
-    // Moe local workspace: quantized tokens + per-token dynamic quant scales
-    // (replaces old exchange-window offsets for dispatch side, follows fused_deep_moe EXEC_FLAG_DEEP_FUSE).
+    // Moe local workspace: quantized tokens + per-token quant scales.
     size_t moeExpandedXSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * (K + 512), GM_ALIGN_SIZE);
+    // MXFP8 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
+    size_t mxScaleBytes = (static_cast<size_t>(K) + 31) / 32;
+    size_t mxScaleRow = (mxScaleBytes + 31) & ~static_cast<size_t>(31);
+    size_t moeXScale8Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * mxScaleRow, GM_ALIGN_SIZE);
     size_t moePerTokenScaleSizeW = CeilUpTiling(static_cast<size_t>(maxOutputSize) * sizeof(float), GM_ALIGN_SIZE);
-    // Combine local workspace: dequantized output (replaces offsetD in exchange window).
+    // Combine local workspace: dequantized output.
     size_t ptrCombineOutputSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t), GM_ALIGN_SIZE);
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
                           tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size +
-                          ptrASize + ptrPermutedTokenSize + sumBeforeRankSize + softFlagBaseSize +
-                          moeExpandedXSize + moePerTokenScaleSizeW + ptrCombineOutputSize;
+                          ptrASize + ptrPermutedTokenSize + xScale2Size + sumBeforeRankSize + softFlagBaseSize +
+                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize;
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topK * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topK * sizeof(int32_t) * 2 +
         info.aivNum * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
 
-    // MOE scratch must NOT overlap with the coc region because the migrated zbal
-    // version places moe output buffers (ptrMoeExpandedX / ptrMoePerTokenScale /
-    // ptrCombineOutput) inside the coc workspace.  In the original HCCL version
-    // these outputs lived in the HCCL exchange window, so max(coc, initRouting)
-    // was safe.  Here we allocate initRouting scratch immediately after coc.
+    // initRouting scratch sits after the coc region: the moe output buffers
+    // live inside coc, so the layouts must not overlap.
     size_t usrSize = cocWorkspace + initRoutingWorkspace;
 
-    // MOE scratch is allocated at the end of the coc workspace so it does not
-    // overwrite the moe output buffers held in the coc region.
-    tilingData.dispatchFFNCombineInfo.moeWorkspaceOffset = static_cast<uint32_t>(cocWorkspace);
+    // MOE scratch starts at the end of the coc region (device reads this offset).
+    tilingData.dispatchFFNCombineInfo.moeWorkspaceOffset = cocWorkspace;
 
     return SYSTEM_NEED_WORKSPACE + usrSize;
 }
+
 
 } // namespace
 
@@ -119,7 +265,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName,
                                  aclrtStream stream, const CommGroupInfo &epGroupInfo, int64_t flags,
-                                 bool needTilingCopy)
+                                 int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode)
 {
     (void)groupName;
     (void)flags;
@@ -127,15 +273,24 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     uint32_t aicNum = 0;
     auto ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aicNum);
     if (ret != 0 || aicNum == 0) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: failed to get AIC core count (ret=" << ret
-                                                                                        << "), defaulting to 24\n");
-        aicNum = 24;
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: failed to get AIC core count, ret=" << ret << ", aicNum=" << aicNum
+                       << "\n");
+        return -1;
     }
     uint32_t aivNum = 0;
-    underapi::DlCannApi::AclrtGetAIVCountInCurrentThread(&aivNum);
-    if (aivNum == 0) {
-        aivNum = 48;
+    ret = underapi::DlCannApi::AclrtGetAIVCountInCurrentThread(&aivNum);
+    if (ret != 0 || aivNum == 0) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: failed to get AIV core count, ret=" << ret << ", aivNum=" << aivNum
+                       << "\n");
+        return -1;
     }
+
+    // The 3/4 core-count fold is a correctness constraint: the mixed AIC/AIV
+    // SyncAll group and the moe routing tiler (2*aicNum platform AIV) are only
+    // consistent at the folded count; full count cross-rank-spins on a range
+    // of shapes.
+    aicNum = aicNum * 3 / 4;
+    aivNum = aivNum * 3 / 4;
 
     DispatchFFNCombineTilingData tilingData;
     (void)memset(&tilingData, 0, sizeof(tilingData));
@@ -144,7 +299,12 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     uint32_t epRankId = static_cast<uint32_t>(epGroupInfo.myGroupRank);
     uint32_t M = static_cast<uint32_t>(x->shape[0]);
     uint32_t K = static_cast<uint32_t>(x->shape[1]);
-    uint32_t N = static_cast<uint32_t>(weight1->shape[2]);
+    // fp8 weights arrive as ND [nle, N, K]; int8 zN stays [nle, K, N] — N rides
+    // in dim 1 for fp8, dim 2 otherwise.
+    const bool w1Fp8Nd = weight1->dataType == ZBAL_DATA_TYPE_FP8_E4M3 ||
+                         weight1->dataType == ZBAL_DATA_TYPE_FP8_E5M2;
+    uint32_t N = w1Fp8Nd ? static_cast<uint32_t>(weight1->shape[1])
+                         : static_cast<uint32_t>(weight1->shape[2]);
     uint32_t expertPerRank = static_cast<uint32_t>(weight1->shape[0]);
     uint32_t topK = static_cast<uint32_t>(expertIds->shape[1]);
     uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
@@ -158,29 +318,33 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.isTransposeB = isTransposeB ? 1U : 0U;
     info.isWeightNz = isWeightNz ? 1U : 0U;
     info.aivNum = aivNum;
-    info.totalUbSize = 192 * 1024;  // A3 (910C) UB size
+    info.totalUbSize = UB_MAX_SIZE;
     info.topK = topK;
     info.worldSize = epRankSize;
     info.epRankId = epRankId;
     info.listLen = 1;
 
+    // Prof ring reaches AIC via tiling (AIC cannot dereference epMetaGM).
+    info.profBufAddr = epGroupInfo.devMemoryForProfiling;
+    info.tracePointPerCore = epGroupInfo.tracePointPerCore;
+
     auto &coc = tilingData.cocTiling;
-    coc.m0 = GMM_L1M;
-    coc.k0 = GMM_L1K;
-    coc.n0 = GMM_L1N;
-    coc.swizzleDirect = GMM_SWIZZLE_DIRECTION;
-    coc.swizzleOffset = GMM_SWIZZLE_OFFSET;
-    coc.ubMoveNum = 16 * 1024;
-    coc.pValue = 1;
-    coc.commNpuSplit = epRankSize;
-    coc.commDataSplit = 1;
-    coc.lenPerLoop = GMM_L1M * GMM_L1N / 2;
+    coc.m0 = GMM_L1M;                            // unused on device; epilogue uses a local m0=16
+    coc.k0 = GMM_L1K;                            // unused on device
+    coc.n0 = GMM_L1N;                            // unused on device
+    coc.swizzleDirect = GMM_SWIZZLE_DIRECTION;   // unused on device
+    coc.swizzleOffset = GMM_SWIZZLE_OFFSET;      // unused on device
+    coc.ubMoveNum = 16 * 1024;  // elements per ping-pong chunk of GM<->UB dispatch/combine copies
+    coc.pValue = 1;                              // unused on device
+    coc.commNpuSplit = epRankSize;               // unused on device
+    coc.commDataSplit = 1;                       // unused on device
+    coc.lenPerLoop = GMM_L1M * GMM_L1N / 2;      // unused on device
 
     // Compute MoeInitRoutingQuantV2 tiling
     optiling::MoeInitRoutingQuantV2TilingBase initRoutingTiler;
     int64_t inputXDtypeSize = sizeof(int16_t); // bf16/fp16
     int64_t scaleDim0 = 0;
-    int64_t ubSize = 196352;
+    int64_t ubSize = 261888;  // 256KB routing-tiler UB (A5 autotune winner)
     int64_t expertCapacity = 0;
     int64_t expertNum = static_cast<int64_t>(expertPerRank) * epRankSize;
     int64_t activeNum = 0;
@@ -188,6 +352,14 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     int64_t expertTokensCountOrCumsumFlag = 2;
     bool expertTokensBeforeCapacityFlag = false;
     int64_t quantModeI64 = quantMode;
+    // fp8 weights: the moe quant mode is derived from weight1's dtype; the
+    // caller-passed 0/1 keeps its meaning for int8 weights.
+    uint32_t w1DataType = static_cast<uint32_t>(weight1->dataType);
+    if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3) {
+        quantModeI64 = QUANT_BF16_2_FP8_E4M3;
+    } else if (w1DataType == ZBAL_DATA_TYPE_FP8_E5M2) {
+        quantModeI64 = QUANT_BF16_2_FP8_E5M2;
+    }
     int64_t aivNumInitRouting = 2 * aicNum;
     initRoutingTiler.GetPlatformInfo(aivNumInitRouting, ubSize);
     initRoutingTiler.GetShapeAttrsInfo(M, K, topK, expertCapacity, expertNum, activeNum, dropPadMode,
@@ -199,10 +371,29 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     coc.moeInitRoutingQuantV2TilingData = initRoutingTiler.quantTilingData;
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
+    // One line per distinct (shape, key): names the moe variant a config
+    // actually dispatches to when bisecting shape-gated failures.
+    {
+        static int64_t lastKey = -1;
+        static uint32_t lastM = 0;
+        static int64_t lastExperts = 0;
+        if (coc.initRoutingQuantTilingKey != lastKey || M != lastM || expertNum != lastExperts) {
+            printf("[ZBAL][DFC] moe tiling M=%u K=%u topK=%u expertNum=%lld aicNum=%u tilingKey=%lld\n", M, K, topK,
+                   static_cast<long long>(expertNum), aicNum, static_cast<long long>(coc.initRoutingQuantTilingKey));
+            fflush(stdout);
+            lastKey = coc.initRoutingQuantTilingKey;
+            lastM = M;
+            lastExperts = expertNum;
+        }
+    }
 
     // Check workspace size.  This also fills moeWorkspaceOffset into tilingData.
     size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData);
-    size_t actualWorkspaceSize = static_cast<size_t>(workspace->shape[0]);
+    // zbal_tensor_info_t::shape is uint32 (64B-cacheline ABI) - a workspace larger
+    // than 4 GiB truncates there, so the caller passes the true byte count
+    // alongside (0 = legacy callers, fall back to the shape-derived value).
+    size_t actualWorkspaceSize = workspaceBytes > 0 ? static_cast<size_t>(workspaceBytes)
+                                                   : static_cast<size_t>(workspace->shape[0]);
     if (actualWorkspaceSize < requiredWorkspaceSize) {
         ZBAL_LOG_ERROR("[ZBAL] ERROR: Workspace size is too SMALL!\n");
         ZBAL_LOG_ERROR("  Required: " << requiredWorkspaceSize << " bytes (" << requiredWorkspaceSize / MB_SIZE
@@ -212,9 +403,10 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     }
 
     if (needTilingCopy) {
-        ret = underapi::DlCannApi::AclrtMemcpyAsync(tilingDevBuf, sizeof(DispatchFFNCombineTilingData), &tilingData,
-                                                    sizeof(DispatchFFNCombineTilingData), ACL_MEMCPY_HOST_TO_DEVICE,
-                                                    stream);
+        // Synchronous copy: a stream-ordered H2D is not guaranteed to land
+        // before the kernel consumes the tiling.
+        ret = underapi::DlCannApi::AclrtMemcpy(tilingDevBuf, sizeof(DispatchFFNCombineTilingData), &tilingData,
+                                               sizeof(DispatchFFNCombineTilingData), ACL_MEMCPY_HOST_TO_DEVICE);
         if (ret != 0) {
             ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: H2D tiling memcpy failed, ret=" << ret << "\n");
             return ret;
@@ -247,7 +439,89 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     uint32_t srcDataType = static_cast<uint32_t>(x->dataType);
 
-    return ZBALOpDispatchFFNCombineLaunch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr,
-                                          probsAddr, outputAddr, expertTokenNumsAddr, workspaceAddr, tilingDevAddr,
-                                          epMetaAddr, execFlag, srcDataType, aicNum, stream);
+    // fp8 weights run the MX chain end to end (both GEMMs consume fp8 payload +
+    // e8m0 scales; SwiGLU requantizes to MX). Shape constraints: K%64==0
+    // (block-scale pairing) and N%128==0 (GMM2 k = N/2); x stays bf16/fp16 and
+    // is quantized on device.
+    if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3 || w1DataType == ZBAL_DATA_TYPE_FP8_E5M2) {
+        if (K % 64 != 0 || N % 128 != 0) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights require K%64==0 and N%128==0 (K="
+                           << K << ", N=" << N << ", w1DataType=" << w1DataType << ")");
+            return -1;
+        }
+        if (srcDataType != ZBAL_DATA_TYPE_BFP16 && srcDataType != ZBAL_DATA_TYPE_FP16) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights require bf16/fp16 x (x dataType="
+                           << srcDataType << ", w1DataType=" << w1DataType << ")");
+            return -1;
+        }
+        if (weight2->dataType != w1DataType) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weight1 requires weight2 in the same fp8 format (w1="
+                           << w1DataType << ", w2=" << weight2->dataType << ")");
+            return -1;
+        }
+        // FKL launch (libzbal_dfc_fp8.so, dav-3510): <<<>>> ABI forwards every
+        // argument verbatim. The x/output dtype picks the TU instantiation.
+        const FklLaunchers *fkl = GetFklLaunchers();
+        const bool xIsFp16 = srcDataType == ZBAL_DATA_TYPE_FP16;
+        const ZbalDfcFklLaunchFn fklLaunch =
+            (scenarioMode == 1)
+                ? ((w1DataType == ZBAL_DATA_TYPE_FP8_E4M3)
+                       ? (xIsFp16 ? fkl->e4m3fp16Decode : fkl->e4m3bf16Decode)
+                       : (xIsFp16 ? fkl->e5m2fp16Decode : fkl->e5m2bf16Decode))
+                : ((w1DataType == ZBAL_DATA_TYPE_FP8_E4M3)
+                       ? (xIsFp16 ? fkl->e4m3fp16 : fkl->e4m3bf16)
+                       : (xIsFp16 ? fkl->e5m2fp16 : fkl->e5m2bf16));
+        if (fklLaunch == nullptr) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: no FKL fp8 kernel available for this x dtype/mode "
+                           "(libzbal_dfc_fp8.so missing/broken or predates these TUs), w1DataType="
+                           << w1DataType << ", xDataType=" << srcDataType << ", scenarioMode=" << scenarioMode);
+            return -1;
+        }
+        return fklLaunch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
+                         expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
+                         stream);
+    }
+    // Scenario selection (framework plan §4.3): the mode picks a launch symbol,
+    // i.e. a TU compiled against its ScenarioPolicy — never a runtime branch
+    // inside the kernel. 0 = prefill, 1 = decode.
+    if (srcDataType == ZBAL_DATA_TYPE_BFP16) {
+        if (scenarioMode == 1) {
+            return ZBALOpDispatchFFNCombineLaunchBf16Decode(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
+                                                            scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
+                                                            workspaceAddr, tilingDevAddr, epMetaAddr, execFlag,
+                                                            srcDataType, aicNum, stream);
+        }
+        const ZbalDfcFklLaunchFn fkl = Int8FklLaunch(GetFklLaunchers()->bf16);
+        if (fkl != nullptr) {
+            return fkl(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
+                       expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
+                       stream);
+        }
+        return ZBALOpDispatchFFNCombineLaunchBf16(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
+                                                  scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
+                                                  workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType,
+                                                  aicNum, stream);
+    }
+    if (srcDataType == ZBAL_DATA_TYPE_FP16) {
+        if (scenarioMode == 1) {
+            return ZBALOpDispatchFFNCombineLaunchFp16Decode(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
+                                                            scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
+                                                            workspaceAddr, tilingDevAddr, epMetaAddr, execFlag,
+                                                            srcDataType, aicNum, stream);
+        }
+        const ZbalDfcFklLaunchFn fkl = Int8FklLaunch(GetFklLaunchers()->fp16);
+        if (fkl != nullptr) {
+            return fkl(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
+                       expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
+                       stream);
+        }
+        return ZBALOpDispatchFFNCombineLaunchFp16(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
+                                                  scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
+                                                  workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType,
+                                                  aicNum, stream);
+    }
+    ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: unsupported x dataType " << srcDataType
+                                                                       << " (w1DataType=" << w1DataType
+                                                                       << "), only bfp16/fp16 x are supported");
+    return -1;
 }

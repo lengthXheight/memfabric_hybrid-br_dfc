@@ -84,22 +84,6 @@ int32_t ZBALOpCombineLowLatency(const zbal_tensor_info_t *expandX, const zbal_te
                                 int64_t moeExpertNum, aclrtStream stream, const CommGroupInfo &groupInfo,
                                 int64_t flags);
 
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-int32_t ZBALOpFusedDeepMoe(const zbal_tensor_info_t *x, const zbal_tensor_info_t *expertIds,
-                           const zbal_tensor_info_t *gmm1Weight, const zbal_tensor_info_t *gmm1Scale,
-                           const zbal_tensor_info_t *gmm2Weight, const zbal_tensor_info_t *gmm2Scale,
-                           const zbal_tensor_info_t *expertScales, const zbal_tensor_info_t *expertSmoothScales,
-                           const zbal_tensor_info_t *shareGmm1Weight, const zbal_tensor_info_t *shareGmm1Scale,
-                           const zbal_tensor_info_t *shareGmm2Weight, const zbal_tensor_info_t *shareGmm2Scale,
-                           const zbal_tensor_info_t *shareSmoothScales, const zbal_tensor_info_t *xActiveMask,
-                           const zbal_tensor_info_t *output, const zbal_tensor_info_t *shareOutput,
-                           const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
-                           int64_t moeExpertNum, int64_t quantMode, int64_t globalBs, int64_t gmm1HLen,
-                           int64_t shareGmm1HLen, bool isTensorList, void *tilingDevBuf, const std::string &groupName,
-                           aclrtStream stream, const CommGroupInfo &epGroupInfo, const CommGroupInfo &tpGroupInfo,
-                           int64_t flags, bool needTilingCopy = true);
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
-
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
 int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
                                  const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
@@ -108,7 +92,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
-                                 const CommGroupInfo &epGroupInfo, int64_t flags, bool needTilingCopy = true);
+                                 const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes,
+                                 bool needTilingCopy = true, int64_t scenarioMode = 0);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 // When an operator group is filtered out (see ZBAL_OP_BUILD_FILTER), its device launcher

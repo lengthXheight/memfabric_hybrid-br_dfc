@@ -661,110 +661,6 @@ class Buffer:
             hook,
         )
 
-    def fused_deep_moe(
-        self,
-        x: torch.Tensor,
-        topk_idx: torch.Tensor,
-        gmm1_permuted_weight: torch.Tensor,
-        gmm1_permuted_weight_scale: torch.Tensor,
-        gmm2_weight: torch.Tensor,
-        gmm2_weight_scale: torch.Tensor,
-        topk_weights: torch.Tensor,
-        num_experts: int,
-        shared_expert_num: int = 0,  # DEPRECATED: no longer used (ignored)
-        shared_expert_rank_num: int = 0,  # DEPRECATED: no longer used (ignored)
-        quant_mode: int = 0,
-        num_max_dispatch_tokens_per_rank: int = 0,
-        is_tensor_list: bool = False,
-        expert_smooth_scales: Optional[torch.Tensor] = None,
-        share_gmm1_weight: Optional[torch.Tensor] = None,
-        share_gmm1_scale: Optional[torch.Tensor] = None,
-        share_gmm2_weight: Optional[torch.Tensor] = None,
-        share_gmm2_scale: Optional[torch.Tensor] = None,
-        share_smooth_scales: Optional[torch.Tensor] = None,
-        x_active_mask: Optional[torch.Tensor] = None,
-        share_gmm1_h_len: int = 0,
-        fuse_mode: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation (HCCL baseline).
-
-        Performs: x → INT8 quant → HCCL dispatch → GMM1 → dequant → SwiGLU →
-                  INT8 quant → GMM2 → dequant → HCCL combine → output
-
-        Arguments:
-            x: input tokens, shape [bs, h], dtype bfloat16 or float16.
-            topk_idx: top-K expert IDs, shape [bs, topK], dtype int32.
-            gmm1_permuted_weight: GMM1 weight, shape [numLocalExperts, h, gmm1_h_len] or [h, gmm1_h_len] (INT8).
-            gmm1_permuted_weight_scale: GMM1 weight scale, shape [numLocalExperts, gmm1_h_len] or [gmm1_h_len] (float).
-            gmm2_weight: GMM2 weight, shape [numLocalExperts, gmm1_h_len//2, h] or [gmm1_h_len//2, h] (INT8).
-            gmm2_weight_scale: GMM2 weight scale, shape [numLocalExperts, h] or [h] (float).
-            topk_weights: per-token expert weights, shape [bs, topK], dtype float.
-            num_experts: total number of MoE experts.
-            shared_expert_num: (DEPRECATED, ignored) number of shared experts.
-            shared_expert_rank_num: (DEPRECATED, ignored) number of ranks hosting shared experts.
-            gmm1_h_len: GMM1 weight N dimension (FFN hidden size).
-            quant_mode: quantization mode (default 1 = INT8).
-            num_max_dispatch_tokens_per_rank: global batch size across all EP ranks with per ranks (0 = cur_bs).
-            is_tensor_list: whether weights are stacked in TensorList format.
-            expert_smooth_scales: optional smooth-quant scale, shape [h].
-            share_gmm1_weight: optional shared expert GMM1 weight (INT8 NZ format).
-            share_gmm1_scale: optional shared expert GMM1 scale (float).
-            share_gmm2_weight: optional shared expert GMM2 weight (INT8 NZ format).
-            share_gmm2_scale: optional shared expert GMM2 scale (float/bf16).
-            share_smooth_scales: optional shared expert smooth-quant scale, shape [h].
-            x_active_mask: optional active-token mask, shape [bs].
-            share_gmm1_h_len: shared expert GMM1 hidden length (REQUIRED if share weights present).
-            fuse_mode: adapt deepep-ascend(currently not in use)
-
-        Returns:
-            output: combined output tokens, shape [bs, h], same dtype as x.
-            share_output: shared expert output (None if no shared experts).
-            expert_token_nums: token count per local expert, shape [moeExpertNumPerRank], dtype int64.
-        """
-        # C++ pybind signature order:
-        #   x, expert_ids, gmm1_weight, gmm1_scale, gmm2_weight, gmm2_scale,
-        #   expert_scales,
-        #   expert_smooth_scales=None, share_gmm1_weight=None, share_gmm1_scale=None,
-        #   share_gmm2_weight=None, share_gmm2_scale=None, share_smooth_scales=None,
-        #   x_active_mask=None,
-        #   moe_expert_num, quant_mode, global_bs=0,
-        #   gmm1_h_len, share_gmm1_h_len=0, is_tensor_list=false
-        has_share_weights = share_gmm1_weight is not None and share_gmm1_weight.numel() > 0
-        if has_share_weights and share_gmm1_h_len <= 0:
-            print(
-                "[ZBAL WARNING] share_gmm1_weight provided but share_gmm1_h_len is not set (or <=0). "
-                "Please pass share_gmm1_h_len with the correct value to avoid kernel errors."
-            )
-
-        topk_idx = topk_idx.int()
-        gmm1_h_len = gmm1_permuted_weight.shape[-1]
-        global_bs = num_max_dispatch_tokens_per_rank * self.group_size
-
-        output, share_output, expert_token_nums = self.runtime.fused_deep_moe(
-            x,
-            topk_idx,
-            gmm1_permuted_weight,
-            gmm1_permuted_weight_scale,
-            gmm2_weight,
-            gmm2_weight_scale,
-            topk_weights,
-            num_experts,
-            gmm1_h_len,
-            expert_smooth_scales,
-            share_gmm1_weight,
-            share_gmm1_scale,
-            share_gmm2_weight,
-            share_gmm2_scale,
-            share_smooth_scales,
-            x_active_mask,
-            quant_mode,
-            global_bs,
-            share_gmm1_h_len,
-            is_tensor_list,
-        )
-        return output, expert_token_nums
-
     def dispatch_ffn_combine(
             self,
             x: torch.Tensor,
@@ -777,26 +673,36 @@ class Buffer:
             max_output_size: int,
             num_experts: int,
             quant_mode: int = 1,
+            mode: str = "prefill",
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
 
-        Performs: x → INT8 quant → dispatch metadata exchange → GMM1 → dequant → SwiGLU →
-                  INT8 quant → GMM2 → dequant → combine → output
+        Performs: x -> device quant (INT8 per-token, or MXFP8 when the weights are
+                  fp8) -> dispatch metadata exchange -> GMM1 -> SwiGLU -> requant ->
+                  GMM2 -> combine -> output
 
         Arguments:
             x: input tokens, shape [bs, h], dtype bfloat16 or float16.
             topk_idx: top-K expert IDs, shape [bs, topK], dtype int64.
-            weight1: GMM1 weight, shape [numLocalExperts, h, ffn_dim] (INT8).
+            weight1: GMM1 weight, shape [numLocalExperts, h, ffn_dim] (INT8, or MXFP8
+                payload in the same zN storage with uint8 e8m0 scale1).
             scale1: GMM1 weight scale, shape [numLocalExperts, ffn_dim].
-                Accepts float32 (auto bit-cast to int64) or int64 (kernel native).
-            weight2: GMM2 weight, shape [numLocalExperts, ffn_dim // 2, h] (INT8).
+                Accepts float32 (auto bit-cast to int64) or int64 (kernel native);
+                uint8 passes through verbatim (MXFP8 e8m0 packing).
+            weight2: GMM2 weight, shape [numLocalExperts, ffn_dim // 2, h] (INT8, or
+                MXFP8 like weight1 — must match weight1's format).
             scale2: GMM2 weight scale, shape [numLocalExperts, h].
-                Accepts float32 (auto bit-cast to int64) or int64 (kernel native).
+                Accepts float32 (auto bit-cast to int64) or int64 (kernel native);
+                uint8 passes through verbatim (MXFP8 e8m0 packing).
             topk_weights: per-token expert weights, shape [bs, topK], dtype float.
             max_output_size: reserved max number of output tokens per rank.
             num_experts: total number of MoE experts.
             quant_mode: quantization mode (default 1 = INT8).
+            mode: scenario selection, "prefill" (default) or "decode". The mode
+                is caller-declared (never inferred from token counts) and picks
+                the scenario policy at launch; decode currently keeps prefill
+                behavior and rejects fp8 weights (P1 lifts both).
 
         Returns:
             output: combined output tokens, shape [bs, h], same dtype as x.
@@ -807,6 +713,12 @@ class Buffer:
         # The NPU kernel expects int64-packed scales (bit-cast from float32).
         # Convert transparently if the caller supplies float scales.
         def _pack_scale(scale):
+            if scale.dtype == torch.uint8:
+                # MXFP8 e8m0 scale bytes (pre-packed layout) reach the kernel
+                # verbatim — converting them to float here would destroy the
+                # byte layout the MX GEMMs read. The runtime dtype map has no
+                # uint8, so alias through int8 (same bytes).
+                return scale.view(torch.int8)
             if scale.dtype == torch.int64:
                 return scale
             if scale.dtype != torch.float32:
@@ -820,6 +732,14 @@ class Buffer:
         scale1 = _pack_scale(scale1)
         scale2 = _pack_scale(scale2)
 
+        # Scenario mode is caller-declared - never inferred from shapes - and
+        # selects a launch symbol (a TU compiled against its ScenarioPolicy).
+        if mode not in ("prefill", "decode"):
+            raise ValueError(f"dispatch_ffn_combine: mode must be 'prefill' or 'decode', got {mode!r}")
+        scenario_mode = 1 if mode == "decode" else 0
+        if scenario_mode == 1 and scale1.dtype == torch.int8 and weight1.dtype == torch.uint8:
+            raise ValueError("dispatch_ffn_combine: decode mode with fp8 weights is not available until P1")
+
         output, expert_token_nums, _ = self.runtime.dispatch_ffn_combine(
             x,
             topk_idx,
@@ -831,5 +751,6 @@ class Buffer:
             max_output_size,
             num_experts,
             quant_mode,
+            scenario_mode,
         )
         return output, expert_token_nums

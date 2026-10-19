@@ -4,7 +4,7 @@ set -e
 DEBUG_MODE="OFF"
 ENABLE_ZBAL_UT="OFF"
 BUILD_FILTER=""
-VALID_OPS="classic,dcn,dcll,fmoe"
+VALID_OPS="classic,dcn,dcll,dfc"
 ZBAL_CHIP_TYPES="${ZBAL_CHIP_TYPES:-A3,A5}"
 
 while [[ $# -gt 0 ]]; do
@@ -102,6 +102,14 @@ echo "outpath: ${OUTPUT_DIR}"
 
 COMPILE_OPTIONS=""
 
+# catlass is cloned here, not via CMake FetchContent: the build dir is wiped every build, and
+# the three-header gate below lets repeated builds skip the clone. Tag ref, not raw SHA: a
+# --depth 1 clone of a SHA needs uploadpack.allowAnySHA1InWant on the server. v1.6.3 is the
+# first stable line with Ascend950/3510 MX support.
+CATLASS_REPO="https://gitcode.com/cann/catlass"
+CATLASS_TAG="v1.6.3"
+CATLASS_DIR="${PROJECT_ROOT}/third_party/catlass"
+
 function update_ut_submodules()
 {
     local repo_root
@@ -127,6 +135,42 @@ function update_ut_submodules()
         ln -sfn "${src}" "${zbal_3rdparty}/${sm_name}"
         echo "[build.sh] linked ${zbal_3rdparty}/${sm_name} -> ${src}"
     done < <(git -C "${repo_root}" config -f .gitmodules --get-regexp '\.path$')
+}
+
+function catlass_clone_complete()
+{
+    # The three headers the kernels include directly; CMake never re-checks the dir.
+    local f
+    for f in \
+        "${CATLASS_DIR}/include/catlass/catlass.hpp" \
+        "${CATLASS_DIR}/include/catlass/arch/arch.hpp" \
+        "${CATLASS_DIR}/include/catlass/gemm/dispatch_policy.hpp"
+    do
+        [ -f "${f}" ] || return 1
+    done
+    return 0
+}
+
+function prepare_catlass()
+{
+    if catlass_clone_complete; then
+        echo "[build.sh] catlass checkout complete at ${CATLASS_DIR}, skip clone"
+        return 0
+    fi
+    if [ -e "${CATLASS_DIR}" ]; then
+        echo "[build.sh] incomplete catlass checkout at ${CATLASS_DIR}, removing and re-cloning"
+        rm -rf "${CATLASS_DIR}"
+    fi
+    echo "[build.sh] cloning catlass ${CATLASS_TAG} from ${CATLASS_REPO} into ${CATLASS_DIR}"
+    if ! git clone --depth 1 --branch "${CATLASS_TAG}" "${CATLASS_REPO}" "${CATLASS_DIR}"; then
+        echo "[build.sh] error: git clone failed, repo ${CATLASS_REPO}, tag ${CATLASS_TAG}, dst ${CATLASS_DIR}" 1>&2
+        rm -rf "${CATLASS_DIR}"
+        exit 1
+    fi
+    if ! catlass_clone_complete; then
+        echo "[build.sh] error: catlass checkout incomplete after clone, dst ${CATLASS_DIR}, tag ${CATLASS_TAG}" 1>&2
+        exit 1
+    fi
 }
 
 function build_zbal()
@@ -205,9 +249,7 @@ function main()
     else
         pip3 install wheel==0.45.1
     fi
-    # torch BuildExtension uses the ninja backend by default (parallel, #CPUS jobs) and falls
-    # back to the serial distutils backend when ninja is missing, which makes the pybind
-    # extension stage compile its 17 sources one by one.
+    # ninja missing makes torch BuildExtension fall back to the serial distutils backend.
     if command -v ninja >/dev/null 2>&1;then
         echo "ninja has been installed"
     else
@@ -218,6 +260,7 @@ function main()
         # --ut: skip wheel build, only build UT targets
         build_ut
     else
+        prepare_catlass
         build_zbal
     fi
     end_ts=$(date +%s)

@@ -114,7 +114,6 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
     int64_t hidden_splited_length_align512 = (this->hidden_splited_length + ALIGN_512 - 1) & ~(ALIGN_512 - 1);
 
     int64_t block_length = this->tokens_core_length * this->top_k;
-    int64_t block_splited_length = this->tokens_splited_length * this->top_k;
 
     int64_t block_offset;
     if (this->tokens_core_remain > 0) {
@@ -130,7 +129,6 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
 
     this->tokensGM.SetGlobalBuffer((__gm__ T1 *)permuted_tokens);
     this->indicesGM.SetGlobalBuffer((__gm__ T2 *)sorted_indices + block_offset, block_length);
-
     int64_t out_block_offset;
     if (this->tokens_core_remain > 0) {
         if (blockIdx < this->tokens_core_remain) {
@@ -148,7 +146,12 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
                                 this->tokens_core_length * this->hidden_size);
 
     this->pipe.InitBuffer(tokens_inque, tiling_data->buffer_num, hidden_splited_length_align512 * sizeof(T1));
-    this->pipe.InitBuffer(indices_inque, 1, block_splited_length * (sizeof(T2)));
+    // Queue capacity must cover the largest split chunk this block reads.
+    // tokens_splited_length is 0 when outTokens < coreNum (remainder blocks
+    // then process their extra token through a 0-length split), so sizing by
+    // block_splited_length would create 0-byte queues; block_length (the
+    // block's actual token count after the remainder +1) always covers it.
+    this->pipe.InitBuffer(indices_inque, 1, block_length * (sizeof(T2)));
     this->pipe.InitBuffer(outque, 1, hidden_splited_length_align512 * sizeof(T1));
 
     if constexpr (!IsSameType<T1, float>::value) {
@@ -160,9 +163,9 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
 
     if constexpr (PROBS) {
         this->probsGM.SetGlobalBuffer((__gm__ T3 *)probs + block_offset, block_length);
-        this->pipe.InitBuffer(probs_inque, 1, block_splited_length * (sizeof(T3)));
+        this->pipe.InitBuffer(probs_inque, 1, block_length * (sizeof(T3)));
         if constexpr (!IsSameType<T3, float>::value) {
-            this->pipe.InitBuffer(temp_buffer2, block_splited_length * sizeof(float));
+            this->pipe.InitBuffer(temp_buffer2, block_length * sizeof(float));
             this->probs_tensor = this->temp_buffer2.template Get<float>();
         }
     }

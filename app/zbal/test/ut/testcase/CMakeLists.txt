@@ -42,10 +42,6 @@ include_directories(
         ${CMAKE_CURRENT_SOURCE_DIR}/../mock
 )
 
-if(ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
-    include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/host/fused_deep_moe)
-endif()
-
 file(GLOB_RECURSE ZBAL_TEST_CASE_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/ccl/*.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/csrc/common/*.cpp

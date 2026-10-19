@@ -39,12 +39,14 @@ include_directories(
         ${ZBAL_SRC_DIR}/csrc/bootstrap/memory/memfabric
 )
 
-if(ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
-    include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/host/fused_deep_moe)
-endif()
-
 if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/host/dispatch_ffn_combine)
+    # dfc root so host sources include kernel headers by "dispatch_ffn_combine_kernel/..."
+    # without relative ".." paths (mirrors the kernel target and the FKL side build)
+    include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine)
+    # moe tiling headers: referenced by bare filename (the kernel-side convention)
+    include_directories(
+        ${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2)
 endif()
 
 # python setup need disable those settings
@@ -91,11 +93,6 @@ target_compile_options(boostrap_objects PRIVATE -fPIC)
 file(GLOB OPERATORS_SRC
         ${ZBAL_SRC_DIR}/csrc/operators/*.cpp
         ${ZBAL_SRC_DIR}/csrc/operators/npu/*.cpp)
-if(ZBAL_ASCEND_NPU_A3 AND ZBAL_BUILD_OP_FUSED_DEEP_MOE)
-    file(GLOB FUSED_DEEP_MOE_HOST_SRCS
-        ${ZBAL_SRC_DIR}/csrc/operators/npu/host/fused_deep_moe/*.cpp)
-    list(APPEND OPERATORS_SRC ${FUSED_DEEP_MOE_HOST_SRCS})
-endif()
 if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     file(GLOB DISPATCH_FFN_COMBINE_HOST_SRCS
         ${ZBAL_SRC_DIR}/csrc/operators/npu/host/dispatch_ffn_combine/*.cpp)

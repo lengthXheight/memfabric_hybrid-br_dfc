@@ -25,7 +25,7 @@ namespace operators {
 //
 //   NpuCommunicatorDefault is the communication layer's core abstraction —
 //   it manages topology, meta regions, and collective operations. Some
-//   fused operators (e.g. fused_deep_moe) need device-side state that
+//   fused operators (e.g. dispatch_ffn_combine) need device-side state that
 //   outlives a single kernel call: tiling buffers allocated lazily on the
 //   first invocation and reused thereafter, with a "written" flag so H2D
 //   copies only happen once.

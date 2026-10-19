@@ -6,6 +6,8 @@
 /.idea/
 /output/
 /build/
+/.deps/
+app/zbal/third_party/catlass/
 build_cmake/
 /script/git_last_commit.txt
 /.clangd
@@ -19,3 +21,4 @@ __pycache__
 *.egg-info
 .DS_Store
 .clion.source.upload.marker
+.*codeignore

@@ -18,6 +18,9 @@
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/helper.hpp"
 #include "dispatch_policy_custom.hpp"
+#include "const_args.hpp"
+#include "copy_l0c_to_gm_fixpipe_quant.hpp"
+#include "mx_gemm_copies.hpp"
 
 namespace Catlass::Gemm::Block {
 
@@ -54,11 +57,10 @@ public:
     using CopyL1ToL0A = typename TileCopy_::CopyL1ToL0A;
     using CopyL1ToL0B = typename TileCopy_::CopyL1ToL0B;
 
-    using ElementAccumulator =
-        typename Gemm::helper::ElementAccumulatorSelector<ElementA, ElementB>::ElementAccumulator;
+    using ElementAccumulator = typename Gemm::Tile::DfcAccumulator<ElementA, ElementB>::type;
     using CopyL0CToGm = typename std::conditional<
         std::is_same_v<ElementA, int8_t>,
-        Gemm::Tile::CopyL0CToGm<ArchTag, ElementAccumulator, CType_, Gemm::Tile::ScaleGranularity::PER_CHANNEL>,
+        Gemm::Tile::CopyL0CToGmFixpipeQuant<ElementAccumulator, typename CType_::Element>,
         typename TileCopy_::CopyL0CToGm>::type;
     using LayoutAInL1 = typename CopyL1ToL0A::LayoutSrc;
     using LayoutBInL1 = typename CopyL1ToL0B::LayoutSrc;
@@ -82,6 +84,18 @@ public:
     static constexpr uint32_t L1A_TILE_SIZE = L1TileShape::M * L1TileShape::K * sizeof(ElementA);
     static constexpr uint32_t L1B_TILE_SIZE = L1TileShape::N * L1TileShape::K * sizeof(ElementB);
     static constexpr uint32_t L1S_TILE_SIZE = L1TileShape::N * sizeof(int64_t);
+    // MX fp8: L1 e8m0 scale tiles staged beside the A/B data tiles, both sized
+    // by the fixed kb capacity of the L1 k-tile (L1TileShape::K / 32). Official
+    // MX examples only exercise capacities <= 8 kb (L1 K <= 256); the fp8 GEMM1
+    // therefore uses a dedicated L1TileShape with K = 256.
+    static constexpr uint32_t IS_MX_FP8 = Gemm::Tile::IsMxFp8Payload<ElementA>::value ? 1 : 0;
+    static constexpr uint32_t MX_CAP_KB = L1TileShape::K / 32;
+    static constexpr uint32_t L1_MX_SCALE_A_TILE_SIZE =
+        ((L1TileShape::M + 15) / 16) * (((MX_CAP_KB + 1) & ~1u) * 16);
+    static constexpr uint32_t L1_MX_SCALE_B_TILE_SIZE =
+        (((L1TileShape::N + 1) & ~1u) * (((MX_CAP_KB + 15) / 16) * 16));
+    using MxL0ElementA = typename Gemm::Tile::MxL0Element<ElementA>::type;
+    using MxL0ElementB = typename Gemm::Tile::MxL0Element<ElementB>::type;
     // L0 tile size
     static constexpr uint32_t L0A_TILE_SIZE = L0TileShape::M * L0TileShape::K * sizeof(ElementA);
     static constexpr uint32_t L0B_TILE_SIZE = L0TileShape::K * L0TileShape::N * sizeof(ElementB);
@@ -95,6 +109,9 @@ public:
                        ? (L1A_TILE_SIZE + L1B_TILE_SIZE + L1S_TILE_SIZE) * L1_STAGES <= ArchTag::L1_SIZE
                        : (L1A_TILE_SIZE + L1B_TILE_SIZE) * L1_STAGES <= ArchTag::L1_SIZE),
                   "L1TileShape exceeding the L1 space for the given data type");
+    static_assert(!IS_MX_FP8 || (L1A_TILE_SIZE + L1B_TILE_SIZE + L1_MX_SCALE_A_TILE_SIZE + L1_MX_SCALE_B_TILE_SIZE) *
+                                       L1_STAGES <= ArchTag::L1_SIZE,
+                  "MX fp8 L1 scale tiles exceeding the L1 space");
 
     // Check L0TileShape
     static_assert(L0A_TILE_SIZE * L0A_STAGES <= ArchTag::L0A_SIZE, "L0TileShape exceeding the L0A space!");
@@ -147,7 +164,10 @@ public:
                     AscendC::GlobalTensor<ElementB> const &gmBlockB, LayoutB const &layoutB,
                     AscendC::GlobalTensor<ElementC> const &gmBlockC, LayoutC const &layoutC,
                     AscendC::GlobalTensor<uint64_t> const &gmBlockS, layout::VectorLayout const &layoutScale,
-                    GemmCoord const &actualShape, int32_t syncLoopIdx = -1, int32_t flag = 0)
+                    GemmCoord const &actualShape, int32_t syncLoopIdx = -1, int32_t flag = 0,
+                    AscendC::GlobalTensor<uint8_t> const &gmMxScaleA = AscendC::GlobalTensor<uint8_t>(),
+                    AscendC::GlobalTensor<uint8_t> const &gmMxScaleB = AscendC::GlobalTensor<uint8_t>(),
+                    uint32_t mxScaleBKTilteStride = 0, uint32_t mxScaleBKBRowTotal = 0)
     {
         uint32_t kTileCount = CeilDiv<L1TileShape::K>(actualShape.k());
 
@@ -181,6 +201,32 @@ public:
             auto layoutTileB = layoutB.GetTileLayout(MakeCoord(kActual, actualShape.n()));
             copyGmToL1B(l1BTensorList[l1ListId], gmTileB, L1B_LAYOUT, layoutTileB);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1ListId]);
+
+            // MX fp8: stage the e8m0 scale tiles of this k-tile next to the data.
+            // A scale rows mirror the A tile rows (row stride = Align32(Ceil(K/32)));
+            // B scale GM is pre-packed in the nN L1 byte order ([nGroup][pair][16n][2]),
+            // one k-tile = MX_CAP_KB/2 pairs spanning nGroups*32B*pairs bytes.
+            if constexpr (IS_MX_FP8) {
+                uint32_t colsT = (kActual + 31) / 32;
+                uint32_t scaleRowBytes = (((uint32_t)actualShape.k() + 31) / 32 + 31) & ~31u;
+                uint32_t bTileBytes = ((nRound + 15) / 16) * Gemm::Tile::MxScaleCapPairStride(MX_CAP_KB) * 32;
+                // The B-scale GM packing is k-tile outer ([kTile][nGroup][pair] per
+                // expert), so one k-tile step spans every n-group of the FULL N, not
+                // just this tile's nRound rows. Callers pass the full-N stride; 0
+                // keeps the legacy tile-local stride (correct only when one n-tile
+                // covers the whole N - the fallback misaddresses every k-tile>0
+                // staging read).
+                uint32_t bScaleKTilteStep = (mxScaleBKTilteStride != 0) ? mxScaleBKTilteStride : bTileBytes;
+                // ColumnMajor-isB source row width (padded kb total) drives the
+                // Dn2Nz srcDValue; callers pass it alongside the k-tile stride.
+                uint32_t bScaleKBRowTotal = (mxScaleBKBRowTotal != 0) ? mxScaleBKBRowTotal : (MX_CAP_KB * 2);
+                Gemm::Tile::MxScaleGmToL1A(l1MxScaleATensorList[l1ListId],
+                               gmMxScaleA[static_cast<int64_t>(kTileIdx) * MX_CAP_KB], mRound, colsT, scaleRowBytes,
+                               MX_CAP_KB);
+                Gemm::Tile::MxScaleGmToL1B(l1MxScaleBTensorList[l1ListId],
+                               gmMxScaleB[static_cast<int64_t>(kTileIdx) * bScaleKTilteStep], colsT, nRound,
+                               bScaleKBRowTotal, MX_CAP_KB);
+            }
 
             // If the number of preload instructions reaches the upper limit, perform an mmad calculation on L1 tile
             if (preloadCount == PRELOAD_STAGES) {
@@ -239,10 +285,18 @@ public:
             flagGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(ptrSoftFlagBase_) +
                                        (expertPerRank_ + AscendC::GetBlockIdx()) * FLAGSTRIDE);
             AscendC::DataCopy(flagGlobal, l1FTensor[target * 16], FLAGSTRIDE);
-        } else {
+        } else if (flag != 0) {
+            // GMM1-tail C2V notification to the AIV SwiGLU: id = passed base +
+            // round offset on tag 0x2 (SwigluWaitGmm1 waits there).
             for (; syncGroupIdx <= target; syncGroupIdx++) {
-                int32_t flagId = syncGroupIdx / 15 + flag;
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flagId);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flag + syncGroupIdx / 15);
+            }
+        } else {
+            // GMM2 combine catch-up: ids placed behind the dispatch and C2V
+            // segments (see CatchupFlagIdBase in const_args.hpp).
+            for (; syncGroupIdx <= target; syncGroupIdx++) {
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
+                    ZBAL_CATCHUP_ID_BASE(expertPerRank_) + syncGroupIdx / 15);
             }
         }
     }
@@ -283,6 +337,18 @@ private:
         if constexpr (std::is_same_v<ElementA, int8_t>) {
             l1STensor = resource.l1Buf.template GetBufferByByte<uint64_t>(l1SOffset);
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
+        }
+        if constexpr (IS_MX_FP8) {
+            // e8m0 scale tiles directly after the B stages; they share the A/B
+            // stage event flags (staged and consumed together with the data).
+            uint32_t l1MxScaleAOffset = l1SOffset;
+            uint32_t l1MxScaleBOffset = l1MxScaleAOffset + L1_MX_SCALE_A_TILE_SIZE * L1_STAGES;
+            for (uint32_t i = 0; i < L1_STAGES; ++i) {
+                l1MxScaleATensorList[i] =
+                    resource.l1Buf.template GetBufferByByte<uint8_t>(l1MxScaleAOffset + L1_MX_SCALE_A_TILE_SIZE * i);
+                l1MxScaleBTensorList[i] =
+                    resource.l1Buf.template GetBufferByByte<uint8_t>(l1MxScaleBOffset + L1_MX_SCALE_B_TILE_SIZE * i);
+            }
         }
         if (ptrSoftFlagBase_ != nullptr) {
             // Initialize the flag matrix (structure as below):
@@ -364,7 +430,18 @@ private:
                 if ((mPartIdx == 0) && (kPartIdx == 0)) {
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[params.l1ListId]);
                 }
-                copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, L1A_LAYOUT);
+                if constexpr (IS_MX_FP8) {
+                    // Official adv_api whole-tensor form: the FULL L1 stage tile
+                    // is passed and the sub-tile m/k window is selected inside
+                    // the fused load via the start positions (payload + e8m0
+                    // companion scale in ONE LoadData instruction).
+                    Gemm::Tile::MxLoadL1ToL0A(l0ATile.template ReinterpretCast<MxL0ElementA>(), l1ATensor,
+                                              l1MxScaleATensorList[params.l1ListId], mPartActual, kPartActual,
+                                              L1TileShape::M, mPartIdx * (L0TileShape::M / 16),
+                                              kPartIdx * (L0TileShape::K / 32), MX_CAP_KB);
+                } else {
+                    copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, L1A_LAYOUT);
+                }
                 if ((mPartIdx == mPartLoop - 1) && (kPartIdx == kPartLoop - 1)) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[params.l1ListId]);
                 }
@@ -382,7 +459,16 @@ private:
                     if ((kPartIdx == 0) && (nPartIdx == 0)) {
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[params.l1ListId]);
                     }
-                    copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, L1B_LAYOUT);
+                    if constexpr (IS_MX_FP8) {
+                        // Official v1.6.3 fused mx load: payload + e8m0
+                        // companion scale in ONE LoadData instruction.
+                        Gemm::Tile::MxLoadL1ToL0B(l0BTile.template ReinterpretCast<MxL0ElementB>(), l1BTile,
+                                                  l1MxScaleBTensorList[params.l1ListId], kPartActual, nPartActual,
+                                                  kPartIdx * (L0TileShape::K / 32),
+                                                  static_cast<uint64_t>(L0B_TILE_SIZE) * l0BListId, MX_CAP_KB);
+                    } else {
+                        copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, L1B_LAYOUT);
+                    }
                     if ((kPartIdx == kPartLoop - 1) && (nPartIdx == nPartLoop - 1)) {
                         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[params.l1ListId]);
                     }
@@ -405,7 +491,14 @@ private:
                             unitFlag = 0b10;
                         }
                     }
-                    tileMmad(l0CTile, l0ATile, l0BTile, mPartActual, nPartActual, kPartActual, initC, unitFlag);
+                    if constexpr (IS_MX_FP8) {
+                        // MxTileMmad consumes the L0 mx-format tensors.
+                        tileMmad(l0CTile, l0ATile.template ReinterpretCast<MxL0ElementA>(),
+                                 l0BTile.template ReinterpretCast<MxL0ElementB>(), mPartActual, nPartActual,
+                                 kPartActual, initC, unitFlag);
+                    } else {
+                        tileMmad(l0CTile, l0ATile, l0BTile, mPartActual, nPartActual, kPartActual, initC, unitFlag);
+                    }
 
                     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
                     l0BListId = (l0BListId + 1 < L0B_STAGES) ? (l0BListId + 1) : 0;
@@ -446,7 +539,7 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
             }
 #ifdef __TILE_SYNC__
-            if (params.flag > 0) {
+            if (params.flag > 0 && params.syncLoopIdx >= 0) {
                 int32_t flagId = params.flag + params.syncLoopIdx / 8;
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flagId);
             }
@@ -459,6 +552,8 @@ private:
     AscendC::LocalTensor<ElementB> l1BTensorList[L1_STAGES];
     AscendC::LocalTensor<uint64_t> l1STensor;
     AscendC::LocalTensor<int32_t> l1FTensor;
+    AscendC::LocalTensor<uint8_t> l1MxScaleATensorList[L1_STAGES];  // MX fp8 e8m0 (zZ)
+    AscendC::LocalTensor<uint8_t> l1MxScaleBTensorList[L1_STAGES];  // MX fp8 e8m0 (nN)
     int32_t syncGroupIdx;
     int32_t l1AEventList[L1_STAGES];
     int32_t l1BEventList[L1_STAGES];

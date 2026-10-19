@@ -18,6 +18,7 @@ using namespace AscendC;
 
 #include "kernel_operator.h"
 
+#include "zbal_catlass_compat.h"
 #include "catlass/catlass.hpp"
 #include "catlass/arch/arch.hpp"
 #include "catlass/epilogue/dispatch_policy.hpp"
@@ -37,14 +38,20 @@ using namespace AscendC;
 
 #include "dispatch_ffn_combine_kernel/utils/select_helper.hpp"
 #include "dispatch_ffn_combine_kernel/utils/const_args.hpp"
+#include "dispatch_ffn_combine_kernel/utils/mx_gemm_copies.hpp"
+#include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_swiglu_mx.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling_data.h"
 #include "dispatch_ffn_combine_kernel.hpp"
 
 using namespace Catlass;
 
 namespace ZbalCam {
-#define TemplateMMA2AClass typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_
-#define TemplateMMA2ACFunc AType_, BType_, CType_, TB_, Nz_
+// ScenarioPolicy_ (policy/scenario_policy.hpp): prefill default keeps every
+// existing instantiation source-compatible; decode TUs pass ZbalCam::DecodePolicy.
+// The default lives ONLY in this class declaration — the TemplateMMA2AClass macro
+// is reused by the member definitions below, where a repeated default is illegal.
+#define TemplateMMA2AClass typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, typename ScenarioPolicy_
+#define TemplateMMA2ACFunc AType_, BType_, CType_, TB_, Nz_, ScenarioPolicy_
 
 using namespace AscendC;
 
@@ -101,7 +108,8 @@ __aicore__ inline void CopyMoeInitRoutingQuantV2TilingDataGMToLocal(
     CopyGatherOutTilingDataGMToLocal(&src->gatherOutComputeParamsOp, &dst->gatherOutComputeParamsOp);
 }
 
-template <TemplateMMA2AClass>
+template <typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_,
+          typename ScenarioPolicy_ = ZbalCam::PrefillPolicy>
 class DispatchFFNCombine
 {
 public:
@@ -160,6 +168,8 @@ private:
     uint64_t initRoutingQuantTilingKey;
     uint32_t execFlag_;
     uint64_t moeWorkspaceOffset_ = 0;
+    __gm__ uint64_t *profBuf_ = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
+    uint64_t profTracePerCore_ = 0;       // ZBAL_PROF ring capacity per core
 };
 
 template <TemplateMMA2AClass>
@@ -211,6 +221,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
         &tiling->cocTiling.moeInitRoutingQuantV2TilingData, &moeInitRoutingQuantV2TilingData);
     initRoutingQuantTilingKey = tiling->cocTiling.initRoutingQuantTilingKey;
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
+    profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
+    profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
 
     // Defer epMetaGM dereference to the AIV-only code path.
     // Reading CommGroupInfo on AIC cores can trigger MTE OOB faults
@@ -249,7 +261,16 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     LayoutB layoutB1 = LayoutBInitializer<LayoutB, BType_>::create(k, n);
     LayoutB layoutB2 = LayoutBInitializer<LayoutB, BType_>::create(k2, n2);
     using LayoutC = layout::RowMajor;
-    using L1TileShape = GemmShape<128, 256, 512>; // M, N, K
+    constexpr bool kIsMxFp8 = Gemm::Tile::IsMxFp8Payload<AType_>::value;
+    using AType = Gemm::GemmType<AType_, layout::RowMajor>;
+    using BType = Gemm::GemmType<BType_, LayoutB>;
+    using CType = Gemm::GemmType<float16_t, layout::RowMajor>;
+    using D1Type = typename std::conditional<kIsMxFp8, Gemm::GemmType<AType_, layout::RowMajor>,
+                                             Gemm::GemmType<int8_t, layout::RowMajor>>::type;
+
+    using D2Type =
+        typename std::conditional<std::is_same_v<CType_, bfloat16_t>, Gemm::GemmType<bfloat16_t, layout::RowMajor>,
+                                  Gemm::GemmType<CType_, layout::RowMajor>>::type;
 
     constexpr uint32_t workspaceStages = 2;
     constexpr uint32_t preloadStages = 1;
@@ -258,42 +279,107 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     constexpr uint32_t l0BStages = 2;
     constexpr uint32_t l0CStages = 1;
 
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+    using L1TileShape = GemmShape<128, 256, 512>; // M, N, K
+
     using DispatchPolicy = Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, l1Stages, l0AStages, l0BStages,
                                                                 l0CStages, enableUnitFlag, enableShuffleK>;
 
     using L0TileShape = GemmShape<128, 256, 128>;
-    using AType = Gemm::GemmType<int8_t, layout::RowMajor>;
-    using BType = Gemm::GemmType<int8_t, LayoutB>;
-    using CType = Gemm::GemmType<float16_t, layout::RowMajor>;
-    using D1Type = Gemm::GemmType<int8_t, layout::RowMajor>;
-
-    using D2Type =
-        typename std::conditional<std::is_same_v<CType_, bfloat16_t>, Gemm::GemmType<bfloat16_t, layout::RowMajor>,
-                                  Gemm::GemmType<CType_, layout::RowMajor>>::type;
+    // MX fp8 route A: AType_/BType_ now flow into GMM1's BlockMmad (int8 TUs pass
+    // int8_t and stay byte-identical). GMM2 consumes the SwiGLU requant rows:
+    // int8 rows in the int8 TUs, MX fp8 payload + e8m0 rows in the fp8 TUs.
 
     using BlockMmad = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape, AType, BType, CType>;
+#endif
     constexpr uint32_t ubStages = 2;
 
-    using EpilogueDispatchPolicy1 = Epilogue::EpilogueAtlasA2PerTokenDequantSwigluQuant<ubStages>;
+    // MX fp8: the GMM1 accumulator already carries the e8m0 block scales, so the
+    // SwiGLU epilogue drops the per-token scale1 multiply (MX policy variant).
+    using EpilogueDispatchPolicy1 = typename std::
+        conditional<kIsMxFp8, Epilogue::EpilogueAtlasA2SwigluQuantMx<ubStages>,
+                    Epilogue::EpilogueAtlasA2PerTokenDequantSwigluQuant<ubStages>>::type;
 
+    // MX fp8: swap GMM1's TileMmad for the direct-Mmad wrapper on the L0 mx
+    // tensor types (catlass TileMmad's class-scope accumulator selector is not
+    // guaranteed to know the CANN fp8 typedefs, and its tensor params would be
+    // typed by the payload type, not the mx L0 type).
+    using MxTileMmadT = Gemm::Tile::MxTileMmad<typename Gemm::Tile::MxL0Element<AType_>::type,
+                                               typename Gemm::Tile::MxL0Element<BType_>::type>;
+    using TileMmadT =
+        typename std::conditional<kIsMxFp8, MxTileMmadT,
+                                  Gemm::Tile::TileMmad<ArchTag, AType, BType, void>>::type;
+    // MX: the e8m0 scale companion area consumes L0B space alongside the payload;
+    // 2 ping-pong stages of 32KB payload + scale overflow the 64KB L0B (device
+    // error 507015, bisect 2026-09-30) — single-buffer L0B for the fp8 GEMM1.
+    using DispatchPolicyMx = Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, l1Stages, l0AStages, 1, l0CStages,
+                                                                 enableUnitFlag, enableShuffleK>;
+    // MX scale capacities: official MX examples only exercise L1 K <= 256
+    // (<= 8 kb capacity, scale RC strides <= 4). K = 512 (stride 8) leaves the
+    // l0scale companion merge silently ineffective on this hardware, so the
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+    // fp8 GEMM1 gets a dedicated L1TileShape with K = 256 (example53 range).
+    using MxL1TileShape = GemmShape<128, 256, 256>;
+    using BlockMmadMx = Gemm::Block::BlockMmad<DispatchPolicyMx, MxL1TileShape, L0TileShape, AType, BType, CType, void,
+                                               Gemm::Tile::TileCopy<ArchTag, AType, BType, CType, void>, TileMmadT>;
+    using BlockMmadGmm1 = typename std::conditional<kIsMxFp8, BlockMmadMx, BlockMmad>::type;
+
+    // GMM2: int8 requant rows (int8 TUs) vs the MX fp8 pair — same MX machinery
+    // as the fp8 GEMM1 (fused LoadData + direct Mmad, single-buffer L0B, K=256
+    // L1 tile). A = fp8 permuted-token rows, B = w2 fp8 zN.
+    using BlockMmad2Int8 = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape,
+                                                  Gemm::GemmType<int8_t, layout::RowMajor>,
+                                                  Gemm::GemmType<int8_t, LayoutB>, CType>;
+    using BlockMmad2Mx = BlockMmadMx;
+    using BlockMmad2 = typename std::conditional<kIsMxFp8, BlockMmad2Mx, BlockMmad2Int8>::type;
+#else
+    // 3510: the legacy BlockMmad templates are not instantiable (their
+    // tile-copy stages live in 2201-only sections). The fp8 TUs run the
+    // official BlockMmadTla components (Gmm1/Gmm2OfficialMx); the kernel
+    // class only needs these element/tile traits from the aliases.
+    struct OffBlockTraits {
+        using ArchTag = Arch::AtlasA2;
+        using L1TileShape = GemmShape<128, 256, 256>;
+        using ElementA = AType;
+        using ElementB = BType;
+        using ElementC = CType;
+        using ElementAccumulator = float;
+    };
+    using BlockMmad = OffBlockTraits;
+    using BlockMmadMx = OffBlockTraits;
+    using BlockMmadGmm1 = OffBlockTraits;
+    using BlockMmad2Int8 = OffBlockTraits;
+    using BlockMmad2Mx = OffBlockTraits;
+    using BlockMmad2 = OffBlockTraits;
+#endif
     using ScaleType = Gemm::GemmType<uint64_t, layout::VectorLayout>;
     using PerTokenScaleType = Gemm::GemmType<float, layout::VectorLayout>;
     using ElementMulType = Gemm::GemmType<float, layout::RowMajor>;
     using TileElemWiseMuls = Epilogue::Tile::TileElemWiseMuls<ArchTag, ElementMulType, 0>;
 
-    using TileCopy1 = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, D1Type>;
+    // TileCopy1's CopyUb2GmD is only exercised by the int8 requant epilogue;
+    // the MX epilogue stores via explicit DataCopyPad, so alias the fp8 D
+    // element through int8 (same width) to keep the tile-copy traits known.
+    using D1CopyType =
+        typename std::conditional<kIsMxFp8, Gemm::GemmType<int8_t, layout::RowMajor>, D1Type>::type;
+    using TileCopy1 = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, D1CopyType>;
     using BlockEpilogue1 = Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy1, CType, PerTokenScaleType, D1Type,
                                                           TileElemWiseMuls, TileCopy1>;
 
-    using EpilogueDispatchPolicy2 = Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>;
+    // MX fp8: gmC2 is already dequantized fp16 (GMM2 MX Mmad merged every
+    // scale) — the combine epilogue only splits and pushes, no per-token scale.
+    using EpilogueDispatchPolicy2 = typename std::
+        conditional<kIsMxFp8, Epilogue::EpilogueAtlasA2CopyV2<ubStages>,
+                    Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>>::type;
     using TileCopy2 = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, D2Type>;
     using BlockEpilogue2 =
         Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy2, CType, PerTokenScaleType, D2Type, TileCopy2>;
 
     using BlockScheduler = typename Gemm::Block::GemmIdentityBlockSwizzle<9, 1>;
     using ElementGroupList = int64_t;
-    using MatmulKernel = Gemm::Kernel::DispatchFFNCombineKernel<BlockMmad, BlockScheduler, ElementGroupList,
-                                                                BlockEpilogue1, BlockEpilogue2>;
+    using MatmulKernel =
+        Gemm::Kernel::DispatchFFNCombineKernel<BlockMmadGmm1, BlockScheduler, ElementGroupList, BlockEpilogue1,
+                                               BlockEpilogue2, BlockMmad2, ScenarioPolicy_>;
 
     LayoutA layoutA1{static_cast<uint32_t>(m), static_cast<uint32_t>(k)};
     LayoutA layoutA2{static_cast<uint32_t>(m), static_cast<uint32_t>(k2)};
@@ -304,7 +390,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 
     GemmCoord problemShape{static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)};
 
-    uint32_t epilogueCoreNum = aivNum / 2;
+    // A5 autotune winner (combo_c34_ru256_epi): all AIV cores run the combine epilogue.
+    uint32_t epilogueCoreNum = aivNum;
     uint32_t epilogueGranularity = expertPerRank - 1;
 
     typename MatmulKernel::Params params{problemShape,
@@ -343,6 +430,14 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                          epMetaGM_,
                                          moeInitRoutingQuantV2TilingData};
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
+    // Prof ring base reaches both core types via tiling (AIC cannot deref epMetaGM).
+    // Lane layout is derived on device (ProfLane: block-major triple per block).
+    params.profBuf = profBuf_;
+    params.profTracePerCore = profTracePerCore_;
+    // (MX note: SetMMLayoutTransform for the official MX blocks now lives in
+    // the block constructor itself - Gmm1OfficialMx's MmadMx dispatch policy
+    // enables the unit flag; the former ZBAL_AIC_STAGE-guarded toggles here
+    // died with that fwk-era two-stage injection, nothing defines it anymore.)
     MatmulKernel kernel(params);
     kernel(params);
 }

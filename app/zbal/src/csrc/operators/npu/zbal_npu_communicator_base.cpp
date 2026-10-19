@@ -15,9 +15,6 @@
 #include "zbal_bootstrap_default.h"
 #include "zbal_trace_viewer_dumper.h"
 #include "zbal_npu_operators.h"
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-#include "zbal_kernel_fused_deep_moe_tiling.h"
-#endif
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
 #endif
@@ -170,8 +167,9 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
                                                 << PROF_TRACING_COUNT_DEFAULT);
     }
 
-    /* calculate memory size required */
-    uint64_t traceMemorySize = traceCap * maxAivCores_ * sizeof(uint64_t);
+    /* calculate memory size required: aiv lanes + one paired aic lane per block */
+    uint64_t totalLanes = maxAivCores_ + maxAivCores_ / 2;
+    uint64_t traceMemorySize = traceCap * totalLanes * sizeof(uint64_t);
     ZBAL_LOG_DEBUG("Perf tracing max count " << traceCap << ", memory consumption " << traceMemorySize << " bytes");
 
     /* allocate host memory */
@@ -244,9 +242,17 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
     }
 
     uint64_t *hostPerf = reinterpret_cast<uint64_t *>(meta.hostMemoryForProfiling);
-    for (uint64_t i = 0; i < maxAivCores_; i++) {
+    // Mixed AIC/AIV kernels (dfc) record into a block-major triple layout:
+    //   lane 3b+0 = AIC b, 3b+1 = AIV block b subblock 0, 3b+2 = subblock 1,
+    // so each AIC sits next to its two AIVs.  Pure-AIV collective kernels still
+    // use lane = GetBlockIdx() within [0, maxAivCores_); their records appear
+    // under the triple naming — only relevant when both run in one dump window.
+    const uint64_t totalLanes = maxAivCores_ + maxAivCores_ / 2;
+    for (uint64_t i = 0; i < totalLanes; i++) {
         uint64_t *coreBlock = hostPerf + i * meta.tracePointPerCore;
-        std::string tid = "aiv " + std::to_string(i);
+        std::string tid = ((i % 3) == 0)
+                              ? ("aic " + std::to_string(i / 3))
+                              : ("aiv " + std::to_string(i / 3) + "." + std::to_string(i % 3 - 1));
 
         for (uint64_t j = ZBAL_PROFILING_DEVICE_TRACE_OFF; j < meta.tracePointPerCore; j++) {
             uint64_t record = coreBlock[j];
@@ -383,80 +389,6 @@ int32_t NpuCommunicatorBase::CombineLowLatency(const zbal_tensor_info_t *expandX
                                    stream, GetMetaInfo(), flags);
 }
 
-#if defined(ZBAL_ASCEND_NPU_A3) && defined(ZBAL_FUSED_DEEP_MOE_ENABLED)
-// ---------------------------------------------------------------------------
-// Per-operator state for fused_deep_moe.
-// ---------------------------------------------------------------------------
-struct FusedMoeTilingState : public OpTilingBase {
-    static constexpr uint32_t kMaxSlots = 512;
-
-    void *devBuf = nullptr;               // base of kMaxSlots × sizeof(TilingData) device buffer
-    std::map<int64_t, uint32_t> bsToSlot; // batch_size → slot index
-    uint32_t nextSlot = 0;                // next free slot index
-
-    ~FusedMoeTilingState() override
-    {
-        if (devBuf != nullptr) {
-            DlCannApi::AclrtFree(devBuf);
-            devBuf = nullptr;
-        }
-    }
-};
-
-int32_t NpuCommunicatorBase::FusedDeepMoe(
-    const zbal_tensor_info_t *x, const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *gmm1Weight,
-    const zbal_tensor_info_t *gmm1Scale, const zbal_tensor_info_t *gmm2Weight, const zbal_tensor_info_t *gmm2Scale,
-    const zbal_tensor_info_t *expertScales, const zbal_tensor_info_t *expertSmoothScales,
-    const zbal_tensor_info_t *shareGmm1Weight, const zbal_tensor_info_t *shareGmm1Scale,
-    const zbal_tensor_info_t *shareGmm2Weight, const zbal_tensor_info_t *shareGmm2Scale,
-    const zbal_tensor_info_t *shareSmoothScales, const zbal_tensor_info_t *xActiveMask,
-    const zbal_tensor_info_t *output, const zbal_tensor_info_t *shareOutput, const zbal_tensor_info_t *expertTokenNums,
-    const zbal_tensor_info_t *workspace, int64_t moeExpertNum, int64_t quantMode, int64_t globalBs, int64_t gmm1HLen,
-    int64_t shareGmm1HLen, bool isTensorList, aclrtStream stream, int64_t flags) noexcept
-{
-    auto &tiling = opTilings_.GetOrCreate<FusedMoeTilingState>("fused_moe");
-
-    if (tiling.devBuf == nullptr) {
-        size_t totalSize =
-            static_cast<size_t>(FusedMoeTilingState::kMaxSlots) * sizeof(ZbalCam::FusedDeepMoeTilingData);
-        auto ret = DlCannApi::AclrtMalloc(&tiling.devBuf, totalSize, ACL_MEM_MALLOC_NORMAL_ONLY);
-        if (ret != 0 || tiling.devBuf == nullptr) {
-            ZBAL_LOG_ERROR("FusedDeepMoe: failed to allocate device tiling buffer ("
-                           << FusedMoeTilingState::kMaxSlots << " slots, " << totalSize << " bytes), ret=" << ret);
-            return static_cast<int32_t>(ret);
-        }
-    }
-
-    int64_t bs = static_cast<int64_t>(x->shape[0]);
-
-    /* Find or allocate a tiling slot for this batch size */
-    uint32_t slotIdx = 0;
-    bool needTilingCopy = true;
-    auto it = tiling.bsToSlot.find(bs);
-    if (it != tiling.bsToSlot.end()) {
-        slotIdx = it->second;
-        needTilingCopy = false; // tiling already cached for this bs
-    } else {
-        if (tiling.nextSlot >= FusedMoeTilingState::kMaxSlots) {
-            ZBAL_LOG_ERROR("FusedDeepMoe: out of tiling slots (max=" << FusedMoeTilingState::kMaxSlots << ")");
-            return -1;
-        }
-        slotIdx = tiling.nextSlot++;
-        tiling.bsToSlot[bs] = slotIdx;
-    }
-
-    void *slotAddr =
-        static_cast<uint8_t *>(tiling.devBuf) + static_cast<size_t>(slotIdx) * sizeof(ZbalCam::FusedDeepMoeTilingData);
-
-    int32_t result = ZBALOpFusedDeepMoe(
-        x, expertIds, gmm1Weight, gmm1Scale, gmm2Weight, gmm2Scale, expertScales, expertSmoothScales, shareGmm1Weight,
-        shareGmm1Scale, shareGmm2Weight, shareGmm2Scale, shareSmoothScales, xActiveMask, output, shareOutput,
-        expertTokenNums, workspace, moeExpertNum, quantMode, globalBs, gmm1HLen, shareGmm1HLen, isTensorList, slotAddr,
-        options_.name, stream, GetMetaInfo(), GetMetaInfo(), flags, needTilingCopy);
-    return result;
-}
-#endif // ZBAL_ASCEND_NPU_A3 && ZBAL_FUSED_DEEP_MOE_ENABLED
-
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
 // ---------------------------------------------------------------------------
 // Per-operator state for dispatch_ffn_combine.
@@ -482,7 +414,8 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
     const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
-    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags) noexcept
+    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
+    int64_t scenarioMode) noexcept
 {
     auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>("dispatch_ffn_combine");
 
@@ -521,7 +454,8 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
 
     return ZBALOpDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                     workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr,
-                                    options_.name, stream, GetMetaInfo(), flags, needTilingCopy);
+                                    options_.name, stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy,
+                                    scenarioMode);
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
