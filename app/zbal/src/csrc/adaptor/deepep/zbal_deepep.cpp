@@ -65,14 +65,19 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t softFlagBaseSize = ceilUp(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16, 512);
 
     // Moe local workspace: quantized tokens + per-token dynamic quant scales.
-    // These replace the old exchange-window offsets in the original HCCL version.
-    size_t moeExpandedXSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * (K + 512), 512);
-    // MXFP8 e8m0 rows: [maxOutputSize, Align32(Ceil(K/32))] — mirrors the host-side
+    // Rows = max(maxOutputSize, M*topK): the moe gather writes every M*topK
+    // pair at its global sorted slot (mirrors CalcDispatchFFNCombineWorkspaceSize).
+    size_t moeSrcRows = static_cast<size_t>(M) * topKU;
+    if (moeSrcRows < static_cast<size_t>(maxOutputSizeU)) {
+        moeSrcRows = static_cast<size_t>(maxOutputSizeU);
+    }
+    size_t moeExpandedXSize = ceilUp(moeSrcRows * (K + 512), 512);
+    // MXFP8 e8m0 rows: [moeSrcRows, Align32(Ceil(K/32))] — mirrors the host-side
     // CalcDispatchFFNCombineWorkspaceSize slot placed right after moeExpandedX (all three
     // copies of this layout must stay in lockstep).
     size_t mxScaleRow = ((static_cast<size_t>(K) + 31) / 32 + 31) & ~static_cast<size_t>(31);
-    size_t moeXScale8Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * mxScaleRow, 512);
-    size_t moePerTokenScaleSizeW = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
+    size_t moeXScale8Size = ceilUp(moeSrcRows * mxScaleRow, 512);
+    size_t moePerTokenScaleSizeW = ceilUp(moeSrcRows * sizeof(float), 512);
     // Combine local workspace: dequantized output (replaces offsetD in exchange window).
     size_t ptrCombineOutputSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int16_t), 512);
 

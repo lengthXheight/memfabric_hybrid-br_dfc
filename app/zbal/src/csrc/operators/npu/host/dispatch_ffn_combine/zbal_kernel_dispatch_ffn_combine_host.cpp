@@ -225,13 +225,20 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t sumBeforeRankSize = CeilUpTiling(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t),
                                             GM_ALIGN_SIZE);
     size_t softFlagBaseSize = CeilUpTiling(static_cast<size_t>(EP + 1) * sizeof(int32_t) * FLAGSTRIDE, GM_ALIGN_SIZE);
+    // Source-side rows = max(maxOutputSize, M*topK): the moe gather writes
+    // every M*topK pair at its global sorted slot, while maxOutputSize only
+    // caps the received rows (gmA/gmC).
+    size_t moeSrcRows = static_cast<size_t>(M) * topK;
+    if (moeSrcRows < static_cast<size_t>(maxOutputSize)) {
+        moeSrcRows = static_cast<size_t>(maxOutputSize);
+    }
     // Moe local workspace: quantized tokens + per-token quant scales.
-    size_t moeExpandedXSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * (K + 512), GM_ALIGN_SIZE);
+    size_t moeExpandedXSize = CeilUpTiling(moeSrcRows * (K + 512), GM_ALIGN_SIZE);
     // MXFP8 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
     size_t mxScaleBytes = (static_cast<size_t>(K) + 31) / 32;
     size_t mxScaleRow = (mxScaleBytes + 31) & ~static_cast<size_t>(31);
-    size_t moeXScale8Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * mxScaleRow, GM_ALIGN_SIZE);
-    size_t moePerTokenScaleSizeW = CeilUpTiling(static_cast<size_t>(maxOutputSize) * sizeof(float), GM_ALIGN_SIZE);
+    size_t moeXScale8Size = CeilUpTiling(moeSrcRows * mxScaleRow, GM_ALIGN_SIZE);
+    size_t moePerTokenScaleSizeW = CeilUpTiling(moeSrcRows * sizeof(float), GM_ALIGN_SIZE);
     // Combine local workspace: dequantized output.
     size_t ptrCombineOutputSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t), GM_ALIGN_SIZE);
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +

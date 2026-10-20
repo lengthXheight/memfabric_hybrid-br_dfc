@@ -67,9 +67,9 @@ extern "C" __global__ __aicore__ void dispatch_ffn_combine_fp8e5m2(GM_ADDR x, GM
                                                                     uint32_t srcDataType)
 {
     /* FKL single-source form (see the e4m3 TU note): real kernel parameters,
-     * no io-slot/ctrl-block indirection. This flavor kept icache_preload
-     * through its green fwk runs (only e4m3's had to go). */
-    icache_preload(8);
+     * no io-slot/ctrl-block indirection. No icache_preload: it faulted on the
+     * fwk dav-3510-vec pass (removed from every 3510 FKL TU after it took down
+     * the e5m2 t16384-k16 exact run with a device 507015). */
 
     __gm__ const DispatchFFNCombineTilingData *tiling_data =
         reinterpret_cast<__gm__ DispatchFFNCombineTilingData *>(tilingGM);

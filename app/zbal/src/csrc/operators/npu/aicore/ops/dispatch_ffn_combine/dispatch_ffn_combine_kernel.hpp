@@ -1311,6 +1311,7 @@ private:
             }
 
             // --- Read token counts from LOCAL state window (pushed by remote) ---
+            WaitCountsDone(params, dstEpIdx);
             // DCCI before read because remote rank's MTE3 writes go through L2.
             {
                 GM_ADDR cntAddr = GetZbalStateAddr(&epZbalContext_, params.rank,
@@ -1386,6 +1387,61 @@ private:
                     remoteMoeGva_[r] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
                 }
             }
+        }
+    }
+
+    // Reader half of the counts-done handshake: counts publishing has no
+    // cross-rank ordering against the aggregation, nor intra-rank core
+    // ordering (the own row comes from another AIV core), so wait for the
+    // source's done flag before reading its counts row. VECIN poll, not
+    // dcci+scalar: only this pattern is proven observable here.
+    CATLASS_DEVICE
+    void WaitCountsDone(const Params &params, int32_t srcRank)
+    {
+        constexpr uint32_t kUbTop = 192 * 1024;
+        constexpr uint32_t vBuf = kUbTop - 32;  // 32B VECIN buffer at top
+        constexpr uint32_t kSlotDwords = DFC_STATE_CNT_DONE_STRIDE / sizeof(int32_t);
+        AscendC::GlobalTensor<int32_t> doneGm;
+        doneGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+            GetZbalStateAddr(&epZbalContext_, params.rank,
+                DFC_STATE_CNT_DONE_OFFSET + static_cast<uint64_t>(srcRank) * DFC_STATE_CNT_DONE_STRIDE)));
+        do {
+            AscendC::LocalTensor<int32_t> vecUb(AscendC::TPosition::VECIN, vBuf, kSlotDwords);
+            AscendC::DataCopy(vecUb, doneGm, kSlotDwords);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+            if (static_cast<uint32_t>(vecUb(0)) == crossRankFlagValue_) {
+                break;
+            }
+            SPIN_WAIT_CYCLES();
+        } while (true);
+    }
+
+    // Publisher half of the counts-done handshake: flag via 32B DataCopy (the
+    // write path the reader's VECIN poll is proven to observe) only after the
+    // counts copies are drained - MTE3 issue order does not imply the data
+    // reached the coherence point. One 32B slot per source: a whole-block
+    // DataCopy over 4B-packed flags would clear the next sources'.
+    CATLASS_DEVICE
+    void PublishCountsDone(const Params &params, uint32_t startRank, uint32_t endRank)
+    {
+        constexpr uint32_t kSlotDwords = DFC_STATE_CNT_DONE_STRIDE / sizeof(int32_t);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        constexpr uint32_t kDoneUbOff = 192 * 1024 - 2 * 32;
+        AscendC::LocalTensor<int32_t> doneUb = resource.ubBuf.template GetBufferByByte<int32_t>(kDoneUbOff);
+        for (uint32_t i = 0; i < kSlotDwords; i++) {
+            doneUb.SetValue(static_cast<int32_t>(i), 0);
+        }
+        doneUb.SetValue(0, static_cast<int32_t>(crossRankFlagValue_));
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        for (uint32_t r = startRank; r < endRank; r++) {
+            AscendC::GlobalTensor<int32_t> dstGm;
+            dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+                GetZbalStateAddr(&epZbalContext_, r,
+                    DFC_STATE_CNT_DONE_OFFSET + params.rank * DFC_STATE_CNT_DONE_STRIDE)));
+            AscendC::DataCopy(dstGm, doneUb, kSlotDwords);
         }
     }
 
@@ -1475,6 +1531,8 @@ private:
                 AscendC::DataCopy(dstGm, cntUb, totalExperts);
             }
         }
+
+        PublishCountsDone(params, startRank, endRank);
     }
 
     CATLASS_DEVICE
@@ -2142,28 +2200,34 @@ private:
                 workspaceOffset += aligned;
             }
 
-            // Moe local workspace: quantized tokens + per-token dynamic quant scales.
-            // Replaces the old exchange-window based offsets (offsetA / offsetPeerPerTokenScale).
+            // Moe local workspace: quantized tokens + per-token quant scales.
+            // Rows = max(maxOutputSize, M*topK) - the gather writes every M*topK
+            // pair at its global sorted slot (mirror of
+            // CalcDispatchFFNCombineWorkspaceSize).
+            int64_t moeSrcRows = static_cast<int64_t>(params.problemShape.m()) * params.topK;
+            if (moeSrcRows < static_cast<int64_t>(params.maxOutputSize)) {
+                moeSrcRows = static_cast<int64_t>(params.maxOutputSize);
+            }
             ptrMoeExpandedX = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * (params.problemShape.k() + ALIGN_512);
+                int64_t sz = moeSrcRows * (params.problemShape.k() + ALIGN_512);
                 workspaceOffset += (sz + 511) & ~511;
             }
 
-            // MXFP8 block-scale pull buffer: [maxOutputSize, Align32(Ceil(K/32))] int8 rows.
+            // MXFP8 block-scale pull buffer: [moeSrcRows, Align32(Ceil(K/32))] int8 rows.
             // Layout must match host CalcDispatchFFNCombineWorkspaceSize (after moeExpandedX,
             // before moePerTokenScaleW). Unused by the int8 path.
             ptrMoeXScale8 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
                 int64_t scaleRow = (scaleBytes + 31) & ~31;
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * scaleRow;
+                int64_t sz = moeSrcRows * scaleRow;
                 workspaceOffset += (sz + 511) & ~511;
             }
 
             ptrMoePerTokenScale = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * sizeof(float);
+                int64_t sz = moeSrcRows * sizeof(float);
                 workspaceOffset += (sz + 511) & ~511;
             }
 
