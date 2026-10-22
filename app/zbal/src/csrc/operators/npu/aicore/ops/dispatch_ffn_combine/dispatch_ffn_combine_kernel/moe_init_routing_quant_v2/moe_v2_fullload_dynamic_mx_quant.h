@@ -223,7 +223,6 @@ __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::ComputeExpertTokenC
             lastExpertId++;
         }
     }
-#ifndef __CCE_KT_TEST__
     expertTokensCount.SetValue(lastExpertId, tokenCount);
     if (this->expertTokensCountOrCumsumFlag == EXERPT_TOKENS_CUMSUM) {
         lastExpertId++;
@@ -238,7 +237,6 @@ __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::ComputeExpertTokenC
         DataCopyPad(expertTokensCountOrCumsumGm, expertTokensCount, copyParams);
     }
     expertTokensCopyOutQueue_.FreeTensor(expertTokensCount);
-#endif
 }
 
 template <typename T, typename FP8T>

@@ -40,6 +40,7 @@ private:
     __aicore__ inline void CopyOutTokenGm();
     __aicore__ inline void CopyOutExpertTokensCumsum(bool isTail);
     __aicore__ inline void CopyOutExpertTokensCount(bool isTail);
+    __aicore__ inline void ReduceCountSlots();
 
 private:
     TPipe *pipe;
@@ -52,6 +53,7 @@ private:
     GlobalTensor<int32_t> expandedExpertIdxGm;
     GlobalTensor<int32_t> expertIdxValueGm;
     GlobalTensor<int32_t> expandedRowIdxGm;
+    GlobalTensor<int32_t> countSlotsGm;
 
     LocalTensor<int32_t> expertTokenIdxOutLocal;
 
@@ -76,10 +78,29 @@ private:
     int32_t firstExpertId = -1;
 
     int32_t expertTokenValue = 0;
+
+    // Slot mode replaces the count-window atomic add: its UB reads cannot be
+    // fenced, so the next stage's TPipe could reuse the tensor mid-read.
+    int64_t slotStride = 0;  // int32 words per core slot
+    bool useCountSlots = false;
 };
 
 __aicore__ inline void MoeV2ExpertTokenOut::InitLocal()
 {
+    if (this->useCountSlots) {
+        // Zero the whole slot: the copies below only cover this core's ranges.
+        LocalTensor<int32_t> zeroLocal = expertTokenIdxCopyInQueue.AllocTensor<int32_t>();
+        Duplicate<int32_t>(zeroLocal, 0, this->expertNumUbAlign);
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        for (int64_t off = 0; off < this->slotStride; off += this->expertNumUbAlign) {
+            int64_t len = Min(this->expertNumUbAlign, this->slotStride - off);
+            DataCopyExtParams zeroParams{static_cast<uint16_t>(1), static_cast<uint32_t>(len * sizeof(int32_t)), 0, 0,
+                                         0};
+            DataCopyPad(countSlotsGm[this->blockIdx * this->slotStride + off], zeroLocal, zeroParams);
+        }
+        SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        expertTokenIdxCopyInQueue.FreeTensor(zeroLocal);
+    }
     LocalTensor<int32_t> tokenIdxLocal = expertTokenIdxCopyOutQueue.AllocTensor<int32_t>();
     Duplicate<int32_t>(tokenIdxLocal, 0, this->expertNumUbAlign);
     expertTokenIdxCopyOutQueue.EnQue<int32_t>(tokenIdxLocal);
@@ -125,7 +146,7 @@ __aicore__ inline void MoeV2ExpertTokenOut::GetExpertTokenCount(int32_t curExper
             SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
             CopyOutExpertTokensCumsum(false);
             CopyOutExpertTokensCount(false);
-            SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+            SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
             Duplicate<int32_t>(this->expertTokenIdxOutLocal, 0, this->expertNumUbAlign);
             SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
             this->firstExpertId += this->expertNumUbAlign;
@@ -156,12 +177,6 @@ __aicore__ inline void MoeV2ExpertTokenOut::CopyOutExpertTokensCumsum(bool isTai
     if (this->dropPadMode != DROPLESS_MODE || expertTokensCountOrCumsumFlag != EXERPT_TOKENS_CUMSUM) {
         return;
     }
-#ifdef __CCE_KT_TEST__
-    // CPU twin debugging cannot use multi-core sync, so index may contain uninitialized dirty data; handle specially
-    if (this->firstExpertId > expertTokensCountOrCumsumGm.GetSize()) {
-        return;
-    }
-#endif
     int64_t copyLength = isTail ? this->lastExpertId - this->firstExpertId + 1 : this->expertNumUbAlign;
     int64_t end = this->expertNum - this->firstExpertId;
     for (int64_t i = 0; i < copyLength; i++) {
@@ -184,13 +199,13 @@ __aicore__ inline void MoeV2ExpertTokenOut::CopyOutExpertTokensCumsum(bool isTai
     DataCopyExtParams copyParams{static_cast<uint16_t>(1), static_cast<uint32_t>(copyLength * sizeof(int32_t)), 0, 0,
                                  0};
     SetAtomicAdd<int32_t>();
-#ifndef __CCE_KT_TEST__
     DataCopyPad(expertTokensCountOrCumsumGm[this->firstExpertId], this->expertTokenIdxOutLocal, copyParams);
-#endif
     SetAtomicNone();
+    // Drain before the caller resets this tensor, or the reset races the read.
+    SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
     if (isTail && end > this->expertNumUbAlign) {
         int64_t remainderLength = end - copyLength;
-        SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+        SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         Duplicate<int32_t>(this->expertTokenIdxOutLocal, this->expertTokenValue, this->expertNumUbAlign);
         SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
         int64_t loopTimes = remainderLength / this->expertNumUbAlign + 1;
@@ -202,6 +217,7 @@ __aicore__ inline void MoeV2ExpertTokenOut::CopyOutExpertTokensCumsum(bool isTai
             DataCopyPad(expertTokensCountOrCumsumGm[this->lastExpertId + 1 + this->expertNumUbAlign * i],
                         this->expertTokenIdxOutLocal, params);
             SetAtomicNone();
+            SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
         }
     }
 }
@@ -211,10 +227,14 @@ __aicore__ inline void MoeV2ExpertTokenOut::CopyOutExpertTokensCount(bool isTail
     int64_t copyLength = isTail ? this->lastExpertId - this->firstExpertId + 1 : this->expertNumUbAlign;
     DataCopyExtParams copyParams{static_cast<uint16_t>(1), static_cast<uint32_t>(copyLength * sizeof(int32_t)), 0, 0,
                                  0};
-#ifdef __CCE_KT_TEST__
-    // CPU twin debugging skips output copies
-    return;
-#endif
+    if (this->useCountSlots) {
+        // Plain copy into this core's own slot: unlike the atomic add it is
+        // fenced by MTE3_S, so no later reset or TPipe reuse can race the read.
+        DataCopyPad(countSlotsGm[this->blockIdx * this->slotStride + this->firstExpertId],
+                    this->expertTokenIdxOutLocal, copyParams);
+        SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        return;
+    }
     SetAtomicAdd<int32_t>();
     if (this->dropPadMode == DROP_PAD_MODE && expertTokensBeforeCapacityFlag > EXERPT_TOKENS_NONE) {
         DataCopyPad(expertTokensBeforeCapacityGm[this->firstExpertId], this->expertTokenIdxOutLocal, copyParams);
@@ -223,6 +243,9 @@ __aicore__ inline void MoeV2ExpertTokenOut::CopyOutExpertTokensCount(bool isTail
         DataCopyPad(expertTokensCountOrCumsumGm[this->firstExpertId], this->expertTokenIdxOutLocal, copyParams);
     }
     SetAtomicNone();
+    // The atomic copy reads UB asynchronously; without this drain the next
+    // stage's TPipe reuses the region and stale data leaks into the counts.
+    SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
 }
 
 __aicore__ inline void MoeV2ExpertTokenOut::CopyOutTokenGm()
@@ -248,9 +271,38 @@ __aicore__ inline void MoeV2ExpertTokenOut::SyncAll()
     if (coreNum == 1) {
         return;
     }
-#ifndef __CCE_KT_TEST__
     AscendC::SyncAll();
-#endif
+}
+
+__aicore__ inline void MoeV2ExpertTokenOut::ReduceCountSlots()
+{
+    // Runs on one core between two SyncAll barriers: every slot is complete
+    // after the first, and no core may reuse UB before the window write ends.
+    LocalTensor<int32_t> accLocal = this->expertTokenIdxOutLocal;
+    Duplicate<int32_t>(accLocal, 0, this->expertNumUbAlign);
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+    int64_t cores = this->srcToDstTilingData->needCoreNum;
+    for (int64_t c = 0; c < cores; c++) {
+        for (int64_t off = 0; off < this->slotStride; off += this->expertNumUbAlign) {
+            int64_t len = Min(this->expertNumUbAlign, this->slotStride - off);
+            LocalTensor<int32_t> slotLocal = expertTokenIdxCopyInQueue.AllocTensor<int32_t>();
+            DataCopyExtParams inParams{static_cast<uint16_t>(1), static_cast<uint32_t>(len * sizeof(int32_t)), 0, 0, 0};
+            DataCopyPad(slotLocal, countSlotsGm[c * this->slotStride + off], inParams, {false, 0, 0, 0});
+            expertTokenIdxCopyInQueue.EnQue<int32_t>(slotLocal);
+            LocalTensor<int32_t> slotIn = expertTokenIdxCopyInQueue.DeQue<int32_t>();
+            // DeQue alone does not make the copied words visible to scalar reads.
+            SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+            for (int64_t i = 0; i < len; i++) {
+                accLocal.SetValue(off + i, accLocal.GetValue(off + i) + slotIn.GetValue(i));
+            }
+            expertTokenIdxCopyInQueue.FreeTensor(slotIn);
+        }
+    }
+    DataCopyExtParams outParams{static_cast<uint16_t>(1), static_cast<uint32_t>(this->expertNum * sizeof(int32_t)), 0,
+                                0, 0};
+    SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+    DataCopyPad(expertTokensCountOrCumsumGm, accLocal, outParams);
+    SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
 }
 
 template <typename TilingData>
@@ -295,6 +347,19 @@ __aicore__ inline void MoeV2ExpertTokenOut::Init(GM_ADDR expertTokensCountOrCums
                                      this->coreNum * 2);
 
     this->expertNumUbAlign = Min(Align(this->expertNum, sizeof(int32_t)), MAX_EXPERT_NUM);
+    // Slot mode sums the whole expert range in one accumulator, so it is off
+    // above MAX_EXPERT_NUM, where the out tensor is capped.
+    this->useCountSlots = (this->dropPadMode == DROPLESS_MODE &&
+                           this->expertTokensCountOrCumsumFlag == EXERPT_TOKENS_COUNT &&
+                           this->expertNum <= MAX_EXPERT_NUM);
+    this->slotStride = Align(this->expertNum, 8);
+    if (this->useCountSlots) {
+        // Slots sit past the expertIdxValue tail, which the sort stage's
+        // scratch has released; the host workspace reserves room there.
+        int64_t slotBase = Align(Align(this->totalLength, sizeof(int32_t)) * 2 + this->coreNum * 2, 8);
+        countSlotsGm.SetGlobalBuffer((__gm__ int32_t *)workspace + slotBase,
+                                     this->srcToDstTilingData->needCoreNum * this->slotStride);
+    }
     pipe->InitBuffer(copyInQueue, 1, this->perLoopRows * BLOCK_BYTES);
     pipe->InitBuffer(expertTokenIdxCopyInQueue, 1, this->expertNumUbAlign * sizeof(int32_t));
     pipe->InitBuffer(expertTokenIdxCopyOutQueue, 1, (this->expertNumUbAlign + EXPERT_ID_VALUE_NUM) * sizeof(int32_t));
@@ -315,9 +380,18 @@ __aicore__ inline void MoeV2ExpertTokenOut::Process()
         CopyIn(loops - 1);
         Compute(loops - 1);
         CopyOutTokenGm();
-        expertTokenIdxCopyOutQueue.FreeTensor(this->expertTokenIdxOutLocal);
     }
     this->SyncAll();
+    if (this->useCountSlots) {
+        // The out tensor is the accumulator, so it is freed only after the reduce.
+        if (this->blockIdx == 0) {
+            ReduceCountSlots();
+        }
+        this->SyncAll();
+    }
+    if (this->blockIdx < this->srcToDstTilingData->needCoreNum) {
+        expertTokenIdxCopyOutQueue.FreeTensor(this->expertTokenIdxOutLocal);
+    }
 }
 
 }  // namespace MoeInitRoutingQuantV2

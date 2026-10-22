@@ -200,7 +200,8 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     uint32_t n2 = K;
     uint32_t k2 = N / 2;
 
-    size_t expandedRowIdxSize = CeilUpTiling(static_cast<size_t>(AlignUp(M, 256)) * topK * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t expandedRowIdxSize =
+        CeilUpTiling(static_cast<size_t>(AlignUp(M, 256)) * topK * sizeof(int32_t), GM_ALIGN_SIZE);
     // Token counts live in the zbal exchange window, not in this workspace.
     size_t cumsumMMSize =
         CeilUpTiling(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t), GM_ALIGN_SIZE);
@@ -316,6 +317,18 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     uint32_t topK = static_cast<uint32_t>(expertIds->shape[1]);
     uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
 
+    // The per-group flag layout on tag 0x2 (dispatch ids 0..8, resident 9/10,
+    // notify 9..17, catch-up base 20) only holds expertPerRank <= 128; larger
+    // grids exhaust the 32 ids and cross-release the waits into a deadlock
+    // (e512-p2, epr=256).
+    if (expertPerRank > 128U) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: expertPerRank exceeds the supported maximum, expertPerRank="
+                       << expertPerRank << ", worldSize=" << epRankSize
+                       << ", expertNum=" << expertPerRank * epRankSize << ", maxSupported=128"
+                       << "\n");
+        return -1;
+    }
+
     auto &info = tilingData.dispatchFFNCombineInfo;
     info.M = M;
     info.K = K;
@@ -351,7 +364,18 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     optiling::MoeInitRoutingQuantV2TilingBase initRoutingTiler;
     int64_t inputXDtypeSize = sizeof(int16_t); // bf16/fp16
     int64_t scaleDim0 = 0;
-    int64_t ubSize = 261888;  // 256KB routing-tiler UB (A5 autotune winner)
+    // The routing tiler sizes its TPipe queues from ubSize and must be fed the
+    // chip's usable figure: AscendC GetUBSizeInBytes() only exists for arch
+    // 3003/3113/3510 (it returns 0 on 2201, so A3 keeps the platform's 192KB);
+    // on 950PR (3510) GetRuntimeUBSize() = 256KB gross minus the 8KB VF-stack
+    // reserve (kernel_operator_sys_var_intf.h: RESERVED_UB_SIZE = 8 * 1024) =
+    // 248KB. Budgeting above it admits one-core-sort layouts that overrun the
+    // reserve (deterministic 507015 at t1024 x topK=8 under the 256KB gross).
+#ifdef ZBAL_ASCEND_NPU_A3
+    int64_t ubSize = 192 * 1024;
+#else
+    int64_t ubSize = 248 * 1024;
+#endif
     int64_t expertCapacity = 0;
     int64_t expertNum = static_cast<int64_t>(expertPerRank) * epRankSize;
     int64_t activeNum = 0;

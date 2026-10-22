@@ -387,6 +387,20 @@ def _ref_weight_batch(q, ls, bank, fp8_fmt, fp8_w1_bank, fp8_w2_bank):
     return w1_e, w2_e
 
 
+def reference_on_cpu():
+    """Run the fp32 reference on the host instead of the NPU.
+
+    A3 (910_9382) faults (507057) in the device-side reference chain after the
+    DFC op although the op itself is exact, so the host is the reference there;
+    A5 keeps the device path.
+    """
+    try:
+        name = torch.npu.get_device_name()
+    except Exception:
+        return False
+    return "950" not in name
+
+
 def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_w1_bank=None, x_mx=None,
                            fp8_w2_bank=None, return_pairs=False, rank=None):
     """Pure-torch fp32 reference of the dispatch_ffn_combine math chain.
@@ -404,12 +418,27 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     prebuilt fp32 bank for all ranks OOMs the device - and chunked to bound
     the transient fp32 working set)."""
     F = torch.nn.functional
+    # A3's device-side fp32 reference chain faults (507057) after the DFC op
+    # although the op itself is exact, so the reference runs on the host there
+    # and the result is moved back for the caller.
+    use_cpu = reference_on_cpu()
+    out_dev = x.device
+    if use_cpu:
+        bank = {q: tuple(t.cpu() for t in v) for q, v in bank.items()}
+        if fp8_w1_bank is not None:
+            fp8_w1_bank = {q: tuple(t.cpu() for t in v) for q, v in fp8_w1_bank.items()}
+        if fp8_w2_bank is not None:
+            fp8_w2_bank = {q: tuple(t.cpu() for t in v) for q, v in fp8_w2_bank.items()}
+        if x_mx is not None:
+            x_mx = x_mx.cpu()
+        x, eid, esc = x.cpu(), eid.cpu(), esc.cpu()
+    dev = x.device
     bs, h = x.shape
     tk = eid.shape[1]
     ffn = bank[0][0].shape[2]
     g2 = ffn // 2
-    out = torch.zeros((bs, h), dtype=torch.float32, device=x.device)
-    tok_all = torch.arange(bs, device=x.device).repeat_interleave(tk)
+    out = torch.zeros((bs, h), dtype=torch.float32, device=dev)
+    tok_all = torch.arange(bs, device=dev).repeat_interleave(tk)
     eid_flat = eid.long().view(-1)
     src = (x_mx if x_mx is not None else x).to(torch.float32)
     wts_all = esc.view(-1).to(torch.float32)
@@ -433,18 +462,29 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
             for g0 in range(0, len(group), _ref_chunk_size(h, ffn)):
                 sub = group[g0:g0 + _ref_chunk_size(h, ffn)]
                 flat = [i for _, idxs in sub for i in idxs]
+                # Index with a device tensor: indexing an NPU tensor by a Python
+                # list routes through an implicit host-to-device copy that faults
+                # on A3 with 507057 (SUSPECT REMOTE ERROR), while an explicit
+                # device index tensor is the supported path on both chips.
+                flat_t = torch.tensor(flat, dtype=torch.long, device=src.device)
+                tok_sel = tok_all.index_select(0, flat_t)
                 w1_e, w2_e = _ref_weight_batch(q, [e % nle for e, _ in sub], bank, fp8_fmt, fp8_w1_bank,
                                                fp8_w2_bank)
-                rows = src[tok_all[flat]].view(len(sub), c, h)
+                rows = src.index_select(0, tok_sel).view(len(sub), c, h)
                 y1 = torch.bmm(rows, w1_e)
                 hid = F.silu(y1[..., :g2]) * y1[..., g2:]
                 if fp8_fmt is not None and fp8_w2_bank is not None:
                     hid = mx_quant_along(hid, fp8_fmt, axis=2)[2]
                 y2 = torch.bmm(hid, w2_e)
-                yw = y2 * wts_all[flat].view(len(sub), c, 1)
-                out.index_add_(0, tok_all[flat], yw.reshape(-1, h))
+                yw = y2 * wts_all.index_select(0, flat_t).view(len(sub), c, 1)
+                out.index_add_(0, tok_sel, yw.reshape(-1, h))
                 if return_pairs:
-                    contribs[flat] = yw.reshape(-1, h)
+                    contribs.index_copy_(0, flat_t, yw.reshape(-1, h))
+                if os.environ.get("ZBAL_REF_SYNC", "") == "1":
+                    # Force this bucket to complete so a fault is attributed to it.
+                    torch.npu.synchronize()
+                    print(f"REFSYNC rank={getattr(reference_dispatch_ffn, '_rank', -1)} q={q} "
+                          f"flat={len(flat)} c={c} ok", file=sys.stdout, flush=True)
         if rank is None or q != rank:
             bank.pop(q, None)
             if fp8_w1_bank is not None:
@@ -452,6 +492,10 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
             if fp8_w2_bank is not None:
                 fp8_w2_bank.pop(q, None)
             torch.npu.empty_cache()
+    if use_cpu:
+        out = out.to(out_dev)
+        if contribs is not None:
+            contribs = contribs.to(out_dev)
     if return_pairs:
         return out, contribs
     return out

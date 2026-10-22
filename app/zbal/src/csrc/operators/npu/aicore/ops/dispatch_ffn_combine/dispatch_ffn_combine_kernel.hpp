@@ -1426,8 +1426,10 @@ private:
     void PublishCountsDone(const Params &params, uint32_t startRank, uint32_t endRank)
     {
         constexpr uint32_t kSlotDwords = DFC_STATE_CNT_DONE_STRIDE / sizeof(int32_t);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID3);
+        // MTE3_S, not MTE3_V: this runs on the scalar pipe, which never
+        // observes a vector wait, so the done flag would race the counts.
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
         constexpr uint32_t kDoneUbOff = 192 * 1024 - 2 * 32;
         AscendC::LocalTensor<int32_t> doneUb = resource.ubBuf.template GetBufferByByte<int32_t>(kDoneUbOff);
         for (uint32_t i = 0; i < kSlotDwords; i++) {
