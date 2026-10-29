@@ -638,6 +638,10 @@ private:
             AscendC::GlobalTensor<OffScale> ogmScaleB;
             ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.ptrScale1) +
                                       static_cast<int64_t>(groupIdx) * perExpertScaleB);
+            if (currentM <= L1TileShape::M) {
+                ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
             auto tB =
                 tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
             auto tScaleB = tla::MakeTensor(
@@ -831,6 +835,10 @@ private:
             AscendC::GlobalTensor<OffScale> ogmScaleB;
             ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.ptrScale2) +
                                       static_cast<int64_t>(groupIdx) * perExpertScaleB);
+            if (currentM <= L1TileShape::M) {
+                ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
             AscendC::GlobalTensor<OffC> ogmC;
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC2) + gmGroupOffsetC);
             // C must land in GM, not linger in this AIC's L2: the combine

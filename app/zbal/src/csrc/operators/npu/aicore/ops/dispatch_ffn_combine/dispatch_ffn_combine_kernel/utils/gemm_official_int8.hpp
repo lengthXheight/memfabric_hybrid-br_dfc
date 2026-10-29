@@ -155,8 +155,9 @@ void Gmm1OfficialInt8(Params const &params, uint32_t coreIdx, uint32_t coreNum, 
                                  static_cast<int64_t>(groupIdx) * kTotal * nTotal,
                              reinterpret_cast<__gm__ uint64_t *>(params.ptrScale1) +
                                  static_cast<int64_t>(groupIdx) * nTotal,
-                             reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC) + gmGroupOffsetC, false, coreIdx,
-                             coreNum, startCoreIdx1, nullptr, 0, OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
+                             reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC) + gmGroupOffsetC,
+                             currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, nullptr, 0,
+                             OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
         AscendC::PipeBarrier<PIPE_ALL>();
         if ((groupIdx + 1) == static_cast<uint32_t>(params.epilogueGranularity) &&
             (groupIdx < static_cast<uint32_t>(params.expertPerRank) - 1)) {
@@ -212,9 +213,9 @@ void Gmm2OfficialInt8(Params const &params)
                                  static_cast<int64_t>(groupIdx) * kTotal * nTotal,
                              reinterpret_cast<__gm__ uint64_t *>(params.ptrScale2) +
                                  static_cast<int64_t>(groupIdx) * nTotal,
-                            reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2) + gmGroupOffsetC, false, coreIdx,
-                            coreNum, startCoreIdx, &syncGroupIdx2, groupIdx, L1TileShape::M, L1TileShape::N,
-                            params.expertPerRank);
+                             reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2) + gmGroupOffsetC,
+                             currentM <= L1TileShape::M, coreIdx, coreNum, startCoreIdx, &syncGroupIdx2, groupIdx,
+                             L1TileShape::M, L1TileShape::N, params.expertPerRank);
         preCurrentmSum += currentM;
         gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
         gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
