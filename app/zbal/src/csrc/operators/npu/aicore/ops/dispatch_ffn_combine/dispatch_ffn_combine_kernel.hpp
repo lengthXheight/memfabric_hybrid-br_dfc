@@ -1722,6 +1722,12 @@ private:
         // decode fixed-slot variants arrive with P1.
         CountSourcePreamble(params);
 
+        // WAW barrier: core 1 zeroes the exchange-window counts while the MOE
+        // stage writes them (AtomicAdd or overwrite) with no ordering between
+        // the two. SyncAll<true> drains all pipes before the barrier, so the
+        // zeroes finish before any core enters the MOE stage.
+        AscendC::SyncAll<true>();
+
         // MOE writes token counts directly to the zbal exchange window at
         // offset 0 (equivalent to original HCCL shmem).  Each rank's MOE
         // atomically adds to its own exchange window region.  CrossRankSync
