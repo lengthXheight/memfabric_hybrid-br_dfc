@@ -42,6 +42,7 @@
 #include "policy/scenario_policy.hpp"
 #include "policy/prefill_policy.hpp"
 #include "policy/decode_policy.hpp"
+#include "policy/prefill_planner.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_v2_fullload_dynamic_quant.h"
 #include "dispatch_ffn_combine_kernel/unpermute/moe_token_unpermute.h"
 #include "dispatch_ffn_combine_kernel/utils/get_tensor_addr.hpp"
@@ -149,6 +150,8 @@ public:
         uint32_t rankSize;
         int32_t ubMoveNum;
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
+        uint32_t balanceToken = 0;
+        uint32_t balanceSlots = 0;
         GM_ADDR epMetaGM;  // raw pointer, dereferenced only by AIV cores
         __gm__ uint64_t *profBuf = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
         uint64_t profTracePerCore = 0;       // ring capacity per core
@@ -523,10 +526,14 @@ private:
         if (syncGroupIdx > targetGroup) {
             return;
         }
+        // Pure AIC starvation window at this group boundary: the wait returns only
+        // after the AIV pull (token rows + foreign weight prefetch) of the group landed.
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
             AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
             syncgmmIdx++;
         }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
     }
 
     CATLASS_DEVICE void Gmm2WaitSwiglu(Params const &params)
@@ -616,28 +623,32 @@ private:
         int64_t preCurrentmSum = 0;
         BlockScheduler blockScheduler1;
         uint32_t startCoreIdx1 = 0;
-        for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+        const uint32_t groups1 = PlanGroupCount(params);
+        const uint32_t gran1 = groups1 - 1;
+        for (uint32_t groupIdx = 0; groupIdx < groups1; ++groupIdx) {
+            uint32_t currentM = PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
             } else if (preCurrentmSum + currentM >= params.maxOutputSize) {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
+
+            // wait current group dispatch done
             Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
 
-            // Per-expert w1 payload ([k,n] ND slab, listLen==1 packing) and
-            // e8m0 scale ([n,kbRowB] rows; the python packer pads kb to the
-            // L1 k-tile capacity 8B per 256 k, so the column stride is
-            // kbRowB, not the RoundUp(kb,2) MakeMxScaleLayout assumes).
+            // local slab for home experts, prefetch slot for foreign experts
             int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
             uint32_t kbRowB = ((kTotal + 255) / 256) * 8;
             int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * kbRowB;
+            const uint32_t eid1 = PlanExpert(params, groupIdx);
+            const int32_t slot1 = PlanSlot(params, groupIdx);
+            const uint64_t w1Base1 = PlanWeightBase(params, slot1, 0);
+            const uint64_t s1Base1 = PlanWeightBase(params, slot1, 1);
+            const int64_t slab1 = PlanSlabIdx(params, eid1, slot1);
             AscendC::GlobalTensor<OffElem> ogmB;
-            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(params.ptrB1) +
-                                 static_cast<int64_t>(groupIdx) * perExpertB);
+            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w1Base1) + slab1 * perExpertB);
             AscendC::GlobalTensor<OffScale> ogmScaleB;
-            ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.ptrScale1) +
-                                      static_cast<int64_t>(groupIdx) * perExpertScaleB);
+            ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(s1Base1) + slab1 * perExpertScaleB);
             if (currentM <= L1TileShape::M) {
                 ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -652,18 +663,6 @@ private:
                 Arch::PositionGM{});
 
             AscendC::GlobalTensor<OffElem> ogmA;
-            // The A payload is the pull-written GATHERED A in the ptrA ws
-            // region: CopyGMToGMPerTokenMx stores each row densely at
-            // layoutA RowMajor(m,k) offset rowStart*K (payload split from the
-            // e8m0 tail, which the pull writes into gmXScale8 at the same
-            // gathered row).  NOT params.ptrA (that param carries xGM_ = the
-            // raw bf16 input, whose bit31-set low word sign-wraps in the tile
-            // path) and NOT ptrMoeExpandedX (that region holds only this
-            // rank's OWN M*topK pairs in expert-major order; reading it at
-            // gathered offsets scrambles every row and leaves rows >= M*topK
-            // zero - the FP8CA misassignment signature: content bad 192/192
-            // with eri/place/unperm all perfect and dead gmC rows exactly
-            // [M*topK, m_total)).
             ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrA) +
                                  static_cast<int64_t>(preCurrentmSum) * kTotal);
             AscendC::GlobalTensor<OffScale> ogmScaleA;
@@ -711,15 +710,16 @@ private:
             startCoreIdx1 = (startCoreIdx1 + coreLoops) % coreNum;
             AscendC::PipeBarrier<PIPE_ALL>();
 
-            if ((groupIdx + 1) == params.epilogueGranularity && (groupIdx < params.expertPerRank - 1)) {
+            if ((groupIdx + 1) == gran1 && (groupIdx + 1 < groups1)) {
+                // notify swiglu to process first gran1 groups output
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
         }
 
-        Gmm1WaitGroups(params, static_cast<uint32_t>(params.expertPerRank - 1), syncgmmIdx, syncGroupIdx);
-
+        // already waited the last group, confirm again here
+        Gmm1WaitGroups(params, groups1 - 1, syncgmmIdx, syncGroupIdx);
         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
     }
 
@@ -797,9 +797,11 @@ private:
         int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
         int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * pairsB;
 
-        uint32_t lastDequantExpertNum = params.expertPerRank;
-        if (params.epilogueGranularity < params.expertPerRank) {
-            lastDequantExpertNum = params.expertPerRank - params.epilogueGranularity;
+        const uint32_t groups2 = PlanGroupCount(params);
+        const uint32_t gran2 = groups2 - 1;
+        uint32_t lastDequantExpertNum = groups2;
+        if (gran2 < groups2) {
+            lastDequantExpertNum = groups2 - gran2;
         }
         BlockScheduler blockScheduler;
         uint32_t startCoreIdx = 0;
@@ -811,15 +813,16 @@ private:
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
-        for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+        for (uint32_t groupIdx = 0; groupIdx < groups2; ++groupIdx) {
+            uint32_t currentM = PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
             } else if (preCurrentmSum + currentM > params.maxOutputSize) {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
-            if (params.expertPerRank > lastDequantExpertNum &&
-                groupIdx + 1 == params.expertPerRank - lastDequantExpertNum) {
+
+            // wait second swiglu done
+            if (groups2 > lastDequantExpertNum && groupIdx + 1 == groups2 - lastDequantExpertNum) {
                 Gmm2WaitSwiglu(params);
             }
 
@@ -829,12 +832,15 @@ private:
             AscendC::GlobalTensor<OffScale> ogmScaleA;
             ogmScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(workspaceInfo.ptrXScale2) +
                                       (gmGroupOffsetA / permStride) * kbRowA);
+            const uint32_t eid2 = PlanExpert(params, groupIdx);
+            const int32_t slot2 = PlanSlot(params, groupIdx);
+            const uint64_t w2Base2 = PlanWeightBase(params, slot2, 2);
+            const uint64_t s2Base2 = PlanWeightBase(params, slot2, 3);
+            const int64_t slab2 = PlanSlabIdx(params, eid2, slot2);
             AscendC::GlobalTensor<OffElem> ogmB;
-            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(params.ptrB2) +
-                                 static_cast<int64_t>(groupIdx) * perExpertB);
+            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w2Base2) + slab2 * perExpertB);
             AscendC::GlobalTensor<OffScale> ogmScaleB;
-            ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.ptrScale2) +
-                                      static_cast<int64_t>(groupIdx) * perExpertScaleB);
+            ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(s2Base2) + slab2 * perExpertScaleB);
             if (currentM <= L1TileShape::M) {
                 ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -937,7 +943,6 @@ private:
         BlockMmad blockMmad(resource);
 
         int64_t gmGroupOffsetA = 0;
-        int64_t gmGroupOffsetB = 0;
         int64_t gmGroupOffsetC = 0;
         uint32_t startCoreIdx = 0;
         uint32_t syncGroupIdx = 0;
@@ -949,8 +954,10 @@ private:
         syncgmmIdx++;
         AscendC::PipeBarrier<PIPE_ALL>();
 
-        for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+        const uint32_t groupsG1 = PlanGroupCount(params);
+        const uint32_t granG1 = groupsG1 - 1;
+        for (uint32_t groupIdx = 0; groupIdx < groupsG1; ++groupIdx) {
+            uint32_t currentM = PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
             } else if (preCurrentmSum + currentM >= params.maxOutputSize) {
@@ -958,9 +965,19 @@ private:
             }
             AscendC::GlobalTensor<ElementB> gmB1;
             AscendC::GlobalTensor<ElementScale> gmS;
-            int32_t arrayGroupIdx = params.listLen == 1 ? 0 : groupIdx;
-            gmB1.SetGlobalBuffer(params.ptrB1);
-            gmS.SetGlobalBuffer(params.ptrScale1);
+            const uint32_t eidG1 = PlanExpert(params, groupIdx);
+            const int32_t slotG1 = PlanSlot(params, groupIdx);
+            const uint64_t w1BaseG1 = PlanWeightBase(params, slotG1, 0);
+            const uint64_t s1BaseG1 = PlanWeightBase(params, slotG1, 1);
+            const int64_t bSlabG1 = PlanSlabIdx(params, eidG1, slotG1);
+            gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(w1BaseG1) +
+                                 bSlabG1 * params.problemShape.k() * params.problemShape.n());
+            gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(s1BaseG1) + bSlabG1 * params.problemShape.n());
+            if (slotG1 >= 0) {
+                // Slot tensors are freshly MTE3-written by the AIV loader - bypass L2 on the AIC read.
+                gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                gmS.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
             AscendC::PipeBarrier<PIPE_ALL>();
             if (currentM <= L1TileShape::M) {
                 gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
@@ -1011,7 +1028,7 @@ private:
                 int64_t gmOffsetB = layoutB1.GetOffset(offsetB);
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
                 int64_t gmOffsetS =
-                    groupIdx * params.problemShape.n() + blockCoord.n() * L1TileShape::N;  // One scale group per expert
+                    blockCoord.n() * L1TileShape::N;  // scale slab offset lives in the base
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < actualBlockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (actualBlockShape.m() - mBase < MMAD_SAFE_M)
@@ -1046,8 +1063,8 @@ private:
                             int64_t perExpert = static_cast<int64_t>(params.problemShape.n()) * kbRowTotal;
                             int64_t nTileOff =
                                 static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal;
-                            gmMxScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(params.ptrScale1) +
-                                                       static_cast<int64_t>(groupIdx) * perExpert + nTileOff);
+                            gmMxScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(s1BaseG1) +
+                                                       bSlabG1 * perExpert + nTileOff);
                             bScaleKTilteStride = tileKb;
                             bScaleKBRowTotal = kbRowTotal;
                         }
@@ -1055,7 +1072,7 @@ private:
                             params.layoutA.GetTileLayout(MakeCoord(mRows, params.problemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
                         blockMmad(gmA[gmGroupOffsetA + gmOffsetA + (int64_t)mBase * params.problemShape.k()],
-                                  layoutAChunk, gmB1[gmGroupOffsetB + gmOffsetB], layoutB1,
+                                  layoutAChunk, gmB1[gmOffsetB], layoutB1,
                                   gmC[gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n()],
                                   layoutCChunk, gmS[gmOffsetS], layoutScale,
                                   GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, -1, 0, gmMxScaleA,
@@ -1064,7 +1081,7 @@ private:
                 }
             }
 
-            if ((groupIdx + 1) == params.epilogueGranularity && (groupIdx < params.expertPerRank - 1)) {
+            if ((groupIdx + 1) == granG1 && (groupIdx + 1 < groupsG1)) {
                 syncLoopIdx++;
                 if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
                     blockMmad.SynchronizeBlock();
@@ -1075,14 +1092,11 @@ private:
 
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
-            if (params.listLen == 1) {
-                gmGroupOffsetB += inGroupProblemShape.k() * inGroupProblemShape.n();
-            }
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
         }
 
-        Gmm1WaitGroups(params, static_cast<uint32_t>(params.expertPerRank - 1), syncgmmIdx, syncGroupIdx);
+        Gmm1WaitGroups(params, groupsG1 - 1, syncgmmIdx, syncGroupIdx);
 
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
             blockMmad.SynchronizeBlock();
@@ -1119,7 +1133,6 @@ private:
         constexpr bool kGmm2Mx = Gemm::Tile::IsMxFp8Payload<typename BlockMmad2::ElementA>::value;
 
         int64_t gmGroupOffsetA = 0;
-        int64_t gmGroupOffsetB = 0;
         int64_t gmGroupOffsetC = 0;
 
         uint32_t startCoreIdx = 0;
@@ -1128,16 +1141,18 @@ private:
 
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
-        uint32_t lastDequantExpertNum = params.expertPerRank;
+        const uint32_t groupsG2 = PlanGroupCount(params);
+        const uint32_t granG2 = groupsG2 - 1;
+        uint32_t lastDequantExpertNum = groupsG2;
 
-        if (params.epilogueGranularity < params.expertPerRank) {
-            lastDequantExpertNum = params.expertPerRank - params.epilogueGranularity;
+        if (granG2 < groupsG2) {
+            lastDequantExpertNum = groupsG2 - granG2;
         }
 
         AscendC::PipeBarrier<PIPE_ALL>();
 
-        for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+        for (uint32_t groupIdx = 0; groupIdx < groupsG2; ++groupIdx) {
+            uint32_t currentM = PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
             } else if (preCurrentmSum + currentM > params.maxOutputSize) {
@@ -1148,9 +1163,19 @@ private:
             // int8 TUs keep the int8 BlockMmad2; fp8 TUs swap it for the MX variant.
             AscendC::GlobalTensor<typename BlockMmad2::ElementB> gmB2;
             AscendC::GlobalTensor<ElementScale> gmS2;
-            int32_t arrayGroupIdx = params.listLen == 1 ? 0 : groupIdx;
-            gmB2.SetGlobalBuffer(reinterpret_cast<__gm__ typename BlockMmad2::ElementB *>(params.ptrB2));
-            gmS2.SetGlobalBuffer(params.ptrScale2);
+            const uint32_t eidG2 = PlanExpert(params, groupIdx);
+            const int32_t slotG2 = PlanSlot(params, groupIdx);
+            const uint64_t w2BaseG2 = PlanWeightBase(params, slotG2, 2);
+            const uint64_t s2BaseG2 = PlanWeightBase(params, slotG2, 3);
+            const int64_t bSlabG2 = PlanSlabIdx(params, eidG2, slotG2);
+            gmB2.SetGlobalBuffer(reinterpret_cast<__gm__ typename BlockMmad2::ElementB *>(w2BaseG2) +
+                                 bSlabG2 * k2 * n2);
+            gmS2.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(s2BaseG2) + bSlabG2 * n2);
+            if (slotG2 >= 0) {
+                // Slot tensors are freshly MTE3-written by the AIV loader - bypass L2 on the AIC read.
+                gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                gmS2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            }
             if (currentM <= L1TileShape::M) {
                 gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
@@ -1167,8 +1192,7 @@ private:
             // Determine the starting loopIdx of the current core under the current groupIdx
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
             // Loop through the matmul of each groupIdx
-            if (params.expertPerRank > lastDequantExpertNum &&
-                groupIdx + 1 == params.expertPerRank - lastDequantExpertNum) {
+            if (groupsG2 > lastDequantExpertNum && groupIdx + 1 == groupsG2 - lastDequantExpertNum) {
                 Gmm2WaitSwiglu(params);
             }
 
@@ -1189,8 +1213,7 @@ private:
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
                 int64_t gmOffsetB = layoutB2.GetOffset(offsetB);
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-                int64_t gmOffsetS = blockCoord.n() * L1TileShape::N +
-                                    (params.listLen == 1 ? groupIdx * n2 : 0);  // One scale group per expert
+                int64_t gmOffsetS = blockCoord.n() * L1TileShape::N;  // scale slab offset lives in the base
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < actualBlockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (actualBlockShape.m() - mBase < MMAD_SAFE_M)
@@ -1230,14 +1253,14 @@ private:
                             int64_t perExpert2 = static_cast<int64_t>(n2) * kbRowTotal2;
                             int64_t nTileOff2 =
                                 static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal2;
-                            gmMxScaleB2.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(params.ptrScale2) +
-                                                        static_cast<int64_t>(groupIdx) * perExpert2 + nTileOff2);
+                            gmMxScaleB2.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(s2BaseG2) +
+                                                        bSlabG2 * perExpert2 + nTileOff2);
                             bScaleKTilteStride2 = tileKb2;
                             bScaleKBRowTotal2 = kbRowTotal2;
                         }
                         blockMmad(
                             gmPermutedToken[gmGroupOffsetA + gmOffsetA + (int64_t)mBase * inGroupProblemShape.k()],
-                            layoutAChunk, gmB2[gmGroupOffsetB + gmOffsetB], layoutB2,
+                            layoutAChunk, gmB2[gmOffsetB], layoutB2,
                             gmC2[gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n()], layoutCChunk,
                             gmS2[gmOffsetS], layoutScale,
                             GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, chunkSyncIdx, 0,
@@ -1247,9 +1270,6 @@ private:
             }
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
-            if (params.listLen == 1) {
-                gmGroupOffsetB += inGroupProblemShape.k() * inGroupProblemShape.n();
-            }
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
 
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
@@ -1295,9 +1315,10 @@ private:
 
         for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
             if (dstEpIdx != params.rank) {
-                // P0-1: VECIN poll of full 32B GVA slot — bypasses L2, no DCCI.
+                // P0-1: VECIN poll of the full GVA slot — bypasses L2, no DCCI.
+                // The slot carries five GVAs + the flag word (64B).
                 constexpr uint32_t kUbTop = 192 * 1024;
-                constexpr uint32_t vBuf = kUbTop - 32;  // 32B VECIN buffer at top
+                constexpr uint32_t vBuf = kUbTop - 64;  // 64B VECIN buffer at top
                 GM_ADDR slotBase = GetZbalStateAddr(&epZbalContext_, params.rank,
                     DFC_STATE_DISPATCH_GVA_OFFSET + dstEpIdx * metaSlotSize_);
                 AscendC::GlobalTensor<int32_t> slotGm;
@@ -1308,7 +1329,7 @@ private:
                     AscendC::DataCopy(vecUb, slotGm, slotDwords);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-                    if (static_cast<uint32_t>(vecUb(2)) == crossRankFlagValue_) {
+                    if (static_cast<uint32_t>(vecUb(10)) == crossRankFlagValue_) {  // flag word
                         uint32_t lo = static_cast<uint32_t>(vecUb(0));
                         uint32_t hi = static_cast<uint32_t>(vecUb(1));
                         remoteMoeGva_[dstEpIdx] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
@@ -1389,10 +1410,18 @@ private:
             for (int32_t r = 0; r < params.EP; r++) {
                 if (r == params.rank) {
                     remoteMoeGva_[r] = reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX);
+                    remoteW1Gva_[r] = reinterpret_cast<uint64_t>(params.ptrB1);
+                    remoteW2Gva_[r] = reinterpret_cast<uint64_t>(params.ptrB2);
+                    remoteS1Gva_[r] = reinterpret_cast<uint64_t>(params.ptrScale1);
+                    remoteS2Gva_[r] = reinterpret_cast<uint64_t>(params.ptrScale2);
                 } else {
-                    uint32_t lo = static_cast<uint32_t>(metaUb(r * slotDwords));
-                    uint32_t hi = static_cast<uint32_t>(metaUb(r * slotDwords + 1));
-                    remoteMoeGva_[r] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    uint64_t *dst[5] = {&remoteMoeGva_[r], &remoteW1Gva_[r], &remoteW2Gva_[r], &remoteS1Gva_[r],
+                                        &remoteS2Gva_[r]};
+                    for (uint32_t w = 0; w < 5; w++) {
+                        uint32_t lo = static_cast<uint32_t>(metaUb(r * slotDwords + w * 2));
+                        uint32_t hi = static_cast<uint32_t>(metaUb(r * slotDwords + w * 2 + 1));
+                        *dst[w] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+                    }
                 }
             }
         }
@@ -1482,15 +1511,21 @@ private:
 
         constexpr uint32_t kUbSize = 192 * 1024;
 
-        // --- Build GVA+flag slot (32B) ---
+        // --- Build meta slot (five GVAs + flag word) ---
         AscendC::LocalTensor<int32_t> slotUb =
             resource.ubBuf.template GetBufferByByte<int32_t>(kUbSize - metaSlotSize_);
         {
-            uint64_t moeGva = reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX);
-            slotUb.SetValue(0, static_cast<int32_t>(moeGva & 0xFFFFFFFFULL));
-            slotUb.SetValue(1, static_cast<int32_t>((moeGva >> 32) & 0xFFFFFFFFULL));
-            slotUb.SetValue(2, static_cast<int32_t>(crossRankFlagValue_));
-            for (uint32_t i = 3; i < metaDwords; i++) {
+            const uint64_t gvas[5] = {reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX),
+                                      reinterpret_cast<uint64_t>(params.ptrB1),
+                                      reinterpret_cast<uint64_t>(params.ptrB2),
+                                      reinterpret_cast<uint64_t>(params.ptrScale1),
+                                      reinterpret_cast<uint64_t>(params.ptrScale2)};
+            for (uint32_t g = 0; g < 5; g++) {
+                slotUb.SetValue(g * 2, static_cast<int32_t>(gvas[g] & 0xFFFFFFFFULL));
+                slotUb.SetValue(g * 2 + 1, static_cast<int32_t>((gvas[g] >> 32) & 0xFFFFFFFFULL));
+            }
+            slotUb.SetValue(10, static_cast<int32_t>(crossRankFlagValue_));
+            for (uint32_t i = 11; i < metaDwords; i++) {
                 slotUb.SetValue(static_cast<int32_t>(i), 0);
             }
         }
@@ -1618,9 +1653,233 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);
     }
 
-    // Prefill CountSource preamble (plan §4.3, AcquireTokenCounts seam): zero
-    // the exchange-window counts and combine-done slots, flip the pub flag.
-    // Decode (P1) replaces this with fixed-slot initialization.
+    // ================= Prefill expert balance: plan-driven execution =================
+    CATLASS_DEVICE bool BalanceEnabled(Params const &params) const
+    {
+        if constexpr (!ScenarioPolicy::kExpertBalance) {
+            return false;
+        }
+        return params.balanceToken != 0;
+    }
+
+    CATLASS_DEVICE __gm__ int32_t *PlanEntries() const
+    {
+        return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanExpertList);
+    }
+
+    // Compute-list group count: plan listLen, or epr.
+    CATLASS_DEVICE uint32_t PlanGroupCount(Params const &params) const
+    {
+        if constexpr (!ScenarioPolicy::kExpertBalance) {
+            return static_cast<uint32_t>(params.expertPerRank);
+        }
+        if (params.balanceToken == 0) {
+            return static_cast<uint32_t>(params.expertPerRank);
+        }
+        return BalancePlanLen(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanMeta),
+                              static_cast<uint32_t>(params.expertPerRank));
+    }
+
+    // Rows of compute-list group g (cumsumMM expert total in the identity path).
+    CATLASS_DEVICE uint32_t PlanGroupM(Params const &params, uint32_t g) const
+    {
+        if constexpr (!ScenarioPolicy::kExpertBalance) {
+            return cumsumMM((params.EP - 1) * params.expertPerRank + g);
+        }
+        if (params.balanceToken == 0) {
+            return cumsumMM((params.EP - 1) * params.expertPerRank + g);
+        }
+        return BalanceEntryRows(PlanEntries(), g);
+    }
+
+    // Global expert id of compute-list 
+    CATLASS_DEVICE uint32_t PlanExpert(Params const &params, uint32_t g) const
+    {
+        if constexpr (!ScenarioPolicy::kExpertBalance) {
+            return static_cast<uint32_t>(params.rank) * static_cast<uint32_t>(params.expertPerRank) + g;
+        }
+        if (params.balanceToken == 0) {
+            return static_cast<uint32_t>(params.rank) * static_cast<uint32_t>(params.expertPerRank) + g;
+        }
+        return BalanceEntryExpert(PlanEntries(), g);
+    }
+
+    // Prefetch slot marker of plan entry g (-1 local slab, >= 0 slot index).
+    CATLASS_DEVICE int32_t PlanSlot(Params const &params, uint32_t g) const
+    {
+        if constexpr (!ScenarioPolicy::kExpertBalance) {
+            return -1;
+        }
+        if (params.balanceToken == 0) {
+            return -1;
+        }
+        return BalanceEntrySlot(PlanEntries(), g);
+    }
+
+    // slot index for slotted, foreign entries, home local expert index otherwise.
+    CATLASS_DEVICE int64_t PlanSlabIdx(Params const &params, uint32_t eid, int32_t slot) const
+    {
+        return BalanceSlabIdx(eid, slot, static_cast<uint32_t>(params.expertPerRank));
+    }
+
+    // B-operand tensor base for expert eid: local slab for home experts, or the
+    // local prefetch slot region for slotted foreign entries, which: 0=w1 1=scale1 2=w2 3=scale2.
+    CATLASS_DEVICE uint64_t PlanWeightBase(Params const &params, int32_t slot, uint32_t which) const
+    {
+        if (slot >= 0) {
+            GM_ADDR slotBase[4] = {workspaceInfo.ptrSlotW1, workspaceInfo.ptrSlotS1, workspaceInfo.ptrSlotW2,
+                                   workspaceInfo.ptrSlotS2};
+            return reinterpret_cast<uint64_t>(slotBase[which]);
+        }
+        const uint64_t mine[4] = {reinterpret_cast<uint64_t>(params.ptrB1),
+                                  reinterpret_cast<uint64_t>(params.ptrScale1),
+                                  reinterpret_cast<uint64_t>(params.ptrB2),
+                                  reinterpret_cast<uint64_t>(params.ptrScale2)};
+        return mine[which];
+    }
+
+    // Per-expert slab byte stride per weight kind {w1, scale1, w2, scale2},
+    // mirroring the GMM B-operand addressing of the active flavor.
+    CATLASS_DEVICE void BalanceSlotStrides(Params const &params, int64_t (&per)[4]) const
+    {
+        const int64_t kBytes = params.problemShape.k();
+        const int64_t nBytes = params.problemShape.n();
+        per[0] = kBytes * nBytes;
+        per[2] = (nBytes / 2) * kBytes;
+        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
+            per[1] = nBytes * ((kBytes + 255) / 256 * 8);
+            const int64_t kb2 = (nBytes / 2 + 31) / 32;
+            per[3] = kBytes * ((kb2 + 7) / 8 * 8);
+        } else {
+            per[1] = nBytes * static_cast<int64_t>(sizeof(ElementScale));
+            per[3] = kBytes * static_cast<int64_t>(sizeof(ElementScale));
+        }
+    }
+
+    // Prefetch one slotted foreign entry's four weight slabs from its home rank's
+    // GVA into the local slot region, strided across the AIV cores. 
+    CATLASS_DEVICE void BalanceLoadSlotForEntry(Params const &params, __gm__ int32_t *ent, uint32_t listIdx)
+    {
+        const int32_t slot = ent[listIdx * 4 + 3];
+        if (slot < 0) {
+            return;
+        }
+        const uint32_t e = static_cast<uint32_t>(ent[listIdx * 4]);
+        const uint32_t home = e / static_cast<uint32_t>(params.expertPerRank);
+        const int64_t localIdx = static_cast<int64_t>(e % static_cast<uint32_t>(params.expertPerRank));
+        int64_t per[4];
+        BalanceSlotStrides(params, per);
+        uint64_t homeGva[4] = {remoteW1Gva_[home], remoteS1Gva_[home], remoteW2Gva_[home], remoteS2Gva_[home]};
+        GM_ADDR slotBase[4] = {workspaceInfo.ptrSlotW1, workspaceInfo.ptrSlotS1, workspaceInfo.ptrSlotW2,
+                               workspaceInfo.ptrSlotS2};
+        for (uint32_t kind = 0; kind < 4; kind++) {
+            const int64_t bytes = per[kind];
+            const int64_t seg = (bytes + coreNum - 1) / coreNum;
+            const int64_t off = static_cast<int64_t>(coreIdx) * seg;
+            if (off >= bytes) {
+                continue;
+            }
+            const int64_t n = off + seg > bytes ? bytes - off : seg;
+            AscendC::GlobalTensor<int8_t> gmSrc;
+            gmSrc.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(homeGva[kind]) + localIdx * bytes + off);
+            AscendC::GlobalTensor<int8_t> gmDst;
+            gmDst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(slotBase[kind]) +
+                                  static_cast<int64_t>(slot) * bytes + off);
+            CopyGMToGM(gmDst, gmSrc, static_cast<int32_t>(n), 32 * 1024);
+        }
+    }
+
+    // One plan segment's pull: gather tokens from source rank r's moe region
+    CATLASS_DEVICE void BalancePullOneSrc(Params const &params, uint32_t rowStart, int32_t cnt, uint32_t r,
+                                          int32_t srcRowOff, int64_t scaleRow)
+    {
+        if (rowStart >= params.maxOutputSize) {
+            return;
+        }
+        uint32_t rows = static_cast<uint32_t>(cnt);
+        if (rowStart + rows > params.maxOutputSize) {
+            rows = params.maxOutputSize - rowStart;
+        }
+        MatrixCoord offsetA{rowStart, 0};
+        const int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
+        const int64_t gmOffsetPeer = static_cast<int64_t>(srcRowOff) * (params.problemShape.k() + ALIGN_512);
+        AscendC::GlobalTensor<ElementA> gmRemoteA;
+        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[r]));
+        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
+            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow], gmRemoteA[gmOffsetPeer],
+                                 static_cast<int32_t>(rows), params.problemShape.k());
+        } else {
+            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],
+                               static_cast<int32_t>(rows), params.problemShape.k());
+        }
+    }
+
+    // Token-count for the two SwiGLU chunks
+    CATLASS_DEVICE void AccumDequantSums(uint32_t groupIdx, uint32_t currentM, uint32_t gran, uint32_t mos,
+                                         uint32_t &dequantSum1, uint32_t &dequantSum2) const
+    {
+        if (groupIdx + 1 <= gran) {
+            if (dequantSum1 + currentM <= mos) {
+                dequantSum1 += currentM;
+            } else if (dequantSum1 < mos) {
+                dequantSum1 = mos;
+            }
+        }
+        if (groupIdx + 1 > gran && dequantSum1 < mos) {
+            if (dequantSum1 + dequantSum2 + currentM <= mos) {
+                dequantSum2 += currentM;
+            } else if (dequantSum1 + dequantSum2 < mos) {
+                dequantSum2 += mos - dequantSum1 - dequantSum2;
+            }
+        }
+    }
+
+    // Plan-driven pull: gather rows into gmA/gmXScale8 by the plan tables.
+    CATLASS_DEVICE void DispatchPullBalanced(Params const &params, uint16_t &syncgmm1Idx, uint32_t &dequantSum1,
+                                             uint32_t &dequantSum2)
+    {
+        const uint32_t R = static_cast<uint32_t>(params.EP);
+        const uint32_t groups = PlanGroupCount(params);
+        const uint32_t gran = groups - 1;
+        __gm__ int32_t *ent = PlanEntries();
+        __gm__ int32_t *srcCnt = reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt);
+        __gm__ int32_t *srcOff = reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcOff);
+        int64_t scaleRow = 0;
+        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
+            scaleRow = ((static_cast<int64_t>(params.problemShape.k()) + 31) / 32 + 31) & ~31;
+        }
+
+        for (uint32_t listIdx = 0; listIdx < groups; listIdx++) {
+            const uint32_t currentM = PlanGroupM(params, listIdx);
+            const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * 4 + 1]);
+            if (params.balanceSlots > 0) {
+                // prefetch the entry's foreign weight slabs (slot < 0 returns early)
+                BalanceLoadSlotForEntry(params, ent, listIdx);
+            }
+
+            for (uint32_t r = coreIdx; r < R; r += coreNum) {
+                const int32_t cnt = srcCnt[listIdx * R + r];
+                if (cnt <= 0) {
+                    continue;
+                }
+                uint32_t intra = 0;
+                for (uint32_t q = 0; q < r; q++) {
+                    intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
+                }
+                BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
+            }
+            AscendC::SyncAll<true>();
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+            syncgmm1Idx++;
+
+            if (coreIdx == 0) {
+                zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                          static_cast<int>(listIdx), static_cast<uint64_t>(currentM));
+            }
+            AccumDequantSums(listIdx, currentM, gran, params.maxOutputSize, dequantSum1, dequantSum2);
+        }
+    }
+
     CATLASS_DEVICE
     void CountSourcePreamble(Params const &params)
     {
@@ -1754,6 +2013,21 @@ private:
             GetCumsumForMMAIV(tokenPerExpert, cumsumMM, params.expertPerRank, params.rank, params.EP, params);
         }
 
+        // Prefill expert-balance plan on core 0
+        if constexpr (ScenarioPolicy::kExpertBalance) {
+            if (params.balanceToken != 0 && coreIdx == 0) {
+                AscendC::LocalTensor<int32_t> planUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+                BalanceDecideAndWritePlan(
+                    tokenPerExpert, planUb,
+                    workspaceInfo.ptrPlanExpertList, workspaceInfo.ptrPlanListCumsum,
+                    workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff,
+                    workspaceInfo.ptrPlanKeepRows, workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
+                    static_cast<uint32_t>(params.expertPerRank), params.rank,
+                    static_cast<uint32_t>(params.problemShape.m()), static_cast<uint32_t>(params.topK),
+                    params.balanceToken, params.balanceSlots);
+            }
+        }
+
         // Per-rank source-offset accumulator, follows sgl-kernel (original)
         // linear accumulation pattern.  Each core handles one dstEpIdx;
         // prevSum tracks the cumulative offset across expert groups for that
@@ -1771,76 +2045,62 @@ private:
 
         uint32_t prevGroupSum1 = 0, dequantSum1 = 0, dequantSum2 = 0;
 
-        for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
-            for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
-                uint32_t rowStart =
-                    (dstEpIdx == 0 ? 0 : cumsumMM((dstEpIdx - 1) * params.expertPerRank + groupIdx)) + prevGroupSum1;
-                if (rowStart < params.maxOutputSize) {
-                    uint32_t rows = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-                    if (rowStart + rows > params.maxOutputSize) {
-                        rows = params.maxOutputSize - rowStart;
+        if (BalanceEnabled(params)) {
+            DispatchPullBalanced(params, syncgmm1Idx, dequantSum1, dequantSum2);
+        } else {
+            for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
+                uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+                for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
+                    uint32_t rowStart =
+                        (dstEpIdx == 0 ? 0 : cumsumMM((dstEpIdx - 1) * params.expertPerRank + groupIdx)) + prevGroupSum1;
+                    if (rowStart < params.maxOutputSize) {
+                        uint32_t rows = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
+                        if (rowStart + rows > params.maxOutputSize) {
+                            rows = params.maxOutputSize - rowStart;
+                        }
+                        // Linear accumulation of source offset per rank (original
+                        // sgl-kernel pattern).  Each core handles one dstEpIdx;
+                        // rowSrc advances by rows each group, no table lookup needed.
+                        uint32_t rowSrc = prevSum;
+                        prevSum += rows;
+                        // Read from the source rank's moe workspace via published GVA
+                        // (for dstEpIdx == rank this is the local ptrMoeExpandedX),
+                        // using the original deep-ep per-token MTE2 read path.
+                        uint64_t otherGva = remoteMoeGva_[dstEpIdx];
+                        AscendC::GlobalTensor<ElementA> gmRemoteA;
+                        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(otherGva));
+                        MatrixCoord offsetA{rowStart, 0};
+                        int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
+                        int64_t gmOffsetPeer =
+                            static_cast<int64_t>(rowSrc) * (params.problemShape.k() + ALIGN_512);
+                        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> ||
+                                    std::is_same_v<ElementA, fp8_e5m2_t>) {
+                            // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
+                            int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
+                            int64_t scaleRow = (scaleBytes + 31) & ~31;
+                            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow],
+                                                gmRemoteA[gmOffsetPeer], rows, params.problemShape.k());
+                        } else {
+                            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer], rows,
+                                            params.problemShape.k());
+                        }
                     }
-                    // Linear accumulation of source offset per rank (original
-                    // sgl-kernel pattern).  Each core handles one dstEpIdx;
-                    // rowSrc advances by rows each group, no table lookup needed.
-                    uint32_t rowSrc = prevSum;
-                    prevSum += rows;
-                    // Read from the source rank's moe workspace via published GVA
-                    // (for dstEpIdx == rank this is the local ptrMoeExpandedX),
-                    // using the original deep-ep per-token MTE2 read path.
-                    uint64_t otherGva = remoteMoeGva_[dstEpIdx];
-                    AscendC::GlobalTensor<ElementA> gmRemoteA;
-                    gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(otherGva));
-                    MatrixCoord offsetA{rowStart, 0};
-                    int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
-                    int64_t gmOffsetPeer =
-                        static_cast<int64_t>(rowSrc) * (params.problemShape.k() + ALIGN_512);
-                    if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> ||
-                                  std::is_same_v<ElementA, fp8_e5m2_t>) {
-                        // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
-                        int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
-                        int64_t scaleRow = (scaleBytes + 31) & ~31;
-                        CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow],
-                                             gmRemoteA[gmOffsetPeer], rows, params.problemShape.k());
-                    } else {
-                        CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer], rows,
-                                           params.problemShape.k());
-                    }
                 }
-            }
-            AscendC::SyncAll<true>();
-            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-            syncgmm1Idx++;
+                AscendC::SyncAll<true>();
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                syncgmm1Idx++;
 
-            // Per-group ready instant for pipeline-overlap analysis: core 0 records
-            // attr lineNo=groupIdx, attr1=currentM right after the release flag, so
-            // the trace viewer can align AIC GMM1 compute against AIV group-ready.
-            if (coreIdx == 0) {
-                zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
-                                          static_cast<int>(groupIdx), static_cast<uint64_t>(currentM));
-            }
-
-            prevGroupSum1 += currentM;
-
-            // Token count and truncation logic for the first SwiGLU operation
-            if (groupIdx + 1 <= params.epilogueGranularity) {
-                if (dequantSum1 + currentM <= params.maxOutputSize) {
-                    dequantSum1 += currentM;
-                } else if (dequantSum1 < params.maxOutputSize) {
-                    dequantSum1 = params.maxOutputSize;
+                if (coreIdx == 0) {
+                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                              static_cast<int>(groupIdx), static_cast<uint64_t>(currentM));
                 }
-            }
 
-            // Token count and truncation logic for the second SwiGLU operation
-            if (groupIdx + 1 > params.epilogueGranularity && dequantSum1 < params.maxOutputSize) {
-                if (dequantSum1 + dequantSum2 + currentM <= params.maxOutputSize) {
-                    dequantSum2 += currentM;
-                } else if (dequantSum1 + dequantSum2 < params.maxOutputSize) {
-                    dequantSum2 += params.maxOutputSize - dequantSum1 - dequantSum2;
-                }
+                prevGroupSum1 += currentM;
+
+                AccumDequantSums(static_cast<uint32_t>(groupIdx), currentM, params.epilogueGranularity,
+                                 params.maxOutputSize, dequantSum1, dequantSum2);
             }
-        }
+        }  // identity pull (else of the balanced pull)
 
         // Copy expert token counts to output (core 0 only).  Moved here from
         // before CrossCoreSetFlag to avoid delaying AIC GMM1 start.
@@ -1872,8 +2132,10 @@ private:
             params.layoutD2,
             static_cast<int32_t>(n2),
             static_cast<int32_t>(L1TileShape::N),
-            // Remote combine workspace GVAs (per-core local cache, no GM)
-            remoteCombineGva_};
+            remoteCombineGva_,
+            BalanceEnabled(params) ? reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt) : nullptr,
+            BalanceEnabled(params) ? reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcOff) : nullptr,
+            BalanceEnabled(params) ? static_cast<int32_t>(PlanGroupCount(params)) : 0};
 
         uint32_t n = params.problemShape.n();
         BlockEpilogue2 blockEpilogue2(resource, epilogueParams);
@@ -1902,7 +2164,10 @@ private:
         // Synchronization signal: SwiGLU notifies GMM2 [1]
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C);
 
-        if ((params.epilogueGranularity < params.expertPerRank && params.epilogueGranularity > 0)) {
+        const uint32_t balGroups = BalanceEnabled(params) ? PlanGroupCount(params)
+                                                          : static_cast<uint32_t>(params.expertPerRank);
+        const uint32_t granEff = BalanceEnabled(params) ? balGroups - 1 : params.epilogueGranularity;
+        if (granEff > 0 && granEff < balGroups) {
             // Synchronous wait: SwiGLU waits for GMM1 [2]
             SwigluWaitGmm1(params);
             AscendC::SyncAll<true>();
@@ -2044,8 +2309,9 @@ private:
         uint32_t preSrcExpertSum = 0;
         uint32_t n2 = params.problemShape.k();
         uint32_t k2 = params.problemShape.n() / 2;
-        for (uint32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-            uint32_t currentExpertM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+        const uint32_t groups = PlanGroupCount(params);
+        for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
+            uint32_t currentExpertM = PlanGroupM(params, groupIdx);
             if (preSrcExpertSum >= params.maxOutputSize) {
                 currentExpertM = 0;
             } else if (preSrcExpertSum + currentExpertM > params.maxOutputSize) {
@@ -2114,6 +2380,20 @@ private:
         GM_ADDR ptrMoePerTokenScale;
         GM_ADDR ptrCombineOutput;
         __gm__ float *ptrSoftFlagBase;
+        
+        // Prefill expert-balance plan tables (policy/prefill_planner.hpp).
+        GM_ADDR ptrPlanExpertList;
+        GM_ADDR ptrPlanListCumsum;
+        GM_ADDR ptrPlanEntrySrcCnt;
+        GM_ADDR ptrPlanEntrySrcOff;
+        GM_ADDR ptrPlanKeepRows;
+        GM_ADDR ptrPlanMeta;
+        
+        // Weight prefetch slots (one array per weight kind).
+        GM_ADDR ptrSlotW1;
+        GM_ADDR ptrSlotS1;
+        GM_ADDR ptrSlotW2;
+        GM_ADDR ptrSlotS2;
 
         CATLASS_DEVICE
         WorkspaceInfo() {}
@@ -2253,6 +2533,67 @@ private:
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * n2 * static_cast<int64_t>(sizeof(ElementD2));
                 workspaceOffset += (sz + 511) & ~511;
             }
+
+            // Prefill expert-balance plan tables (policy/prefill_planner.hpp):
+            // listCap = 2*epr. Sizes must mirror the host Calc adaptor Compute workspace
+            uint32_t listCap = 2 * static_cast<uint32_t>(params.expertPerRank);
+            ptrPlanExpertList = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(listCap) * 4 * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrPlanListCumsum = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(listCap) * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrPlanEntrySrcCnt = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(listCap) * params.EP * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrPlanEntrySrcOff = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(listCap) * params.EP * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrPlanKeepRows = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(params.expertPerRank) * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrPlanMeta = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = 8 * sizeof(int32_t);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+
+            // Weight prefetch slots: four per-kind arrays of balanceSlots expert
+            ptrSlotW1 = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.k() *
+                             params.problemShape.n();
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrSlotS1 = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.n() *
+                             ((params.problemShape.k() + 255) / 256 * 8);
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrSlotW2 = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = static_cast<int64_t>(params.balanceSlots) * (params.problemShape.n() / 2) *
+                             params.problemShape.k();
+                workspaceOffset += (sz + 511) & ~511;
+            }
+            ptrSlotS2 = params.ptrWorkspace + workspaceOffset;
+            {
+                const int64_t kb2 = (params.problemShape.n() / 2 + 31) / 32;
+                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.k() *
+                             ((kb2 + 7) / 8 * 8);
+                workspaceOffset += (sz + 511) & ~511;
+            }
         }
     };
 
@@ -2304,12 +2645,9 @@ private:
         tokenPerExpertLayout = Layout3D(AlignUp(params.EP * params.expertPerRank, ALIGN_128), params.expertPerRank);
 
         // Per-rank metadata slot size for GVA publish/read.
-        // Layout: [totalExperts counts][flag][GVA_lo][GVA_hi][pad to 32B]
-        uint32_t totalExperts = params.EP * params.expertPerRank;
-        // Slot layout: [GVA_lo][GVA_hi][flag][padding].  Token counts are
-        // exchanged directly via the zbal exchange window, not via the slot.
-        metaSlotSize_ = AlignUp(3 * sizeof(uint32_t), 32);
-
+        // Slot layout (u32 words): [0..9] five GVAs (moe, w1, w2, scale1,
+        // scale2), [10] flag, [11..] zero pad - 64B.
+        metaSlotSize_ = AlignUp(11 * sizeof(uint32_t), 32);
     }
 
     Arch::Resource<ArchTag> resource;
@@ -2339,6 +2677,11 @@ private:
     ZbalCommContext epZbalContext_;
     uint64_t remoteMoeGva_[16];       // Remote rank moe workspace GVAs (EP <= 16)
     uint64_t remoteCombineGva_[16];  // Per-core cache of remote combine workspace GVAs
+    // Remote w1/w2/scale1/scale2 GVAs (foreign weight slot prefetch source).
+    uint64_t remoteW1Gva_[16];
+    uint64_t remoteW2Gva_[16];
+    uint64_t remoteS1Gva_[16];
+    uint64_t remoteS2Gva_[16];
     uint32_t metaSlotSize_{0};   // Per-rank metadata slot size (bytes)
 };
 

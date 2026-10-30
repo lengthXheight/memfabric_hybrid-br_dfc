@@ -2,7 +2,7 @@
 """
 Cross-backend performance comparison for dispatch_ffn_combine.
 
-Compares two backends under identical configs & data:
+Compares backends under identical configs & data:
   1. deep_ep    — deep_ep fused_deep_moe with DISPATCH_FFN_COMBINE (INT8, original HCCL)
   2. zbal-dfc   — zbal dispatch_ffn_combine (INT8, our migration)
 
@@ -12,6 +12,7 @@ runs second via init_dist("zbal").  Results merged into a single report.
 Usage:
   python cmp_dispatch_ffn_combine.py                                # DSv3-style
   python cmp_dispatch_ffn_combine.py -p 4 -t 32 --hidden 2048 --ffn-dim 1536 -e 64 -k 8
+  ZBAL_DFC_BALANCE_TOKEN=256 ZBAL_DFC_BALANCE_SLOTS=4 python cmp_dispatch_ffn_combine.py ...  # balance on
 """
 
 import argparse
@@ -33,11 +34,14 @@ torch_npu.npu.config.allow_internal_format = True
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(levelname)s - %(message)s")
 
-# ZBAL_CMP_DEBUG=1: per-stage trace logs (off by default — zero effect on perf
-# numbers). ZBAL_CMP_HANG_TIMEOUT=<seconds>: faulthandler watchdog that dumps
-# every thread's stack and exits when a rank is stuck that long, so a hang
-# names its exact python line per rank.
+# ZBAL_CMP_DEBUG=1: per-stage trace logs (off by default, zero perf effect).
+# ZBAL_CMP_HANG_TIMEOUT=<s>: faulthandler watchdog that dumps stacks and exits on a stuck rank.
 CMP_DEBUG = os.environ.get("ZBAL_CMP_DEBUG", "") not in ("", "0")
+
+# Expert-balance knobs are env-only - the single source of truth shared with the
+# C++ chain. Spawned ranks inherit the parent env, so module-level reads agree.
+BALANCE_TK = int(os.environ.get("ZBAL_DFC_BALANCE_TOKEN", "0") or 0)
+BALANCE_SLOTS = int(os.environ.get("ZBAL_DFC_BALANCE_SLOTS", "4") or 4)
 
 
 def install_hang_watchdog():
@@ -53,13 +57,10 @@ def install_hang_watchdog():
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
-# Uniform routing is driven by the ZBAL_UNIFORM_ROUTING env var, set from the
-# --uniform-routing argparse flag: worker processes come from
-# torch.multiprocessing.spawn and re-import this module WITHOUT running
-# __main__, so a module global assigned there never reaches them — os.environ
-# does.  It round-robins expert ids so every expert gets exactly
-# bs*num_topk/num_experts rows, placing per-expert M exactly on the 16-row
-# fractal boundary (mRound 16 vs 32) when hunting GEMM tail bugs.
+# Env-driven, not a module global: spawn workers re-import this module without
+# running __main__, so a global assigned there never reaches them. Round-robins
+# expert ids so every expert gets exactly bs*num_topk/num_experts rows, pinning
+# per-expert M on the 16-row fractal boundary (mRound 16 vs 32).
 
 
 def scale_from_float_to_int64(scale):
@@ -70,17 +71,15 @@ def scale_from_float_to_int64(scale):
 
 # ---------------------------------------------------------------------------
 # MXFP8 (weight1) support: module global set from --w1-fp8 before data gen.
-# Emulates catlass examples/53 gen_data.py semantics: per-32-block e8m0 =
-# floor(log2(amax)) - emax, biased byte = e + 127 (OCP), payload =
-# clamp(x/scale, ±fp8_max) rounded to fp8.
+# Per-32-block e8m0 = floor(log2(amax)) - emax, biased byte = e + 127 (OCP),
+# payload = clamp(x/scale, ±fp8_max) rounded to fp8 (catlass ex53 semantics).
 # ---------------------------------------------------------------------------
 W1_FP8_FMT = None  # None = int8 W8A8; "e4m3"/"e5m2" = MXFP8 weight1 (zbal-dfc only)
-# x dtype for the whole chain (dispatch quant input, combine output): default
-# bf16; --x-fp16 switches generate_data AND the closed-form check to fp16
-# (zbal-dfc only — the contract is "x is bf16 or fp16", both must be verified).
+# x dtype for the whole chain; --x-fp16 switches generate_data AND the
+# closed-form check to fp16 (zbal-dfc only; the contract covers both dtypes).
 X_DTYPE = torch.bfloat16
-# Scenario mode (zbal-dfc only): "prefill" (default) or "decode". P0 decode
-# keeps the prefill behavior — the flag exercises the mode plumbing end to end.
+# Scenario mode (zbal-dfc only): "prefill" (default) or "decode"; P0 decode keeps
+# prefill behavior - the flag exercises the mode plumbing end to end.
 MODE = "prefill"
 _FP8_PARAMS = {
     "e4m3": dict(emax=8, max_value=448.0, dtype=torch.float8_e4m3fn),
@@ -141,37 +140,29 @@ def prepare_w1_fp8(w1_int8, s1_f, fmt, nd_payload=False):
         w_scaled = w1_int8[l].float() * s1_f[l].unsqueeze(0)  # fold per-channel scale
         payload, e, deq = mx_quant_along(w_scaled, fmt, axis=0)  # blocks along K
         if nd_payload:
-            # Official LayoutTagB=ColumnMajor ND storage: [n, k] linear (same
-            # bytes as example53's b_8.bin). Consumed by the official
-            # BlockMmadTla path in the kernel.
+            # Official LayoutTagB=ColumnMajor ND storage: [n, k] linear bytes.
             pays.append(payload.t().contiguous().view(torch.uint8))
         else:
             sw = _zn_swizzle_2d(payload.view(torch.uint8))
             pays.append(sw)
-        # B scale e8m0, packed per k-tile in the nN L1 byte order:
-        # [kTile][nGroup][pair][16n][2], tile block = nGroups*128B (capKb 8 -> 4
-        # pairs, matches the kernel's MxL1TileShape K=256). Staged by a plain
-        # DataCopy - layout probe, no Nd2Nz transform in the kernel.
+        # B scale e8m0 packed per k-tile in the nN L1 byte order
+        # [kTile][nGroup][pair][16n][2]; plain DataCopy staging (no Nd2Nz),
+        # L1 K 256 -> capKb 8 -> 4 pairs per tile.
         sb = (e + 127).clamp(0, 254).to(torch.uint8)  # [N, kb] biased e8m0 bytes
         pairs = kb // 2
         tile_pairs = 4  # kernel MX capacity: L1 K 256 -> capKb 8 -> 4 pairs per tile
         tiles = (pairs + tile_pairs - 1) // tile_pairs
         if pairs % tile_pairs != 0:
-            # Pad dead kb columns to full pair capacity so every k-tile stages
-            # from a full 8-kb source block (bytes land at the pair tail).
+            # Pad dead kb columns to full pair capacity so every k-tile stages whole.
             pad_kb = tiles * tile_pairs * 2 - kb
             sb = torch.nn.functional.pad(sb, (0, pad_kb))
             pairs = tiles * tile_pairs
-        # Official ColumnMajor-isB GM layout: [N, kbRow] row-major with kb padded
-        # to the kernel's tile capacity (already done above). The kernel stages
-        # it with the official Dn2Nz MxScaleB-ColumnMajor specialization — the
-        # raw tensor bytes go straight in, no repack.
+        # Official ColumnMajor-isB GM layout: [N, kbRow] with kb padded to tile
+        # capacity; staged via the Dn2Nz MxScaleB-ColumnMajor specialization, no repack.
         sbs.append(sb.contiguous().view(-1))
         deqs.append(deq)
-    # Always present [nle, N, K]: the wheel host/adaptor read N from shape[1]
-    # on the fp8 path (the N-shape fix). For the zN packing this is pure view
-    # metadata — the bytes are a permutation of the same K*N region and the
-    # kernel consumes only the raw pointer + tiling M/K/N.
+    # [nle, N, K] view: the fp8 host/adaptor reads N from shape[1]; the zN bytes
+    # are a permutation of the K*N region - the kernel takes pointer + tiling only.
     out_view = (nle, n_dim, k_dim)
     w1_nz = torch.stack(pays).view(p["dtype"]).view(*out_view).contiguous()
     s1_mx = torch.stack(sbs).contiguous()
@@ -186,12 +177,8 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     nle = num_experts // num_ranks
     x = (torch.rand((bs, hidden), device="npu") * 10 - 5).to(X_DTYPE)
     if os.environ.get("ZBAL_FP8_ONEHOT", "") not in ("", "0"):
-        # A-leg address probe: token t is one-hot at k = t*160 (amplitude 4).
-        # gmC row (expert g, token t) must equal 4 * dequant(w1[g])[t*160, :];
-        # a best-k fit against all w1 rows of the attributed expert reveals
-        # where the GEMM's A leg actually read (res~0.03 at k=t*160 = clean).
-        # ZBAL_FP8_ONEHOT=32 shifts the hot positions to t*32 to measure the
-        # A operand's (m, k) mapping directly from the best-k pattern.
+        # A-leg address probe: token t is one-hot at k = t*hop (amplitude 4); a
+        # best-k fit of gmC rows against dequant(w1) reveals where the A leg read.
         hop = 160 if os.environ.get("ZBAL_FP8_ONEHOT") in ("", "160") else int(os.environ["ZBAL_FP8_ONEHOT"])
         off = 16 if hop >= 32 else 0  # hop=1: positions t (window-boundary test)
         x = torch.zeros((bs, hidden), dtype=X_DTYPE, device="npu")
@@ -201,14 +188,10 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     # across ranks, ensuring cross-rank VECIN remote reads are exercised.
     eid = torch.randint(0, num_experts, (bs, num_topk), dtype=torch.int32, device="npu")
     if os.environ.get("ZBAL_UNIFORM_ROUTING", "") not in ("", "0"):
-        # Cyclic round-robin with a per-rank offset of one local-expert block.
-        # Divisible case: every expert gets exactly bs*num_topk/num_experts rows
-        # per rank.  Non-divisible remainder (bs*num_topk % num_experts extra
-        # slots per rank) then lands in each rank's OWN local block, so the
-        # group size (rows per local expert summed over ranks) stays uniform
-        # instead of piling every rank's extras onto expert 0's block.  The
-        # randint draw above still consumes the same RNG state so downstream
-        # tensors stay bit-identical to the random-routing runs.
+        # Cyclic round-robin with a per-rank offset of one local-expert block; the
+        # non-divisible remainder lands in each rank's OWN block so per-expert group
+        # sizes stay uniform. The randint above still consumes the same RNG state,
+        # so downstream tensors stay bit-identical to random-routing runs.
         off = rank * (num_experts // num_ranks)
         eid = ((torch.arange(bs * num_topk, device="npu") + off) % num_experts).reshape(
             bs, num_topk).to(torch.int32)
@@ -220,17 +203,12 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     w1 = torch.randint(-16, 16, (nle, hidden, ffn_dim), dtype=torch.int8, device="npu")
     s1_f = torch.rand((nle, ffn_dim), dtype=torch.float32, device="npu") * 0.003 + 0.0015
     if os.environ.get("ZBAL_W1_EYE", "") not in ("", "0"):
-        # B-leg oracle: B[k, n] = delta(k, n - shift) (true value 1.0, per-group
-        # MX quantization is exact on a single nonzero). With ZBAL_FP8_ONEHOT x,
-        # gmC row t must be 4.0 at column t+shift - the kmap fit
-        # against the dequant eye then returns best-k == t with res ~ 0.00
-        # iff the whole GEMM compute path (A leg, B leg, scales, C write) is
-        # sound. A structural spike pattern independent of t (e.g. col == row+1)
-        # convicts the GEMM staging itself. ZBAL_W1_EYE=2 shifts the diagonal;
-        # a structural A-leg artifact tracks the shift (col == row+1+shift) while
-        # a correct A leg tracks the token (col == t+shift). Downstream stages
-        # (SwiGLU/GEMM2/combine) are meaningless under this override; only the
-        # gmC probes matter.
+        # B-leg oracle: B[k, n] = delta(k, n - shift) (MX-exact on one nonzero).
+        # With the ONEHOT x, gmC row t must be 4.0 at column t+shift; the kmap fit
+        # returns best-k == t iff the whole GEMM path (A leg, B leg, scales, C
+        # write) is sound - a structural pattern independent of t convicts the
+        # staging. ZBAL_W1_EYE=<shift> shifts the diagonal. Downstream stages are
+        # meaningless under this override; only gmC probes matter.
         v_shift = os.environ.get("ZBAL_W1_EYE", "1")
         eye_shift = int(v_shift) if v_shift.isdigit() else 0
         w1 = torch.zeros((nle, hidden, ffn_dim), dtype=torch.int8, device="npu")
@@ -243,18 +221,13 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     s1 = scale_from_float_to_int64(s1_f).contiguous()
     s2 = scale_from_float_to_int64(s2_f).contiguous()
     if W1_FP8_FMT is not None:
-        # MXFP8 full chain: both weights packed as catlass-zN fp8 payload (the
-        # The v11 path-marker run proved the fwk .o runs the 3510 OFFICIAL
-        # Gmm1/Gmm2OfficialMx branches, whose LayoutTagB=ColumnMajor expects
-        # ND [n, k] storage (example53's b_8.bin bytes); the zN fractal packing
-        # only fits the dead 2201 legacy wrapper. Default to ND; set
-        # ZBAL_FP8_ND_B=0 to fall back to the zN packing (A/B adjudication).
+        # The 3510 official Gmm1/Gmm2OfficialMx LayoutTagB=ColumnMajor expects
+        # ND [n, k] storage; ZBAL_FP8_ND_B=0 falls back to the zN packing (A/B check).
         nd_b = os.environ.get("ZBAL_FP8_ND_B", "1") not in ("", "0")
         w1_nz, s1, w1_deq_tmp = prepare_w1_fp8(w1, s1_f, W1_FP8_FMT, nd_payload=nd_b)
         del w1_deq_tmp  # 3.75GB fp32 per rank; the reference dequantizes lazily
         w2_nz, s2, _ = prepare_w1_fp8(w2, s2_f, W1_FP8_FMT, nd_payload=nd_b)
-        # e8m0=255 census in the packed B scales: 255 -> 2^128 -> fp16 inf on
-        # the hardware path, correlating with per-n-tile inf segments in gmC.
+        # e8m0=255 census: 255 -> 2^128 -> fp16 inf on hardware (correlates with gmC tile inf).
         s1u = s1.view(torch.uint8)
         n255 = int((s1u == 255).sum())
         pos = (s1u == 255).nonzero().flatten()[:8].tolist()
@@ -418,9 +391,7 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     prebuilt fp32 bank for all ranks OOMs the device - and chunked to bound
     the transient fp32 working set)."""
     F = torch.nn.functional
-    # A3's device-side fp32 reference chain faults (507057) after the DFC op
-    # although the op itself is exact, so the reference runs on the host there
-    # and the result is moved back for the caller.
+    # A3's device-side fp32 reference faults (507057) after the exact DFC op - run on host there.
     use_cpu = reference_on_cpu()
     out_dev = x.device
     if use_cpu:
@@ -452,20 +423,16 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     buckets = {}
     for e, idxs in pairs.items():
         buckets.setdefault((len(idxs), e // nle), []).append((e, idxs))
-    # Walk whole owner ranks at a time so each rank's weight banks (~2 GiB of
-    # int8 at h7168) can be dropped as soon as its experts are consumed: with
-    # all 8 banks live the process sits at ~17 GiB and a ~0.9 GiB transient
-    # pushed it over the ~20 GiB per-process device quota (all-8-rank OOM).
-    # The post-run probes only read this rank's OWN bank, so it stays.
+    # Consume one owner rank's banks at a time and drop them after: all 8 int8
+    # banks (~17 GiB) plus a ~0.9 GiB transient exceed the ~20 GiB per-process
+    # device quota. Post-run probes only need this rank's OWN bank.
     for q in sorted({qq for _, qq in buckets}):
         for (c, _), group in sorted((k, v) for k, v in buckets.items() if k[1] == q):
             for g0 in range(0, len(group), _ref_chunk_size(h, ffn)):
                 sub = group[g0:g0 + _ref_chunk_size(h, ffn)]
                 flat = [i for _, idxs in sub for i in idxs]
-                # Index with a device tensor: indexing an NPU tensor by a Python
-                # list routes through an implicit host-to-device copy that faults
-                # on A3 with 507057 (SUSPECT REMOTE ERROR), while an explicit
-                # device index tensor is the supported path on both chips.
+                # Python-list indexing of an NPU tensor takes an implicit H2D copy that
+                # faults on A3 (507057); an explicit device index tensor is supported.
                 flat_t = torch.tensor(flat, dtype=torch.long, device=src.device)
                 tok_sel = tok_all.index_select(0, flat_t)
                 w1_e, w2_e = _ref_weight_batch(q, [e % nle for e, _ in sub], bank, fp8_fmt, fp8_w1_bank,
@@ -509,8 +476,7 @@ def precision_report(rank, out, ref, rtol):
     therefore uses row-amplitude-normalized error; absolute stats and L1
     norms are printed alongside for diagnosis."""
     out_f = out.to(torch.float32)
-    # Non-finite outputs must fail the check: NaN compares False against any
-    # threshold and would otherwise be silently exempted from `bad`.
+    # NaN compares False against any threshold - zero it so it counts as bad.
     nan_mask = ~torch.isfinite(out_f)
     bad_nonfinite = int(nan_mask.sum().item())
     out_f = torch.where(nan_mask, torch.zeros_like(out_f), out_f)
@@ -611,37 +577,91 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
           file=sys.stdout, flush=True)
 
 
+# ids 1 (uniform), 2 (random), 3 (singlehot), 4 (zipf) and 7 (dsv41 mix)
+# retired - GSM8K measurements found 0/40 real layers in those families;
+# ids kept vacant so seeds never alias them.
+_BAL_PAT_ID = {"dispersed": 5, "normal": 6}
+
+
+def _skew_weights(ne, nle, sigma_e, pat_seed):
+    """Group-common expert weight table for one skewed MoE layer, calibrated
+    against the DSV4.1 GSM8K measurements (8.74M picks):
+      - per-expert lognormal tail: normal sigma_e=0.90 lands the smooth-layer
+        band, dispersed sigma_e=1.35 the heavy band of the measured per-layer
+        top-10/ne picks share 22-64% (dispersed-class mean ~51%) and the
+        normalized entropy 0.59-0.85;
+      - rank-block bias sigma_b 0.10 (48-expert continuous blocks) lands the
+        max/min EP-rank load spread at the measured ~1.35x.
+    The whole table draws from one group-common seed: hot experts are a layer
+    property shared by every source rank, not a per-rank one."""
+    gc = torch.Generator().manual_seed(pat_seed)
+    # device= is mandatory: the ambient default device here is NPU, and a CPU
+    # generator with default-device tensors raises at kernel dispatch.
+    blk = torch.randn(ne // nle, generator=gc, device="cpu", dtype=torch.float64) * 0.10
+    noise = torch.randn(ne, generator=gc, device="cpu", dtype=torch.float64) * sigma_e
+    return (blk.repeat_interleave(nle) + noise).exp_()
+
+
+def _routing_stat_line(tag, rank, eid, ne):
+    """rank-0 self-report of the achieved skew-routing metrics, so the
+    calibration above is verifiable on-machine (targets: top10 share 0.22-0.64,
+    normalized entropy 0.59-0.85). Each rank's picks are an iid sample of the
+    shared weight table, so rank 0's numbers estimate the layer's."""
+    if rank != 0:
+        return
+    cnt = torch.bincount(eid.flatten().to(torch.int64).cpu(), minlength=ne).double()
+    p = cnt / cnt.sum()
+    top10 = cnt.topk(min(10, ne)).values.sum().item()
+    nz = p[p > 0]
+    log_ne = float(torch.log(torch.tensor(float(ne))).item())
+    entropy = float(-(nz * nz.log()).sum().item()) / log_ne
+    print(f"ROUTESTAT {tag} rank=0 top10_share={top10:.3f} norm_entropy={entropy:.3f}",
+          file=sys.stdout, flush=True)
+
+
+def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
+    """Deterministic per-pattern routing (fixed seeds - python's hash() is
+    per-process salted, so never seed from it). normal / dispersed are the two
+    DSV4.1-measured layer classes kept as separate scenarios, with the skew
+    calibrated to the real numbers."""
+    g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
+    n = bs * topk
+    if pattern == "normal":
+        # DSV4.1 smooth-layer class (30/40 of real layers): lognormal expert
+        # tail sigma 0.90 on a group-common table.
+        w = _skew_weights(ne, nle, 0.90, 20261012 + 997 * _BAL_PAT_ID[pattern] + 9973)
+        flat = torch.multinomial(w, n, replacement=True, generator=g)
+    else:  # dispersed: DSV4.1 heavy-layer class (10/40 of real layers):
+        # lognormal expert tail sigma 1.35 on a group-common table.
+        w = _skew_weights(ne, nle, 1.35, 20261012 + 997 * _BAL_PAT_ID[pattern] + 9973)
+        flat = torch.multinomial(w, n, replacement=True, generator=g)
+    return flat.reshape(bs, topk).to(torch.int32).to(out_device)
+
+
 # ---------------------------------------------------------------------------
-# Closed-form exact check (--check-exact): special-tensor construction whose
-# whole-chain output is hand-predictable, asserted at ZERO tolerance - the
-# complement of --check-precision (random inputs + torch reference,
-# rtol-bounded).  Any mismatch is a real defect and the failing row
-# identifies itself.
+# Closed-form exact check (--check-exact): special tensors whose whole-chain
+# output is hand-predictable, asserted at ZERO tolerance (the complement of
+# --check-precision). Any mismatch is a real defect; the failing row decodes.
 #
-# Construction (per rank, all ranks build identical weights):
-#   - x[t] is one-hot at column p_t (amplitude AMP): the per-token/per-block
-#     MX quantization round-trips exactly, and the GEMM1 A leg reads exactly
-#     one weight row p_t of the routed expert.
-#   - w1 gate half (columns < ffn/2) is the constant GATE everywhere; silu of
-#     the resulting value is exact in fp32.
-#   - w1 up half carries u=1 only at column g2 + (p*nle + gl) % g2: the
-#     output position q encodes BOTH the A-leg row p and the owner's local
-#     expert gl, so a wrong A row / wrong expert / wrong routing shows up as
-#     a spike at a decodable position instead of the expected one.
-#   - w2 is diagonal (value DIAG), s1 = s2 = 1, esc = 0.25, uniform
-#     round-robin routing (slot s of rank r -> expert (s + r*nle) % E):
+# Construction (per rank, identical weights on all ranks):
+#   - x[t] one-hot at column p_t (amplitude AMP): MX quantization round-trips
+#     exactly and GEMM1's A leg reads exactly one weight row p_t.
+#   - w1 gate half (< ffn/2) constant GATE: silu of it is exact in fp32.
+#   - w1 up half carries u=1 only at column g2 + (p*nle + gl) % g2: the output
+#     position q encodes BOTH the A-leg row p and the owner's local expert gl,
+#     so a wrong A row / expert / routing lands at a decodable position.
+#   - w2 diagonal (DIAG), s1 = s2 = 1, esc = 0.25, uniform round-robin routing
+#     (slot s of rank r -> expert (s + r*nle) % E):
 #     out[t] = 0.25 * UNIT * (#pairs of token t whose q equals the column).
 #
-# Value table (why every intermediate is exact):
-#   int8 : AMP=1.0 GATE=20 DIAG=1   -> y=silu(20)=20 exact, requant {0,127}
-#   fp8  : AMP=2.0 GATE=224 DIAG=56 (e4m3 and e5m2 produce identical numbers)
-# Every MX block amax is either a power of two (payload 2^k: no clamp) or
-# 7*2^m (payload lands on 448/57344 = the format max), so floor/round/ceil
-# scale conventions all agree and dequantization is bit-exact.  Both fp8
-# flavors: payloadA=256, y1_gate=448, silu(448)=448, y1_up=2, y2=896=448*2^1
-# (exact requant), gmC2=448*448*2^-2=50176 (=12.25*2^12, fp16-exact), out
-# unit 12544 (bf16-exact up to 8 hits/token).  The SwiGLU product keeps
-# exactly one 7-factor because the A payload is a pure power of two.
+# Value table (every intermediate exact):
+#   int8: AMP=1.0 GATE=20 DIAG=1  -> y=silu(20)=20 exact, requant {0,127}
+#   fp8 : AMP=2.0 GATE=224 DIAG=56 (e4m3 and e5m2 identical)
+# Every MX block amax is a power of two or 7*2^m (payload on the format max),
+# so floor/round/ceil scale conventions agree and dequant is bit-exact. fp8
+# chain: payloadA=256, y1_gate=448, silu(448)=448, y1_up=2, y2=896 (exact
+# requant), gmC2=50176 (fp16-exact), out unit 12544 (bf16-exact up to 8
+# hits/token); the SwiGLU product keeps one 7-factor (A payload is 2^k).
 # ---------------------------------------------------------------------------
 
 def _exact_params():
@@ -741,11 +761,9 @@ def run_exact_check(rank, num_ranks, args, group):
     # test tensors, so the 4.2 GiB they hold decides whether the launch fits.
     del w1, w2
     torch.npu.empty_cache()
-    # Worst-case capacity is bs*tk*EP rows, but the exact check's uniform
-    # routing fills exactly bs*tk rows per rank (bs*tk/ne pairs on each of the
-    # EP*expertPerRank experts, seen from every source).  The worst-case bound
-    # sizes a ~53 GiB workspace at t=16384, which the exchange slice cannot host
-    # as one block; ZBAL_EXACT_MAXOUT keeps such memory-bound rows measurable.
+    # Worst case is bs*tk*EP rows (~53 GiB at t=16384, unallocatable in the
+    # exchange slice); the exact check's uniform routing only fills bs*tk, so
+    # ZBAL_EXACT_MAXOUT can shrink the reservation for memory-bound rows.
     maxout = int(os.environ.get("ZBAL_EXACT_MAXOUT", str(bs * tk * num_ranks)))
     from zbal import Buffer
     buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
@@ -758,10 +776,9 @@ def run_exact_check(rank, num_ranks, args, group):
 
     fn()  # warmup call discarded (first-call workspace state is a known bug class)
     torch.npu.synchronize()
-    # The workspace is sized by maxOutputSize (t=16384: ~53 GiB) and lives in
-    # the same exchange slice as the test tensors: the warmup leaves a block
-    # too small for the measured call to reuse, so drop the cache and let it
-    # take one contiguous block instead of OOMing beside the cached copy.
+    # The maxOutputSize-sized workspace (~53 GiB at t=16384) lives in the same
+    # exchange slice: drop the warmup's cached block so the measured call takes
+    # one contiguous block instead of OOMing beside it.
     torch.npu.empty_cache()
     _reserved = getattr(torch.npu, "memory_reserved", None)
     _reserved_gib = _reserved() / 2**30 if _reserved is not None else -1.0
@@ -774,7 +791,8 @@ def run_exact_check(rank, num_ranks, args, group):
     bad = int((got != exp).sum())
     exp_counts = _exact_expected_counts(rank, bs, tk, ne, nle, num_ranks)
     counts_bad = int((tok_nums != exp_counts.to(tok_nums.device)).sum())
-    flavor = W1_FP8_FMT if W1_FP8_FMT is not None else "int8"
+    flavor = ((W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
+              + (f"+bal{BALANCE_TK}s{BALANCE_SLOTS}" if BALANCE_TK > 0 else ""))
     xdtype = "fp16" if X_DTYPE == torch.float16 else "bf16"
     verdict = "PASS" if bad == 0 and counts_bad == 0 else "FAIL"
     print(f"EXACT backend=zbal-dfc mode={MODE} flavor={flavor} x={xdtype} rank={rank} {verdict} bad={bad}/{exp.numel()} "
@@ -854,12 +872,22 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
     logging.info(f"[rank {rank}] Config: {tag}  backend: {backend_name}")
 
     x, eid, esc, w1_nz, s1, _, w2_nz, s2, _, _ = generate_data(rank, bs, h, ffn, ne, tk, num_ranks)
+    if args.perf_routing is not None:
+        # Same generators (and seeds) across runs: the on/off arms of a
+        # balance comparison see byte-identical routing.
+        eid = _balance_routing(args.perf_routing, rank, bs, tk, ne, ne // num_ranks)
+        logging.info(f"[rank {rank}] perf-routing override: {args.perf_routing}")
+        logging.info(f"[rank {rank}] ROUTEHASH ctx=perf pat={args.perf_routing} rank={rank} "
+                     f"bytesum={hash_tensor(eid)} elemsum={int(eid.to(torch.int64).sum().item())}")
+        _routing_stat_line(f"perf-{args.perf_routing}", rank, eid, ne)
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
     from zbal import Buffer
 
     if backend_name == "zbal-dfc":
         buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
+        if BALANCE_TK > 0:
+            logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK} slots={BALANCE_SLOTS}")
         n_calls = 0
         def fn():
             nonlocal n_calls
@@ -888,21 +916,18 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
         return
 
     if args.check_precision:
-        # Steady-state measurement (matches perf methodology: warmup call
-        # discarded before capturing).  Call-1-only failures are a known bug
-        # class here (kernel reading its own uninitialized workspace);
-        # ZBAL_CMP_FIRST_CALL=1 captures the first call instead.
+        # Steady-state measurement (warmup discarded, matching perf methodology):
+        # call-1-only failures are a known bug class (kernel reading its own
+        # uninitialized workspace); ZBAL_CMP_FIRST_CALL=1 captures the first call.
         if os.environ.get("ZBAL_CMP_FIRST_CALL", "") != "1":
             fn()
             torch.npu.synchronize()
         out = fn()
         torch.npu.synchronize()
         out_t = out[0] if isinstance(out, tuple) else out
-        # The kernel's packed weights (~2 GiB at h7168) are dead once the
-        # captured output is synced; drop them (and the closure holding them)
-        # before the reference builds its own banks - 8 ranks x ~17 GiB of
-        # live banks plus transients otherwise tips over the ~20 GiB
-        # per-process device quota.
+        # The packed weights (~2 GiB at h7168) are dead once the output is synced;
+        # drop them (and the closure holding them) before the reference builds its
+        # own banks - 8x ~17 GiB banks plus transients exceed the ~20 GiB quota.
         del fn
         del w1_nz, s1, w2_nz, s2
         torch.npu.empty_cache()
@@ -938,7 +963,10 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
     if args.single_backend:
         if rank == 0:
             out_backend = backend_name if W1_FP8_FMT is None else f"{backend_name}-fp8{W1_FP8_FMT}"
-            print(f"RESULT backend={out_backend} avg_us={result['avg']:.1f} min_us={result['min']:.1f} max_us={result['max']:.1f} p95_us={result['p95']:.1f}",
+            routing = args.perf_routing or "rand"
+            bal = f"on(tk={BALANCE_TK})" if BALANCE_TK > 0 else "off"
+            print(f"RESULT backend={out_backend} avg_us={result['avg']:.1f} min_us={result['min']:.1f} "
+                  f"max_us={result['max']:.1f} p95_us={result['p95']:.1f} routing={routing} balance={bal}",
                   file=sys.stdout)
     else:
         out_path = os.environ.get("ZBAL_" + backend_name.upper().replace("-", "_") + "_OUT",
@@ -1023,12 +1051,10 @@ def run_zbal_dfc_entry(rank, num_ranks, args):
     # Success path only: run_cmp_zbal raising (incl. the SystemExit arg guards)
     # takes the normal exception path so mp.spawn fails loudly.
     run_cmp_zbal(rank, num_ranks, args, "zbal-dfc")
-    # a3 teardown: one child intermittently dies AFTER all verdict lines are
-    # printed — SIGSEGV or glibc "corrupted size vs. prev_size" in native
-    # destructors (post-result, observed on the same rank across runs).
-    # Verdicts are flushed at this point, so skip the corrupt teardown phase
-    # instead of letting mp.spawn raise ProcessExitedException; the native
-    # heap corruption itself is a separate follow-up.
+    # a3 teardown: one child intermittently dies AFTER all verdicts are printed
+    # (SIGSEGV / glibc heap corruption in native destructors). Verdicts are
+    # flushed, so skip the corrupt teardown via os._exit; the native heap bug
+    # is a separate follow-up.
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)
@@ -1049,11 +1075,12 @@ if __name__ == "__main__":
     parser.add_argument("--check-hash", action="store_true",
                         help="skip perf run; print per-rank output hashes for base-vs-variant comparison")
     parser.add_argument("--w1-fp8", choices=["e4m3", "e5m2"], default=None,
-                        help="MXFP8 weights (zbal-dfc only): w1 and w2 quantized to fp8 + per-32-block e8m0, "
-                             "GMM1 and GMM2 both run the native MX Mmad path; x stays bf16/fp16")
+                        help="fp8 weights (zbal-dfc MXFP8): w1 and w2 are quantized to the chosen "
+                             "flavor (e4m3/e5m2) with per-32-block e8m0 scales; GMM1 and GMM2 both "
+                             "run the native fp8 path")
     parser.add_argument("--x-fp16", action="store_true",
-                        help="run the whole chain with fp16 x (zbal-dfc only): dispatch quant reads fp16, "
-                             "combine output is fp16 — the contract's other input dtype besides bf16")
+                        help="run the whole chain with fp16 x (zbal-dfc): dispatch quant "
+                             "reads fp16, combine output is fp16 — the contract's other input dtype besides bf16")
     parser.add_argument("--mode", choices=["prefill", "decode"], default="prefill",
                         help="scenario mode (zbal-dfc only): picks the ScenarioPolicy TU at launch; "
                              "fp8 decode rides the FKL decode TUs (mx dispatch keeps the prefill MX stage)")
@@ -1063,6 +1090,13 @@ if __name__ == "__main__":
                         help="skip perf run; special-tensor closed-form check at ZERO tolerance (complements "
                              "--check-precision: hand-predictable outputs, mismatch decodes to (expert, A-row); "
                              "fails with a nonzero exit code, so it can gate CI/RC directly)")
+    parser.add_argument("--perf-routing", choices=["normal", "dispersed"],
+                        default=None,
+                        help="override the perf-mode routing table; normal/dispersed are the two DSV4.1-"
+                             "measured layer classes kept as separate scenarios with the skew calibrated to "
+                             "the GSM8K numbers (top-10/384 share 22-64%, normalized entropy 0.59-0.85, "
+                             "rank spread ~1.35x); reuses the deterministic balance pattern "
+                             "generators so the skew shape is identical across balance on/off arms")
     parser.add_argument("--precision-rtol", type=float, default=5e-2,
                         help="row-relative error threshold for --check-precision (default 5e-2: INT8 chain "
                              "noise reaches ~4e-2 at the extreme tail of 200K+ elements; real damage is O(1))")
@@ -1073,6 +1107,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.check_exact and args.check_precision:
         parser.error("--check-exact and --check-precision are separate modes; pick one")
+    if BALANCE_TK > 0 and args.mode != "prefill":
+        parser.error("expert balance (ZBAL_DFC_BALANCE_TOKEN > 0) only supports --mode prefill")
+    if BALANCE_TK > 0 and BALANCE_SLOTS < 1:
+        parser.error("expert balance requires ZBAL_DFC_BALANCE_SLOTS >= 1")
+    if args.perf_routing and args.uniform_routing:
+        parser.error("--perf-routing and --uniform-routing are exclusive routing overrides")
     args.single_backend = bool(args.backend)
     if args.uniform_routing:
         # Env var, not a module global: spawn'ed workers re-import this module
@@ -1082,7 +1122,7 @@ if __name__ == "__main__":
     bs, h, ffn, ep, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_processes, args.num_experts, args.num_topk
     tag = f"h{h}_f{ffn}_ep{ep}_bs{bs}_e{ne}_k{tk}"
 
-    os.environ["HCCL_BUFFSIZE"] = "800"
+    os.environ["HCCL_BUFFSIZE"] = os.environ.get("ZBAL_CMP_HCCL_BUFFSIZE", "800")
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     # Respect an externally injected port (RC tasks pass a fresh port per run):
     # children skipping teardown via os._exit leave sockets half-closed, so

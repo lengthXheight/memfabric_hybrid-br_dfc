@@ -49,6 +49,12 @@ struct PrefillPolicy {
     // the whole run. The Streamed variant lives in prefill_streamed.hpp.
     static constexpr bool kStreamedWeights = false;
 
+    // ExpertListSource = plan-driven compute list: the balance planner
+    // (policy/prefill_planner.hpp) may replace the identity expert list and the
+    // pull layout when the launch enables it (balanceToken > 0). The identity path
+    // stays byte-identical to the un-balanced execution.
+    static constexpr bool kExpertBalance = true;
+
     using DispatchStage = PrefillDispatchStage;
 };
 

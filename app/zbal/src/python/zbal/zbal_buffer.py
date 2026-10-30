@@ -707,6 +707,9 @@ class Buffer:
         Returns:
             output: combined output tokens, shape [bs, h], same dtype as x.
             expert_token_nums: token count per local expert, shape [num_experts // group_size], dtype int32.
+            workspace: raw op workspace tensor, returned only when balance is
+                env-enabled so callers can parse the plan tables (contents are
+                otherwise scratch).
         """
         topk_idx = topk_idx.int()
 
@@ -740,7 +743,7 @@ class Buffer:
         if scenario_mode == 1 and scale1.dtype == torch.int8 and weight1.dtype == torch.uint8:
             raise ValueError("dispatch_ffn_combine: decode mode with fp8 weights is not available until P1")
 
-        output, expert_token_nums, _ = self.runtime.dispatch_ffn_combine(
+        output, expert_token_nums, workspace = self.runtime.dispatch_ffn_combine(
             x,
             topk_idx,
             weight1,
@@ -753,4 +756,6 @@ class Buffer:
             quant_mode,
             scenario_mode,
         )
+        if os.environ.get("ZBAL_DFC_BALANCE_TOKEN", "0") not in ("", "0"):
+            return output, expert_token_nums, workspace
         return output, expert_token_nums

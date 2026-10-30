@@ -31,7 +31,7 @@ static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
-                                                     int64_t maxOutputSize, uint32_t aicNum)
+                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceSlots)
 {
     uint32_t M = static_cast<uint32_t>(bs);
     uint32_t K = static_cast<uint32_t>(h);
@@ -80,11 +80,39 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t moePerTokenScaleSizeW = ceilUp(moeSrcRows * sizeof(float), 512);
     // Combine local workspace: dequantized output (replaces offsetD in exchange window).
     size_t ptrCombineOutputSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int16_t), 512);
+    
+    /* Prefill expert-balance plan tables + weight prefetch slots */
+    // remain infos and migrate In infos of current rank experts
+    size_t planListCap = static_cast<size_t>(2 * expertPerRank);
+
+    //// plan table size
+    // 4-num tuple. (1)expertId (2)rowBase:expert gmm output write to local offset
+    // (3)rows:expert calc token num in current rank (4)slot:expert weights slot id, -1=local
+    size_t planExpertListSize = ceilUp(planListCap * 4 * sizeof(int32_t), 512);
+    // receive token cumsum offset, same with rowBase
+    size_t planListCumsumSize = ceilUp(planListCap * sizeof(int32_t), 512);
+    // cnt[planListCap][EP], pull token size from other ranks
+    size_t planEntrySrcCntSize = ceilUp(planListCap * EP * sizeof(int32_t), 512);
+    // off[planListCap][EP], pull token offset from other ranks
+    size_t planEntrySrcOffSize = ceilUp(planListCap * EP * sizeof(int32_t), 512);
+    // every expert remain rows in current rank
+    size_t planKeepRowsSize = ceilUp(static_cast<size_t>(expertPerRank) * sizeof(int32_t), 512);
+    // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
+    // 32B block, and the 512B-rounded slot is unchanged either way
+    size_t planMetaSize = ceilUp(8 * sizeof(int32_t), 512);
+    size_t slotsU = static_cast<size_t>(balanceSlots);                      // slot size
+    size_t slotW1Size = ceilUp(slotsU * K * N, 512);                        // w1 weights size
+    size_t slotS1Size = ceilUp(slotsU * N * (((K + 255) / 256) * 8), 512);  // w1 scale slot size
+    size_t slotW2Size = ceilUp(slotsU * (N / 2) * K, 512);  // w2 weights size
+    size_t slotS2KB = ((N / 2 + 31) / 32 + 7) / 8 * 8;      // w2 scale bytes per row
+    size_t slotS2Size = ceilUp(slotsU * K * slotS2KB, 512); // w2 scale slot size
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
                           ptrPermutedTokenSize + xScale2Size + sumBeforeRankSize + softFlagBaseSize +
-                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize;
+                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
+                          planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
+                          planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
@@ -762,6 +790,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
     int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const
 {
+    int64_t balance_tk = EnvHelper::DfcBalanceToken();
+    int64_t balance_slots = EnvHelper::DfcBalanceSlots();
+    TORCH_CHECK(balance_tk >= 0 && balance_slots >= 0, "unexpected token=", balance_tk, " slots=", balance_slots);
+    TORCH_CHECK(!(balance_tk != 0 && scenario_mode != 0), "balance is prefill-only, got scenario_mode=", scenario_mode);
+    TORCH_CHECK(!(balance_tk != 0 && balance_slots <= 0), "balance requires slots > 0, got slots=", balance_slots);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
 
@@ -770,6 +803,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t ep_rank_size = static_cast<int64_t>(num_ranks);
     int64_t num_local_experts = num_experts / ep_rank_size;
     int64_t topk = expert_ids.size(1);
+
+    if (balance_tk > 0) {
+        // balance compute bound W(TK) instead of R*CAP:
+        // ==>> W(TK) = max(CAP + (R-1)*min(TK, CAP), min((E/R)*TK, R*CAP))
+        const int64_t cap = bs * topk;
+        const int64_t minTkCap = balance_tk < cap ? balance_tk : cap;
+        const int64_t tail = cap + (ep_rank_size - 1) * minTkCap;
+        const int64_t expertRaw = num_local_experts * balance_tk;
+        const int64_t expertCap = ep_rank_size * cap;
+        const int64_t expertBranch = expertRaw < expertCap ? expertRaw : expertCap;
+        const int64_t wtk = tail > expertBranch ? tail : expertBranch;
+        TORCH_CHECK(max_output_size >= cap, "max_output_size (", max_output_size, ") must cover bs*topk (", cap, ")");
+        max_output_size = wtk;
+    }
 
     at::Tensor output = at::empty({bs, h}, x.options());
     at::Tensor expert_token_nums = at::empty({num_local_experts}, at::TensorOptions().dtype(torch::kInt32).device(x.device()));
@@ -784,7 +831,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
                          weight1.scalar_type() == at::kFloat8_e5m2;
     int64_t ffn_dim = w1Fp8Nd ? weight1.size(1) : weight1.size(2);
     int64_t ws_bytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
-        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num));
+        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num,
+        balance_tk > 0 ? balance_slots : 0));
     // Print only when the size changes: bench loops enter here 100+ times per config
     // and the size depends solely on the shape params, so one line per distinct size.
     static int64_t lastPrintedWsBytes = -1;

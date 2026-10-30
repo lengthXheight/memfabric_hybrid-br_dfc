@@ -11,6 +11,7 @@
  */
 #include <ctime>
 #include <map>
+#include <tuple>
 #include "zbal_npu_communicator_base.h"
 #include "zbal_bootstrap_default.h"
 #include "zbal_trace_viewer_dumper.h"
@@ -397,7 +398,7 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     static constexpr uint32_t kMaxSlots = 512;
 
     void *devBuf = nullptr;               // base of kMaxSlots × sizeof(TilingData) device buffer
-    std::map<int64_t, uint32_t> bsToSlot; // batch_size → slot index
+    std::map<std::tuple<int64_t, int64_t, int64_t>, uint32_t> bsToSlot; // (bs, balanceToken, balanceSlots)->slot index
     uint32_t nextSlot = 0;                // next free slot index
 
     ~DispatchFFNCombineTilingState() override
@@ -432,21 +433,24 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
     }
 
     int64_t bs = static_cast<int64_t>(x->shape[0]);
-
+    int64_t balanceToken = zbal::EnvHelper::DfcBalanceToken();
+    int64_t balanceSlots = balanceToken > 0 ? zbal::EnvHelper::DfcBalanceSlots() : 0;
     uint32_t slotIdx = 0;
     bool needTilingCopy = true;
-    auto it = tiling.bsToSlot.find(bs);
+    const auto cacheKey = std::make_tuple(bs, balanceToken, balanceSlots);
+    auto it = tiling.bsToSlot.find(cacheKey);
     if (it != tiling.bsToSlot.end()) {
         slotIdx = it->second;
         needTilingCopy = false;
     } else {
         if (tiling.nextSlot >= DispatchFFNCombineTilingState::kMaxSlots) {
             ZBAL_LOG_ERROR("DispatchFFNCombine: out of tiling slots (max="
-                           << DispatchFFNCombineTilingState::kMaxSlots << ")");
+                           << DispatchFFNCombineTilingState::kMaxSlots << ", bs=" << bs
+                           << ", balanceToken=" << balanceToken << ", balanceSlots=" << balanceSlots << ")");
             return -1;
         }
         slotIdx = tiling.nextSlot++;
-        tiling.bsToSlot[bs] = slotIdx;
+        tiling.bsToSlot[cacheKey] = slotIdx;
     }
 
     void *slotAddr = static_cast<uint8_t *>(tiling.devBuf) +

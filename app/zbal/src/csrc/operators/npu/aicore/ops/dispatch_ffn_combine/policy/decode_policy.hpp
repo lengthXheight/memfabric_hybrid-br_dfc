@@ -42,6 +42,10 @@ struct DecodeDispatchStage {
 template <bool kMxWeights = false>
 struct DecodePolicy : public PrefillPolicy {
     using DispatchStage = DecodeDispatchStage<kMxWeights>;
+
+    // Balance is a prefill-only feature: decode workloads are too small for the
+    // planner, so the TU must not instantiate any planner code.
+    static constexpr bool kExpertBalance = false;
 };
 
 }  // namespace ZbalCam

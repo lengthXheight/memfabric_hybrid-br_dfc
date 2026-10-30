@@ -84,6 +84,7 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_SWIGLU,
     ZBAL_PROF_DFC_COMBINE,
     ZBAL_PROF_DFC_COMBINE_DONE,
+    ZBAL_PROF_DFC_GMM1_WAIT,
 
     ZBAL_PROF_BUTT,
 };
@@ -125,6 +126,7 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_PUBLISH_META", false}, {"DFC_CROSS_RANK_SYNC", false},
     {"DFC_DISPATCH", false},     {"DFC_SWIGLU", false},
     {"DFC_COMBINE", false},      {"DFC_COMBINE_DONE", false},
+    {"DFC_GMM1_WAIT", false},
 };
 
 struct RankCoreMapping {

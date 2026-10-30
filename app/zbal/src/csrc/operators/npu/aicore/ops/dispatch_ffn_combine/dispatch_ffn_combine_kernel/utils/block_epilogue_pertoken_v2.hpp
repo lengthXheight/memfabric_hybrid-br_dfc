@@ -56,15 +56,16 @@ public:
         LayoutC layoutC;
         int32_t n0;
         int32_t rank;
-        // Array of EP uint64_t GVAs for remote combine workspaces.
-        // Follows fused_deep_moe DoCombineSend pattern:
-        // GVAs are cached locally per-core (NOT GM), no cross-core sharing.
         uint64_t *remoteCombineGva;
+        __gm__ int32_t *planEntrySrcCnt{nullptr};
+        __gm__ int32_t *planEntrySrcOff{nullptr};
+        int32_t planLen{0};
         CATLASS_DEVICE
         Params() {};
         CATLASS_DEVICE
         Params(int32_t EP_, int32_t expertPerRank_, int32_t rank_, __gm__ int32_t *ptrTokenPerExpert_, LayoutC layoutC_,
-               int32_t n2_, int32_t n0_, uint64_t *remoteCombineGva_)
+               int32_t n2_, int32_t n0_, uint64_t *remoteCombineGva_, __gm__ int32_t *planEntrySrcCnt_,
+               __gm__ int32_t *planEntrySrcOff_, int32_t planLen_)
             : ptrTokenPerExpert(ptrTokenPerExpert_),
               EP(EP_),
               expertPerRank(expertPerRank_),
@@ -72,7 +73,10 @@ public:
               layoutC(layoutC_),
               n2(n2_),
               n0(n0_),
-              remoteCombineGva(remoteCombineGva_)
+              remoteCombineGva(remoteCombineGva_),
+              planEntrySrcCnt(planEntrySrcCnt_),
+              planEntrySrcOff(planEntrySrcOff_),
+              planLen(planLen_)
         {}
     };
 
@@ -184,8 +188,15 @@ public:
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(event_id);
         for (int32_t dstEpIdx = 0; dstEpIdx < params.EP; dstEpIdx++) {
-            int32_t lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-            int32_t dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+            int32_t lenRankInExpert = 0;
+            int32_t dstExpertOffset = 0;
+            if (params.planLen > 0) {
+                lenRankInExpert = params.planEntrySrcCnt[groupIdx * params.EP + dstEpIdx];
+                dstExpertOffset = params.planEntrySrcOff[groupIdx * params.EP + dstEpIdx];
+            } else {
+                lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
+                dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+            }
             int32_t stRankInExpert = preSumRankInExpert;
             int32_t edRankInExpert = stRankInExpert + lenRankInExpert;
             preSumRankInExpert += lenRankInExpert;
@@ -273,12 +284,16 @@ public:
         int32_t n0;
         int32_t rank;
         uint64_t *remoteCombineGva;
+        __gm__ int32_t *planEntrySrcCnt{nullptr};
+        __gm__ int32_t *planEntrySrcOff{nullptr};
+        int32_t planLen{0};
         CATLASS_DEVICE
         Params() {
         };
         CATLASS_DEVICE
         Params(int32_t EP_, int32_t expertPerRank_, int32_t rank_, __gm__ int32_t *ptrTokenPerExpert_, LayoutC layoutC_,
-               int32_t n2_, int32_t n0_, uint64_t *remoteCombineGva_)
+               int32_t n2_, int32_t n0_, uint64_t *remoteCombineGva_, __gm__ int32_t *planEntrySrcCnt_,
+               __gm__ int32_t *planEntrySrcOff_, int32_t planLen_)
             : ptrTokenPerExpert(ptrTokenPerExpert_),
               EP(EP_),
               expertPerRank(expertPerRank_),
@@ -286,7 +301,10 @@ public:
               layoutC(layoutC_),
               n2(n2_),
               n0(n0_),
-              remoteCombineGva(remoteCombineGva_)
+              remoteCombineGva(remoteCombineGva_),
+              planEntrySrcCnt(planEntrySrcCnt_),
+              planEntrySrcOff(planEntrySrcOff_),
+              planLen(planLen_)
         {}
     };
 
@@ -365,8 +383,15 @@ public:
 
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(event_id);
         for (int32_t dstEpIdx = 0; dstEpIdx < params.EP; dstEpIdx++) {
-            int32_t lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-            int32_t dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+            int32_t lenRankInExpert = 0;
+            int32_t dstExpertOffset = 0;
+            if (params.planLen > 0) {
+                lenRankInExpert = params.planEntrySrcCnt[groupIdx * params.EP + dstEpIdx];
+                dstExpertOffset = params.planEntrySrcOff[groupIdx * params.EP + dstEpIdx];
+            } else {
+                lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
+                dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+            }
             int32_t stRankInExpert = preSumRankInExpert;
             int32_t edRankInExpert = stRankInExpert + lenRankInExpert;
             preSumRankInExpert += lenRankInExpert;

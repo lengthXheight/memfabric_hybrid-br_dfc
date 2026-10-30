@@ -34,4 +34,14 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_PROF_DIR << " = " << PROF_DIR);
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
 }
+
+int64_t EnvHelper::DfcBalanceToken()
+{
+    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_TOKEN, 0);
+}
+
+int64_t EnvHelper::DfcBalanceSlots()
+{
+    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_SLOTS, 4);
+}
 } // namespace zbal

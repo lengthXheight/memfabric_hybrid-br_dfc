@@ -118,6 +118,7 @@ from .zbal_buffer import Buffer
 from .zbal_utils import EventOverlap
 
 __all__ = [
+    "Buffer",
     "switch_to_allocator",
     "zbal_get_symm_base_addr",
     "record_memory_history",

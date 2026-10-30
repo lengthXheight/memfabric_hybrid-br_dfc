@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <acl/acl_rt.h>
 #include "dl_cann_api.h"
+#include "zbal_env_helper.h"
 #include "zbal_def.h"
 #include "zbal_functions.h"
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
@@ -173,9 +174,16 @@ constexpr uint32_t GM_ALIGN_SIZE = 512;
 constexpr uint32_t TOKEN_DTYPE_BYTE_SIZE = 2;
 constexpr uint32_t FLAGSTRIDE = 16;
 constexpr float MB_SIZE = 1024.0 * 1024.0;
-// A5 (Ascend950) UB size; host TUs get no chip macro and cannot include the
-// device-side header (zbal_kernel_utils.h UB_MAX_SIZE, 192KB for A3).
+// A5 (Ascend950) UB size; host TUs cannot include the device-side header
+// (zbal_kernel_utils.h UB_MAX_SIZE, 192KB for A3).
 constexpr uint32_t UB_MAX_SIZE = 256 * 1024;
+// Balance decision-kernel UB budget: A5 256KB minus the 8KB VF stack, A3 192KB.
+// Must stay in lockstep with BALANCE_UB_LIMIT in policy/prefill_planner.hpp.
+#if defined(ZBAL_ASCEND_NPU_A5)
+constexpr uint64_t BALANCE_UB_LIMIT = 248 * 1024;
+#else
+constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
+#endif
 
 static inline uint32_t AlignUp(uint32_t x, uint32_t y)
 {
@@ -242,10 +250,31 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t moePerTokenScaleSizeW = CeilUpTiling(moeSrcRows * sizeof(float), GM_ALIGN_SIZE);
     // Combine local workspace: dequantized output.
     size_t ptrCombineOutputSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t), GM_ALIGN_SIZE);
+    // Prefill expert-balance plan tables + weight prefetch slots. Must mirror the device WorkspaceInfo plan slots and
+    // the adaptor Compute copy (zbal_deepep.cpp:ComputeDispatchFFNCombineWorkspaceSize).
+    uint32_t planListCap = 2 * expertPerRank;
+    size_t planExpertListSize = CeilUpTiling(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planListCumsumSize = CeilUpTiling(static_cast<size_t>(planListCap) * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planEntrySrcCntSize = CeilUpTiling(static_cast<size_t>(planListCap) * EP * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planEntrySrcOffSize = CeilUpTiling(static_cast<size_t>(planListCap) * EP * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planKeepRowsSize = CeilUpTiling(static_cast<size_t>(expertPerRank) * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planMetaSize = CeilUpTiling(8 * sizeof(int32_t), GM_ALIGN_SIZE);
+    // Weight prefetch slots: four per-kind arrays of balanceSlots expert slabs.
+    // Strides use the MX scale packing (the flavor max), mirroring the device
+    // WorkspaceInfo walk exactly; the active flavor's GMM addressing uses its
+    // own (smaller-or-equal) strides against the same bases.
+    size_t slotW1Size = CeilUpTiling(static_cast<size_t>(info.balanceSlots) * K * N, GM_ALIGN_SIZE);
+    size_t slotS1Size =
+        CeilUpTiling(static_cast<size_t>(info.balanceSlots) * N * (((K + 255) / 256) * 8), GM_ALIGN_SIZE);
+    size_t slotW2Size = CeilUpTiling(static_cast<size_t>(info.balanceSlots) * (N / 2) * K, GM_ALIGN_SIZE);
+    size_t slotS2KB = ((N / 2 + 31) / 32 + 7) / 8 * 8;
+    size_t slotS2Size = CeilUpTiling(static_cast<size_t>(info.balanceSlots) * K * slotS2KB, GM_ALIGN_SIZE);
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
                           tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size +
                           ptrASize + ptrPermutedTokenSize + xScale2Size + sumBeforeRankSize + softFlagBaseSize +
-                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize;
+                          moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
+                          planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
+                          planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size;
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
@@ -278,6 +307,42 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     (void)groupName;
     (void)flags;
 
+    // Balance knobs come from the environment (the adaptor reads the same pair
+    // for workspace sizing earlier in this synchronous launch path). slots is
+    // only meaningful with tk > 0 - the unset default 4 must not trip the
+    // tk == 0 launches, so it is clamped away instead of rejected.
+    const int64_t balanceToken = zbal::EnvHelper::DfcBalanceToken();
+    const int64_t balanceSlotsEnv = zbal::EnvHelper::DfcBalanceSlots();
+    if (scenarioMode != 0 && balanceToken != 0) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: balance prefill-only, scenarioMode=" << scenarioMode);
+        return -1;
+    }
+    if (balanceToken < 0 || balanceToken > 0xFFFF) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid balanceToken=" << balanceToken << " (0 or 1..65535)");
+        return -1;
+    }
+    if (balanceToken > 0 && (balanceSlotsEnv < 0 || balanceSlotsEnv > 512)) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid balanceSlots=" << balanceSlotsEnv << " (0..512)");
+        return -1;
+    }
+    const int64_t balanceSlots = balanceToken > 0 ? balanceSlotsEnv : 0;
+    if (balanceToken > 0 && numExperts > 2048) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid numExperts=" << numExperts << " tk=" << balanceToken);
+        return -1;
+    }
+    if (balanceToken > 0) {
+        const uint64_t r = static_cast<uint64_t>(epGroupInfo.groupSize);
+        const uint64_t e = r * (static_cast<uint64_t>(numExperts) / r);
+        // cnt/srcPrefix/alloc are the three R*E matrices; 16K is headroom for the
+        // remaining tables (entrySrc/entryOff/migSeg alone are 8E ints)
+        const uint64_t ints = 3 * r * e + 16 * 1024;
+        if (ints * sizeof(int32_t) > BALANCE_UB_LIMIT) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: balance plan does not fit the decision kernel UB, ints="
+                           << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << numExperts
+                           << " epRankSize=" << r << "\n");
+            return -1;
+        }
+    }
     uint32_t aicNum = 0;
     auto ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aicNum);
     if (ret != 0 || aicNum == 0) {
@@ -345,6 +410,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.worldSize = epRankSize;
     info.epRankId = epRankId;
     info.listLen = 1;
+    info.balanceToken = balanceToken > 0 ? static_cast<uint32_t>(balanceToken) : 0;
+    info.balanceSlots = balanceToken > 0 ? static_cast<uint32_t>(balanceSlots) : 0;
 
     // Prof ring reaches AIC via tiling (AIC cannot dereference epMetaGM).
     info.profBufAddr = epGroupInfo.devMemoryForProfiling;

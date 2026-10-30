@@ -138,37 +138,45 @@ void Gmm1OfficialInt8(Params const &params, uint32_t coreIdx, uint32_t coreNum, 
     int64_t gmGroupOffsetC = 0;
     int64_t preCurrentmSum = 0;
     uint32_t startCoreIdx1 = 0;
-    for (uint32_t groupIdx = 0; groupIdx < static_cast<uint32_t>(params.expertPerRank); ++groupIdx) {
-        uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+    const uint32_t groups1 = PlanGroupCount(params);
+    const uint32_t gran1 = groups1 - 1;
+    for (uint32_t groupIdx = 0; groupIdx < groups1; ++groupIdx) {
+        uint32_t currentM = PlanGroupM(params, groupIdx);
         if (preCurrentmSum >= params.maxOutputSize) {
             currentM = 0;
         } else if (preCurrentmSum + currentM >= params.maxOutputSize) {
             currentM = params.maxOutputSize - preCurrentmSum;
         }
+        // wait current group dispatch done
         Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
         // A = pull-gathered rows at the ptrA ws region (dense K stride);
         // B = this expert's zN-packed int8 slab, quant = the per-column u64
         // scale; C fp16 raw-per-channel-dequantized, consumed by the AIV SwiGLU.
+        // B base follows the plan entry: local slab for home experts, prefetch
+        // slot for foreign entries (identity path reproduces groupIdx exactly).
+        const uint32_t eid1 = PlanExpert(params, groupIdx);
+        const int32_t slot1 = PlanSlot(params, groupIdx);
+        const uint64_t w1Base1 = PlanWeightBase(params, slot1, 0);
+        const uint64_t s1Base1 = PlanWeightBase(params, slot1, 1);
+        const int64_t slab1 = PlanSlabIdx(params, eid1, slot1);
         OfficialInt8TileLoop(offBlock, GemmCoord{currentM, nTotal, kTotal},
                              reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrA) + preCurrentmSum * kTotal,
-                             reinterpret_cast<__gm__ int8_t *>(params.ptrB1) +
-                                 static_cast<int64_t>(groupIdx) * kTotal * nTotal,
-                             reinterpret_cast<__gm__ uint64_t *>(params.ptrScale1) +
-                                 static_cast<int64_t>(groupIdx) * nTotal,
+                             reinterpret_cast<__gm__ int8_t *>(w1Base1) + slab1 * kTotal * nTotal,
+                             reinterpret_cast<__gm__ uint64_t *>(s1Base1) + slab1 * nTotal,
                              reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC) + gmGroupOffsetC,
-                             currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, nullptr, 0,
-                             OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
+                             slot1 >= 0 || currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1,
+                             nullptr, 0, OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
         AscendC::PipeBarrier<PIPE_ALL>();
-        if ((groupIdx + 1) == static_cast<uint32_t>(params.epilogueGranularity) &&
-            (groupIdx < static_cast<uint32_t>(params.expertPerRank) - 1)) {
+        if ((groupIdx + 1) == gran1 && (groupIdx + 1 < groups1)) {
+            // notify swiglu to process first gran1 groups output
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
         }
         preCurrentmSum += currentM;
         gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
     }
 
-    Gmm1WaitGroups(params, static_cast<uint32_t>(params.expertPerRank - 1), syncgmmIdx, syncGroupIdx);
-
+    // already waited in preview for-loop, confirm again here
+    Gmm1WaitGroups(params, groups1 - 1, syncgmmIdx, syncGroupIdx);
     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
 }
 
@@ -187,35 +195,40 @@ void Gmm2OfficialInt8(Params const &params)
 
     const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
     const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
-    uint32_t lastDequantExpertNum = static_cast<uint32_t>(params.expertPerRank);
-    if (params.epilogueGranularity < params.expertPerRank) {
-        lastDequantExpertNum = static_cast<uint32_t>(params.expertPerRank) - params.epilogueGranularity;
+    const uint32_t groups2 = PlanGroupCount(params);
+    const uint32_t gran2 = groups2 - 1;
+    uint32_t lastDequantExpertNum = groups2;
+    if (gran2 < groups2) {
+        lastDequantExpertNum = groups2 - gran2;
     }
     int32_t syncGroupIdx2 = 0;
     int64_t gmGroupOffsetA = 0;
     int64_t gmGroupOffsetC = 0;
     int64_t preCurrentmSum = 0;
     uint32_t startCoreIdx = 0;
-    for (uint32_t groupIdx = 0; groupIdx < static_cast<uint32_t>(params.expertPerRank); ++groupIdx) {
-        uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
+    for (uint32_t groupIdx = 0; groupIdx < groups2; ++groupIdx) {
+        uint32_t currentM = PlanGroupM(params, groupIdx);
         if (preCurrentmSum >= params.maxOutputSize) {
             currentM = 0;
         } else if (preCurrentmSum + currentM > params.maxOutputSize) {
             currentM = params.maxOutputSize - preCurrentmSum;
         }
-        if (static_cast<uint32_t>(params.expertPerRank) > lastDequantExpertNum &&
-            groupIdx + 1 == static_cast<uint32_t>(params.expertPerRank) - lastDequantExpertNum) {
+        // wait second swiglu done in last-2 gmm2 group
+        if (groups2 > lastDequantExpertNum && groupIdx + 1 == groups2 - lastDequantExpertNum) {
             Gmm2WaitSwiglu(params);
         }
+        const uint32_t eid2 = PlanExpert(params, groupIdx);
+        const int32_t slot2 = PlanSlot(params, groupIdx);
+        const uint64_t w2Base2 = PlanWeightBase(params, slot2, 2);
+        const uint64_t s2Base2 = PlanWeightBase(params, slot2, 3);
+        const int64_t slab2 = PlanSlabIdx(params, eid2, slot2);
         OfficialInt8TileLoop(offBlock, GemmCoord{currentM, nTotal, kTotal},
                              reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrPermutedToken) + gmGroupOffsetA,
-                             reinterpret_cast<__gm__ int8_t *>(params.ptrB2) +
-                                 static_cast<int64_t>(groupIdx) * kTotal * nTotal,
-                             reinterpret_cast<__gm__ uint64_t *>(params.ptrScale2) +
-                                 static_cast<int64_t>(groupIdx) * nTotal,
+                             reinterpret_cast<__gm__ int8_t *>(w2Base2) + slab2 * kTotal * nTotal,
+                             reinterpret_cast<__gm__ uint64_t *>(s2Base2) + slab2 * nTotal,
                              reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2) + gmGroupOffsetC,
-                             currentM <= L1TileShape::M, coreIdx, coreNum, startCoreIdx, &syncGroupIdx2, groupIdx,
-                             L1TileShape::M, L1TileShape::N, params.expertPerRank);
+                             slot2 >= 0 || currentM <= L1TileShape::M, coreIdx, coreNum, startCoreIdx,
+                             &syncGroupIdx2, groupIdx, L1TileShape::M, L1TileShape::N, params.expertPerRank);
         preCurrentmSum += currentM;
         gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
         gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

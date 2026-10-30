@@ -334,6 +334,7 @@ int32_t zbal_combine_low_latency(const zbal_tensor_info_t *expandX, const zbal_t
  * @param comm                [in] zbal communicator handle
  * @param stream              [in] compute stream
  * @param flags               [in] optional flags, reserved
+ * @param scenarioMode        [in] scenario policy: 0 = prefill, 1 = decode
  * @return 0 if successful
  */
 int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,

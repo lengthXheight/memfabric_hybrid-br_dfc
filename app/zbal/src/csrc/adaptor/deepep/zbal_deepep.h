@@ -87,7 +87,7 @@ public:
     std::tuple<at::Tensor, at::Tensor, at::Tensor> dispatch_ffn_combine(
         const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
         const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
-        int64_t num_experts, int64_t quant_mode, int64_t scenario_mode = 0) const;
+        int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 private:
