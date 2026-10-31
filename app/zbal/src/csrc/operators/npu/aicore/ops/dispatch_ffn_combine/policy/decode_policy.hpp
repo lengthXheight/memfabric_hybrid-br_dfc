@@ -46,6 +46,10 @@ struct DecodePolicy : public PrefillPolicy {
     // Balance is a prefill-only feature: decode workloads are too small for the
     // planner, so the TU must not instantiate any planner code.
     static constexpr bool kExpertBalance = false;
+
+    // Decode slices the token pull like prefill; empty slices cost nothing
+    // beyond the static lane bookkeeping.
+    static constexpr bool kMultiCorePull = true;
 };
 
 }  // namespace ZbalCam

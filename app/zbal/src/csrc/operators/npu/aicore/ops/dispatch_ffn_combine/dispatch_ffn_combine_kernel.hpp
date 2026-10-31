@@ -1814,6 +1814,37 @@ private:
         }
     }
 
+    // aiv cores for pulling tokens per rank
+    CATLASS_DEVICE uint32_t ResolvePullSlices(Params const &params) const
+    {
+        if constexpr (!ScenarioPolicy::kMultiCorePull) {
+            return 1;
+        }
+        const uint32_t maxQ = coreNum / static_cast<uint32_t>(params.EP);
+        return maxQ < 1 ? 1 : maxQ;
+    }
+
+    // single aiv core pull tokens task
+    CATLASS_DEVICE void PullIdentitySegment(Params const &params, uint32_t rowStart, uint32_t rowSrc,
+                                            uint32_t srcRank, uint32_t rows)
+    {
+        AscendC::GlobalTensor<ElementA> gmRemoteA;
+        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[srcRank]));
+        MatrixCoord offsetA{rowStart, 0};
+        int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
+        int64_t gmOffsetPeer = static_cast<int64_t>(rowSrc) * (params.problemShape.k() + ALIGN_512);
+        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
+            // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
+            int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
+            int64_t scaleRow = (scaleBytes + 31) & ~31;
+            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow], gmRemoteA[gmOffsetPeer],
+                                 static_cast<int32_t>(rows), params.problemShape.k());
+        } else {
+            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],
+                               static_cast<int32_t>(rows), params.problemShape.k());
+        }
+    }
+
     // Token-count for the two SwiGLU chunks
     CATLASS_DEVICE void AccumDequantSums(uint32_t groupIdx, uint32_t currentM, uint32_t gran, uint32_t mos,
                                          uint32_t &dequantSum1, uint32_t &dequantSum2) const
@@ -1849,6 +1880,12 @@ private:
             scaleRow = ((static_cast<int64_t>(params.problemShape.k()) + 31) / 32 + 31) & ~31;
         }
 
+        // Same pull partition as the identity path: lane c serves source c % R at slice c / R of pullQ
+        const uint32_t pullSrc = coreIdx % R;
+        const uint32_t pullSlice = coreIdx / R;
+        const uint32_t pullQ = ResolvePullSlices(params);
+        const bool pullSliced = ScenarioPolicy::kMultiCorePull && coreNum >= R && pullQ > 1;
+
         for (uint32_t listIdx = 0; listIdx < groups; listIdx++) {
             const uint32_t currentM = PlanGroupM(params, listIdx);
             const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * 4 + 1]);
@@ -1857,18 +1894,39 @@ private:
                 BalanceLoadSlotForEntry(params, ent, listIdx);
             }
 
-            for (uint32_t r = coreIdx; r < R; r += coreNum) {
-                const int32_t cnt = srcCnt[listIdx * R + r];
-                if (cnt <= 0) {
-                    continue;
+            if (pullSliced) {
+                if (pullSlice < pullQ) {
+                    const int32_t cnt = srcCnt[listIdx * R + pullSrc];
+                    if (cnt > 0) {
+                        uint32_t intra = 0;
+                        for (uint32_t q = 0; q < pullSrc; q++) {
+                            intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
+                        }
+                        const uint32_t per = static_cast<uint32_t>(cnt) / pullQ;
+                        const uint32_t rem = static_cast<uint32_t>(cnt) % pullQ;
+                        const uint32_t begin = pullSlice * per + (pullSlice < rem ? pullSlice : rem);
+                        const uint32_t sliceCnt = per + (pullSlice < rem ? 1U : 0U);
+                        if (sliceCnt > 0) {
+                            BalancePullOneSrc(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt), pullSrc,
+                                              srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin), scaleRow);
+                        }
+                    }
                 }
-                uint32_t intra = 0;
-                for (uint32_t q = 0; q < r; q++) {
-                    intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
+            } else {
+                for (uint32_t r = coreIdx; r < R; r += coreNum) {
+                    const int32_t cnt = srcCnt[listIdx * R + r];
+                    if (cnt <= 0) {
+                        continue;
+                    }
+                    uint32_t intra = 0;
+                    for (uint32_t q = 0; q < r; q++) {
+                        intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
+                    }
+                    BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
                 }
-                BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
             }
             AscendC::SyncAll<true>();
+            // notify the gmm1 of this expert processing
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
             syncgmm1Idx++;
 
@@ -2028,13 +2086,23 @@ private:
             }
         }
 
-        // Per-rank source-offset accumulator, follows sgl-kernel (original)
-        // linear accumulation pattern.  Each core handles one dstEpIdx;
-        // prevSum tracks the cumulative offset across expert groups for that
-        // single rank, avoiding both UB preload and per-group GM table lookups.
+        // Pull partition: lane c serves source c % EP at slice c / EP of pullQ
+        // lanes, so the per-row remote-read chain no longer serializes a whole
+        // segment on one lane.
+        const uint32_t R = static_cast<uint32_t>(params.EP);
+        const uint32_t pullSrc = coreIdx % R;
+        const uint32_t pullSlice = coreIdx / R;
+        const uint32_t pullQ = ResolvePullSlices(params);
+        const bool pullSliced = ScenarioPolicy::kMultiCorePull && coreNum >= R && pullQ > 1;
+
+        // Per-rank source-offset accumulator: each lane tracks the cumulative
+        // offset for the single rank it serves, avoiding UB preload and
+        // per-group GM table lookups.
         int32_t prevSum = 0;
         if (coreIdx < params.EP) {
             prevSum = preSumBeforeRank(coreIdx * params.expertPerRank);
+        } else if (pullSliced) {
+            prevSum = preSumBeforeRank(static_cast<int32_t>(pullSrc) * params.expertPerRank);
         }
 
         AscendC::SyncAll<true>();
@@ -2050,43 +2118,45 @@ private:
         } else {
             for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
                 uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
-                for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
-                    uint32_t rowStart =
-                        (dstEpIdx == 0 ? 0 : cumsumMM((dstEpIdx - 1) * params.expertPerRank + groupIdx)) + prevGroupSum1;
-                    if (rowStart < params.maxOutputSize) {
-                        uint32_t rows = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-                        if (rowStart + rows > params.maxOutputSize) {
-                            rows = params.maxOutputSize - rowStart;
+                if (pullSliced) {
+                    // Rows split evenly, remainder over the low slices
+                    if (pullSlice < pullQ) {
+                        const int32_t srcBaseRow =
+                            static_cast<int32_t>(pullSrc - 1) * params.expertPerRank + groupIdx;
+                        uint32_t rowStart = prevGroupSum1 + (pullSrc == 0 ? 0 : cumsumMM(srcBaseRow));
+                        if (rowStart < params.maxOutputSize) {
+                            uint32_t rows = tokenPerExpert(tokenPerExpertLayout(pullSrc, params.rank, groupIdx));
+                            if (rowStart + rows > params.maxOutputSize) {
+                                rows = params.maxOutputSize - rowStart;
+                            }
+                            uint32_t rowSrc = prevSum;
+                            prevSum += rows;
+                            const uint32_t per = rows / pullQ;
+                            const uint32_t rem = rows % pullQ;
+                            const uint32_t begin = pullSlice * per + (pullSlice < rem ? pullSlice : rem);
+                            const uint32_t cnt = per + (pullSlice < rem ? 1U : 0U);
+                            if (cnt > 0) {
+                                PullIdentitySegment(params, rowStart + begin, rowSrc + begin, pullSrc, cnt);
+                            }
                         }
-                        // Linear accumulation of source offset per rank (original
-                        // sgl-kernel pattern).  Each core handles one dstEpIdx;
-                        // rowSrc advances by rows each group, no table lookup needed.
-                        uint32_t rowSrc = prevSum;
-                        prevSum += rows;
-                        // Read from the source rank's moe workspace via published GVA
-                        // (for dstEpIdx == rank this is the local ptrMoeExpandedX),
-                        // using the original deep-ep per-token MTE2 read path.
-                        uint64_t otherGva = remoteMoeGva_[dstEpIdx];
-                        AscendC::GlobalTensor<ElementA> gmRemoteA;
-                        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(otherGva));
-                        MatrixCoord offsetA{rowStart, 0};
-                        int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
-                        int64_t gmOffsetPeer =
-                            static_cast<int64_t>(rowSrc) * (params.problemShape.k() + ALIGN_512);
-                        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> ||
-                                    std::is_same_v<ElementA, fp8_e5m2_t>) {
-                            // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
-                            int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
-                            int64_t scaleRow = (scaleBytes + 31) & ~31;
-                            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow],
-                                                gmRemoteA[gmOffsetPeer], rows, params.problemShape.k());
-                        } else {
-                            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer], rows,
-                                            params.problemShape.k());
+                    }
+                } else {
+                    for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
+                        const int32_t srcBaseRow = (dstEpIdx - 1) * params.expertPerRank + groupIdx;
+                        uint32_t rowStart = prevGroupSum1 + (dstEpIdx == 0 ? 0 : cumsumMM(srcBaseRow));
+                        if (rowStart < params.maxOutputSize) {
+                            uint32_t rows = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
+                            if (rowStart + rows > params.maxOutputSize) {
+                                rows = params.maxOutputSize - rowStart;
+                            }
+                            uint32_t rowSrc = prevSum;
+                            prevSum += rows;
+                            PullIdentitySegment(params, rowStart, rowSrc, static_cast<uint32_t>(dstEpIdx), rows);
                         }
                     }
                 }
                 AscendC::SyncAll<true>();
+                // notify the gmm1 of this expert processing
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 syncgmm1Idx++;
 

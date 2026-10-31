@@ -55,6 +55,11 @@ struct PrefillPolicy {
     // stays byte-identical to the un-balanced execution.
     static constexpr bool kExpertBalance = true;
 
+    // Token pull slices every (expert group, source rank) segment over
+    // coreNum/EP lanes per source on every build and chip (see
+    // ResolvePullSlices).
+    static constexpr bool kMultiCorePull = true;
+
     using DispatchStage = PrefillDispatchStage;
 };
 
