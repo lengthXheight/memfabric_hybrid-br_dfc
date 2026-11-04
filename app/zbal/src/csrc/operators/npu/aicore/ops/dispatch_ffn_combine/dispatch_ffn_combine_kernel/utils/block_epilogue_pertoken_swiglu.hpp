@@ -139,6 +139,12 @@ public:
                     uint32_t epilogueCoreNum = 40, Callback &&callback = Callback{})
     {
         callback();
+        // set to L2 disable to avoid reading dirty data from pre steps
+        AscendC::GlobalTensor<ElementC> gmCBypass = gmC;
+        gmCBypass.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<ElementPerTokenScale> gmScale1Bypass = gmPerTokenScale1;
+        gmScale1Bypass.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
         uint32_t blockM = shapeC.row();
         uint32_t blockN = shapeC.column();
 
@@ -166,7 +172,7 @@ public:
         uint32_t HalfChunkTileLen = ChunkTileLen / 2;
 
         for (uint32_t loopIdx = loopStartIdx; loopIdx < loopStartIdx + tasksForIdx; ++loopIdx) {
-            auto gmTileC = gmC[loopIdx * blockN];
+            auto gmTileC = gmCBypass[loopIdx * blockN];
 
             auto &ubC = ubCList[ubListId];
             auto &ubD = ubDList[ubListId];
@@ -195,7 +201,7 @@ public:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
 
             // Get per-token scale from row loopIdx of gmPerTokenScale
-            ElementPerTokenScale perTokenScale = gmPerTokenScale1(loopIdx);
+            ElementPerTokenScale perTokenScale = gmScale1Bypass(loopIdx);
 
             AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
             AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);

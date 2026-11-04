@@ -169,7 +169,6 @@ private:
     uint32_t execFlag_;
     uint64_t moeWorkspaceOffset_ = 0;
     uint32_t balanceToken_ = 0;
-    uint32_t balanceSlots_ = 0;
     __gm__ uint64_t *profBuf_ = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
     uint64_t profTracePerCore_ = 0;       // ZBAL_PROF ring capacity per core
 };
@@ -224,7 +223,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     initRoutingQuantTilingKey = tiling->cocTiling.initRoutingQuantTilingKey;
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
     balanceToken_ = tiling->dispatchFFNCombineInfo.balanceToken;
-    balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
     profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
     profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
 
@@ -435,7 +433,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                          moeInitRoutingQuantV2TilingData};
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
     params.balanceToken = balanceToken_;
-    params.balanceSlots = balanceSlots_;
     // Prof ring base reaches both core types via tiling (AIC cannot deref epMetaGM).
     // Lane layout is derived on device (ProfLane: block-major triple per block).
     params.profBuf = profBuf_;

@@ -57,13 +57,13 @@ using namespace ZbalCam;
 constexpr uint16_t SYNCFLAGC2V = 9;
 constexpr uint16_t SYNCFLAGV2C = 10;
 
-// Upper bound on the m extent of a single Mmad call.  In the
-// MmadAtlasA2PreloadAsyncFixpipe path the whole output tile corrupts once m
-// crosses one L0A/L0C m-fractal (16 rows on AtlasA2): uniform-routing
-// precision runs showed m=16 per expert fully clean and m=17 corrupting every
-// 16-row fractal including the first.  Splitting each expert's GEMM into
-// <=16-row chunks keeps every Mmad on the verified single-fractal path.
-constexpr uint32_t MMAD_SAFE_M = 16;
+// Upper bound on the m extent of a single Mmad call. The historical 16-row
+// cap worked around an output-tile corruption that was root-caused to the
+// GMM2 catch-up round race plus stale cross-block L2 lines
+// (fcb74db9c/5b278eb9e/74994444b3); after those fixes the full-tile 128
+// chunk re-verified clean on both the A3 int8 and A5 chains, so 128 is the
+// one shipped cadence.
+constexpr uint32_t MMAD_SAFE_M = 128;
 
 // N2: number of leading groups whose GMM1 B1 weights are prefetched into L2
 
@@ -158,7 +158,6 @@ public:
         int32_t ubMoveNum;
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
         uint32_t balanceToken = 0;
-        uint32_t balanceSlots = 0;
         GM_ADDR epMetaGM;  // raw pointer, dereferenced only by AIV cores
         __gm__ uint64_t *profBuf = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
         uint64_t profTracePerCore = 0;       // ring capacity per core
@@ -265,23 +264,25 @@ public:
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const &params)
     {
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
-        // Phase fence between the two CrossCore flag channels sharing the 0x2
-        // tag/id space (GMM1 dispatch flags vs GMM2 catch-up): without it a fast
-        // core.s catch-up set releases a straggler.s Gmm1WaitGroups wait early
-        // (stale-A rows) or starves the combine wait. A5 (3510) only: on 910B the
-        // rendezvous itself full-spins, and A3 never showed this collision.
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
+        // Phase fence for the two 0x2 channels sharing ids: else a fast core's catch-up set releases a stale-A wait.
         AscendC::SyncAll<true>();
-#endif
         AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGV2C);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         GMM2(params);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
 
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const &params)
     {
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
         DispatchAndCombine(params);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
 
 private:
@@ -299,7 +300,7 @@ private:
         gmPerTokenScale2.SetGlobalBuffer(
             reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrPerTokenScale2));
         gmXScale2.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrXScale2));
-        preSumBeforeRank.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrSumBeforeRank));
+        eprCumsum.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrEprCumsum));
     }
 
     // Row base (elements) of a gmPermutedToken row.  MX fp8 rows are 512B-padded:
@@ -466,7 +467,10 @@ private:
         //   rowStart = cumsumMM[(dstEpIdx-1)*expertPerRank + groupIdx] + prev    (offset into gmA for this source rank)
         uint32_t numPerCoreAligned = AlignUp(EP * expertPerRank, 128u);
         (void)numPerCoreAligned;
-        AscendC::LocalTensor<int32_t> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+
+        // Staging must not alias offset 0 (the acceptance buffer): a lagging row load republishes stale counts.
+        constexpr uint32_t kCumsumUbOff = 96 * 1024;
+        AscendC::LocalTensor<int32_t> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<int32_t>(kCumsumUbOff);
 
         // expertPerRank * 4 bytes is not always a 32B multiple (e.g. expertPerRank=4
         // at EP=16 gives 16B), and the GM row start (rankId * expertPerRank * 4B) is
@@ -500,7 +504,7 @@ private:
 
         // Write the prefix-sum table contiguously to cumsumMM.  The UB->GM
         // DataCopyPad overload takes DataCopyParams (blockLen in bytes) and has
-        // no pad-params argument, matching the preSumBeforeRank write in
+        // no pad-params argument, matching the eprCumsum write in
         // CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2.
         AscendC::DataCopyParams writeParams{1, static_cast<uint16_t>(expertPerRank * sizeof(int32_t)), 0, 0};
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -987,6 +991,12 @@ private:
         syncgmmIdx++;
         AscendC::PipeBarrier<PIPE_ALL>();
 
+        // First plan read on this core: drop any stale line first.
+        if constexpr (ScenarioPolicy::kExpertBalance) {
+            if (params.balanceToken != 0) {
+                DcciPlanTables(params);
+            }
+        }
         const uint32_t groupsG1 = PlanGroupCount(params);
         const uint32_t granG1 = groupsG1 - 1;
         for (uint32_t groupIdx = 0; groupIdx < groupsG1; ++groupIdx) {
@@ -1006,14 +1016,13 @@ private:
             gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(w1BaseG1) +
                                  bSlabG1 * params.problemShape.k() * params.problemShape.n());
             gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(s1BaseG1) + bSlabG1 * params.problemShape.n());
+            // Slot B tensors are AIV-written just before the rendezvous, so bypass L2: a cached line may be stale.
             if (slotG1 >= 0) {
-                // Slot tensors are freshly MTE3-written by the AIV loader - bypass L2 on the AIC read.
                 gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 gmS.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
             AscendC::PipeBarrier<PIPE_ALL>();
-            // keep L2 enabled for prefetched groups so their B loads hit the warmed lines; 
-            // unprefetched groups still bypass L2.
+            // Keep L2 on prefetched groups so their warmed B lines hit; unprefetched groups bypass it.
             bool groupPrefetched = b1PrefetchOn && (groupIdx < static_cast<uint32_t>(DFC_B_PREFETCH_GROUP_CNT));
             if (currentM <= L1TileShape::M) {
                 if (!groupPrefetched) {
@@ -1109,10 +1118,22 @@ private:
                         LayoutA layoutAChunk =
                             params.layoutA.GetTileLayout(MakeCoord(mRows, params.problemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
-                        blockMmad(gmA[gmGroupOffsetA + gmOffsetA + (int64_t)mBase * params.problemShape.k()],
-                                  layoutAChunk, gmB1[gmOffsetB], layoutB1,
-                                  gmC[gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n()],
-                                  layoutCChunk, gmS[gmOffsetS], layoutScale,
+
+                        // A rows are written by the AIV dispatch without invalidating this core's L2: bypass it.
+                        auto *a1Ptr = reinterpret_cast<__gm__ ElementA *>(workspaceInfo.ptrA);
+                        a1Ptr += gmGroupOffsetA + gmOffsetA + (int64_t)mBase * params.problemShape.k();
+                        AscendC::GlobalTensor<ElementA> gmChunkA;
+                        gmChunkA.SetGlobalBuffer(a1Ptr);
+                        gmChunkA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+                        // Bypass L2 on C too: the SwiGLU reader is another block's AIV and can read a stale line.
+                        auto *c1Ptr = reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC);
+                        c1Ptr += gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n();
+                        AscendC::GlobalTensor<ElementC> gmChunkC;
+                        gmChunkC.SetGlobalBuffer(c1Ptr);
+                        gmChunkC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                        blockMmad(gmChunkA, layoutAChunk, gmB1[gmOffsetB], layoutB1, gmChunkC, layoutCChunk,
+                                  gmS[gmOffsetS], layoutScale,
                                   GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, -1, 0, gmMxScaleA,
                                   gmMxScaleB, bScaleKTilteStride, bScaleKBRowTotal);
                     }
@@ -1175,10 +1196,13 @@ private:
 
         uint32_t startCoreIdx = 0;
 
+        // Catch-up rounds are emitted group-synchronously at the bottom of the
+        // group loop, mirroring the 3510 official path's round cursor.
+        int32_t syncGroupIdx2 = 0;
+
         AscendC::PipeBarrier<PIPE_ALL>();
 
         int64_t preCurrentmSum = 0;
-        int32_t syncLoopIdx = -1;
         const uint32_t groupsG2 = PlanGroupCount(params);
         const uint32_t granG2 = groupsG2 - 1;
         uint32_t lastDequantExpertNum = groupsG2;
@@ -1210,7 +1234,6 @@ private:
                                  bSlabG2 * k2 * n2);
             gmS2.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(s2BaseG2) + bSlabG2 * n2);
             if (slotG2 >= 0) {
-                // Slot tensors are freshly MTE3-written by the AIV loader - bypass L2 on the AIC read.
                 gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 gmS2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
@@ -1229,15 +1252,13 @@ private:
 
             // Determine the starting loopIdx of the current core under the current groupIdx
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+            const bool participated = startLoopIdx < coreLoops;
             // Loop through the matmul of each groupIdx
             if (groupsG2 > lastDequantExpertNum && groupIdx + 1 == groupsG2 - lastDequantExpertNum) {
                 Gmm2WaitSwiglu(params);
             }
 
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                if (loopIdx + coreNum >= coreLoops) {
-                    syncLoopIdx = groupIdx;
-                }
 
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
@@ -1260,15 +1281,6 @@ private:
                         LayoutA layoutAChunk = params.layoutA2.GetTileLayout(
                             MakeCoord(mRows, inGroupProblemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
-                        // Only the last m-chunk may carry the per-group sync index: every
-                        // k-loop-last L1TileMmad ends with Finalize(syncLoopIdx), which sets
-                        // the cross-core flag CombineV2 waits on.  A mid-group chunk setting
-                        // it releases CombineV2 while the later chunks' C2 fixpipe writes
-                        // are still in flight, and the extra set stays behind as a stale
-                        // flag that can falsely release a later group (NaN combine rows at
-                        // bs mod 16 != 0).  -1 makes Finalize a no-op without advancing
-                        // the catch-up counter, matching the pre-chunking flag sequence.
-                        int32_t chunkSyncIdx = (mBase + MMAD_SAFE_M < actualBlockShape.m()) ? -1 : syncLoopIdx;
                         // MX fp8 GMM2: A scale rows mirror the permuted-token rows
                         // (gmXScale2, row stride Align32(Ceil(k2/32))); B scale = w2 e8m0
                         // packed k-tile outer per expert (GEMM1 w1 packing, k2 as K / n2 as N).
@@ -1296,14 +1308,37 @@ private:
                             bScaleKTilteStride2 = tileKb2;
                             bScaleKBRowTotal2 = kbRowTotal2;
                         }
-                        blockMmad(
-                            gmPermutedToken[gmGroupOffsetA + gmOffsetA + (int64_t)mBase * inGroupProblemShape.k()],
-                            layoutAChunk, gmB2[gmOffsetB], layoutB2,
-                            gmC2[gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n()], layoutCChunk,
-                            gmS2[gmOffsetS], layoutScale,
-                            GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, chunkSyncIdx, 0,
-                            gmMxScaleA2, gmMxScaleB2, bScaleKTilteStride2, bScaleKBRowTotal2);
+
+                        // Bypass L2: another block's AIV reads C2, so an L2-resident write can be read stale.
+                        auto *c2Ptr = reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC2);
+                        c2Ptr += gmGroupOffsetC + gmOffsetC + (int64_t)mBase * inGroupProblemShape.n();
+                        AscendC::GlobalTensor<ElementC> gmChunkC2;
+                        gmChunkC2.SetGlobalBuffer(c2Ptr);
+                        gmChunkC2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+                        // Same on the A side: AIV SwiGLU requant stores leave this core's L2 stale, so bypass it too.
+                        auto *a2Ptr = reinterpret_cast<__gm__ ElementD1 *>(workspaceInfo.ptrPermutedToken);
+                        a2Ptr += gmGroupOffsetA + gmOffsetA + (int64_t)mBase * inGroupProblemShape.k();
+                        AscendC::GlobalTensor<ElementD1> gmChunkA2;
+                        gmChunkA2.SetGlobalBuffer(a2Ptr);
+                        gmChunkA2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                        blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk,
+                                  gmS2[gmOffsetS], layoutScale,
+                                  GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, -1, 0, gmMxScaleA2,
+                                  gmMxScaleB2, bScaleKTilteStride2, bScaleKBRowTotal2);
                     }
+                }
+            }
+            // Catch-up release is group-synchronous and round-ordered: a fast core's later-round set would
+            // release Combine2WaitGroup's round-g wait before a straggler's group-g fixpipe retired (stale C2 rows).
+            blockMmad.SynchronizeBlock();
+            AscendC::PipeBarrier<PIPE_FIX>();
+            AscendC::SyncAll<true>();
+            if (participated) {
+                for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
+                        ZBAL_CATCHUP_ID_BASE(params.expertPerRank) +
+                        syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 }
             }
             preCurrentmSum += currentM;
@@ -1342,7 +1377,6 @@ private:
         uint32_t totalExperts = params.EP * params.expertPerRank;
         uint32_t slotDwords = metaSlotSize_ / sizeof(uint32_t);
         uint32_t cntBytes = totalExperts * static_cast<uint32_t>(sizeof(int32_t));
-        uint64_t cntsBase = DFC_STATE_DISPATCH_GVA_OFFSET + params.EP * metaSlotSize_;
 
         AscendC::LocalTensor<int32_t> tmpBuffer = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         AscendC::LocalTensor<int32_t> prevSumBuf = tmpBuffer[numPerCore];
@@ -1377,22 +1411,43 @@ private:
                 } while (true);
             }
 
-            // --- Read token counts from LOCAL state window (pushed by remote) ---
+            // Pull the source's own counts row instead of the pushed copy: the row total rejects torn/stale reads.
             WaitCountsDone(params, dstEpIdx);
-            // DCCI before read because remote rank's MTE3 writes go through L2.
+            const uint32_t expectedRowTotal =
+                static_cast<uint32_t>(params.problemShape.m()) * static_cast<uint32_t>(params.topK);
             {
-                GM_ADDR cntAddr = GetZbalStateAddr(&epZbalContext_, params.rank,
-                    cntsBase + dstEpIdx * totalExperts * static_cast<uint64_t>(sizeof(int32_t)));
+                GM_ADDR cntAddr = GetZbalStateAddr(&epZbalContext_, dstEpIdx, DFC_STATE_TOKEN_COUNTS_OFFSET);
                 AscendC::GlobalTensor<int32_t> cntGm;
                 cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cntAddr));
-                uint32_t nLines = (cntBytes + 63) / 64 + 1;
-                for (uint32_t i = 0; i < nLines; i++) {
-                    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                                      AscendC::DcciDst::CACHELINE_OUT>(cntGm[i * 16]);
+                const uint32_t nLines = (cntBytes + 63) / 64 + 1;
+                int32_t rowSum = 0;
+                for (uint32_t attempt = 0; attempt < (1u << 20); ++attempt) {
+                    for (uint32_t i = 0; i < nLines; i++) {
+                        AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                                          AscendC::DcciDst::CACHELINE_OUT>(cntGm[i * 16]);
+                    }
+                    AscendC::DataCopy(tmpBuffer, cntGm, totalExperts);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                    rowSum = 0;
+                    for (uint32_t e = 0; e < totalExperts; e++) {
+                        rowSum += tmpBuffer(e);
+                    }
+                    if (static_cast<uint32_t>(rowSum) == expectedRowTotal) {
+                        // Generation gate: the row sum repeats every launch, so only the stamp proves a fresh row.
+                        AscendC::GlobalTensor<int32_t> genGm;
+                        genGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+                            GetZbalStateAddr(&epZbalContext_, dstEpIdx, DFC_STATE_CNT_GEN_OFFSET)));
+                        AscendC::LocalTensor<int32_t> genUb(AscendC::TPosition::VECIN, 192 * 1024 - 96, 8);
+                        AscendC::DataCopy(genUb, genGm, 8);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                        if (static_cast<uint32_t>(genUb(0)) == crossRankFlagValue_) {
+                            break;
+                        }
+                    }
+                    SPIN_WAIT_CYCLES();
                 }
-                AscendC::DataCopy(tmpBuffer, cntGm, totalExperts);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                 // The workspace write below is an MTE3 read of the MTE2-written
                 // buffer; without this fence the copy can race ahead and emit the
                 // stale buffer contents instead.
@@ -1416,7 +1471,7 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
             AscendC::DataCopyPad(
-                preSumBeforeRank[dstEpIdx * params.expertPerRank], prevSumBuf,
+                eprCumsum[dstEpIdx * params.expertPerRank], prevSumBuf,
                 AscendC::DataCopyParams{1, static_cast<uint16_t>(params.expertPerRank * sizeof(int32_t)), 0, 0});
         }
 
@@ -1513,6 +1568,14 @@ private:
         doneUb.SetValue(0, static_cast<int32_t>(crossRankFlagValue_));
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        // Own counts generation stamp, written before the done flags: the accept gate rejects a stale counts row by it.
+        if (startRank <= static_cast<uint32_t>(params.rank) &&
+            static_cast<uint32_t>(params.rank) < endRank) {
+            AscendC::GlobalTensor<int32_t> genGm;
+            genGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+                GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_CNT_GEN_OFFSET)));
+            AscendC::DataCopy(genGm, doneUb, kSlotDwords);
+        }
         for (uint32_t r = startRank; r < endRank; r++) {
             AscendC::GlobalTensor<int32_t> dstGm;
             dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
@@ -1705,6 +1768,35 @@ private:
         return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanExpertList);
     }
 
+    // Invalidate this core's copy of a plan table before its first read: core 0's MTE3 stores do not do it for us.
+    CATLASS_DEVICE void DcciPlanTable(GM_ADDR base, uint32_t bytes) const
+    {
+        if (base == nullptr || bytes == 0) {
+            return;
+        }
+        AscendC::GlobalTensor<int32_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(base));
+        const uint32_t lines = (bytes + 63) / 64;
+        for (uint32_t i = 0; i < lines; i++) {
+            AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+                                              AscendC::DcciDst::CACHELINE_OUT>(gm[i * 16]);
+        }
+    }
+
+    // All plan tables; sizes mirror the WorkspaceInfo walk.
+    CATLASS_DEVICE void DcciPlanTables(Params const &params) const
+    {
+        const uint32_t listCap = 2 * static_cast<uint32_t>(params.expertPerRank);
+        const uint32_t ep = static_cast<uint32_t>(params.EP);
+        const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
+        DcciPlanTable(workspaceInfo.ptrPlanMeta, 8 * static_cast<uint32_t>(sizeof(int32_t)));
+        DcciPlanTable(workspaceInfo.ptrPlanExpertList, listCap * 4 * static_cast<uint32_t>(sizeof(int32_t)));
+        DcciPlanTable(workspaceInfo.ptrPlanListCumsum, listCap * static_cast<uint32_t>(sizeof(int32_t)));
+        DcciPlanTable(workspaceInfo.ptrPlanEntrySrcCnt, listCap * ep * static_cast<uint32_t>(sizeof(int32_t)));
+        DcciPlanTable(workspaceInfo.ptrPlanEntrySrcOff, listCap * ep * static_cast<uint32_t>(sizeof(int32_t)));
+        DcciPlanTable(workspaceInfo.ptrPlanKeepRows, epr * static_cast<uint32_t>(sizeof(int32_t)));
+    }
+
     // Compute-list group count: plan listLen, or epr.
     CATLASS_DEVICE uint32_t PlanGroupCount(Params const &params) const
     {
@@ -1805,26 +1897,28 @@ private:
         const uint32_t e = static_cast<uint32_t>(ent[listIdx * 4]);
         const uint32_t home = e / static_cast<uint32_t>(params.expertPerRank);
         const int64_t localIdx = static_cast<int64_t>(e % static_cast<uint32_t>(params.expertPerRank));
-        int64_t per[4];
-        BalanceSlotStrides(params, per);
-        uint64_t homeGva[4] = {remoteW1Gva_[home], remoteS1Gva_[home], remoteW2Gva_[home], remoteS2Gva_[home]};
-        GM_ADDR slotBase[4] = {workspaceInfo.ptrSlotW1, workspaceInfo.ptrSlotS1, workspaceInfo.ptrSlotW2,
-                               workspaceInfo.ptrSlotS2};
-        for (uint32_t kind = 0; kind < 4; kind++) {
-            const int64_t bytes = per[kind];
-            const int64_t seg = (bytes + coreNum - 1) / coreNum;
-            const int64_t off = static_cast<int64_t>(coreIdx) * seg;
-            if (off >= bytes) {
-                continue;
+            int64_t per[4];
+            BalanceSlotStrides(params, per);
+            uint64_t homeGva[4] = {remoteW1Gva_[home], remoteS1Gva_[home], remoteW2Gva_[home], remoteS2Gva_[home]};
+            GM_ADDR slotBase[4] = {workspaceInfo.ptrSlotW1, workspaceInfo.ptrSlotS1, workspaceInfo.ptrSlotW2,
+                                   workspaceInfo.ptrSlotS2};
+            // Plain cached MTE3 store: the group rendezvous orders the write-back
+            // ahead of the AIC's L2-bypassing slot reads.
+            for (uint32_t kind = 0; kind < 4; kind++) {
+                const int64_t bytes = per[kind];
+                const int64_t seg = (bytes + coreNum - 1) / coreNum;
+                const int64_t off = static_cast<int64_t>(coreIdx) * seg;
+                if (off >= bytes) {
+                    continue;
+                }
+                const int64_t n = off + seg > bytes ? bytes - off : seg;
+                AscendC::GlobalTensor<int8_t> gmSrc;
+                gmSrc.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(homeGva[kind]) + localIdx * bytes + off);
+                AscendC::GlobalTensor<int8_t> gmDst;
+                gmDst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(slotBase[kind]) +
+                                      static_cast<int64_t>(slot) * bytes + off);
+                CopyGMToGM(gmDst, gmSrc, static_cast<int32_t>(n), 32 * 1024);
             }
-            const int64_t n = off + seg > bytes ? bytes - off : seg;
-            AscendC::GlobalTensor<int8_t> gmSrc;
-            gmSrc.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(homeGva[kind]) + localIdx * bytes + off);
-            AscendC::GlobalTensor<int8_t> gmDst;
-            gmDst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(slotBase[kind]) +
-                                  static_cast<int64_t>(slot) * bytes + off);
-            CopyGMToGM(gmDst, gmSrc, static_cast<int32_t>(n), 32 * 1024);
-        }
     }
 
     // One plan segment's pull: gather tokens from source rank r's moe region
@@ -1927,7 +2021,7 @@ private:
         for (uint32_t listIdx = 0; listIdx < groups; listIdx++) {
             const uint32_t currentM = PlanGroupM(params, listIdx);
             const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * 4 + 1]);
-            if (params.balanceSlots > 0) {
+            if (BalanceEnabled(params)) {
                 // prefetch the entry's foreign weight slabs (slot < 0 returns early)
                 BalanceLoadSlotForEntry(params, ent, listIdx);
             }
@@ -1963,19 +2057,16 @@ private:
                     BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
                 }
             }
+            // Settle the MTE3 pulls before the barrier (SyncAll orders arrivals, not data); 0x2 needs every subblock.
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::SyncAll<true>();
-            // notify the gmm1 of this expert processing
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
             syncgmm1Idx++;
 
-            if (coreIdx == 0) {
-                zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
-                                          static_cast<int>(listIdx), static_cast<uint64_t>(currentM));
-            }
             AccumDequantSums(listIdx, currentM, gran, params.maxOutputSize, dequantSum1, dequantSum2);
         }
     }
-
     CATLASS_DEVICE
     void CountSourcePreamble(Params const &params)
     {
@@ -1987,7 +2078,8 @@ private:
             __gm__ uint32_t *pf = reinterpret_cast<__gm__ uint32_t *>(
                 GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_PUB_FLAG_OFFSET));
             uint32_t cur = ZbalStateFlagGet(pf);
-            crossRankFlagValue_ = (cur == 2u) ? 1u : 2u;
+            // Per-call unique flag, never 0: a 1<->2 toggle would repeat every two calls and release a stale waiter.
+            crossRankFlagValue_ = (cur >= 0xFFFFFFFEu) ? 1u : cur + 1u;
             ZbalStateFlagSet(pf, crossRankFlagValue_);
         } else if (coreIdx == 1) {
             // Zero token counts in own exchange window before moe AtomicAdd.
@@ -2009,6 +2101,12 @@ private:
                 GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId,
                                  DFC_STATE_COMBINE_DONE_OFFSET)));
             AscendC::DataCopy(doneGm, zeroUb, params.EP * 16);
+
+            // Zero the counts generation stamp so an uninitialized window's garbage never passes the launch gate.
+            AscendC::GlobalTensor<int32_t> genZeroGm;
+            genZeroGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+                GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_CNT_GEN_OFFSET)));
+            AscendC::DataCopy(genZeroGm, zeroUb, 8);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         }
@@ -2101,11 +2199,20 @@ private:
         uint64_t moeWsOff = params.moeWorkspaceOffset;
 
         //---initRouting------
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_INIT_ROUTING);
         ScenarioPolicy::DispatchStage::template Run<ElementD2>(params, workspaceInfo, localTokenPerExpert, moeWsOff);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_INIT_ROUTING);
 
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_CROSS_RANK_SYNC);
         AcquireTokenCounts(params);
 
         if (coreIdx == 0) {
+            // Counts rows arrive via other cores' MTE3 stores, which leave this core's lines stale: drop them first.
+            {
+                const uint32_t countInts = params.EP * AlignUp(params.EP * params.expertPerRank, 128u);
+                DcciPlanTable(reinterpret_cast<GM_ADDR>(workspaceInfo.ptrTokenPerExpert),
+                              countInts * static_cast<uint32_t>(sizeof(int32_t)));
+            }
             GetCumsumForMMAIV(tokenPerExpert, cumsumMM, params.expertPerRank, params.rank, params.EP, params);
         }
 
@@ -2120,9 +2227,10 @@ private:
                     workspaceInfo.ptrPlanKeepRows, workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
                     static_cast<uint32_t>(params.problemShape.m()), static_cast<uint32_t>(params.topK),
-                    params.balanceToken, params.balanceSlots);
+                    params.balanceToken, params.maxOutputSize);
             }
         }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_CROSS_RANK_SYNC);
 
         // Pull partition: lane c serves source c % EP at slice c / EP of pullQ
         // lanes, so the per-row remote-read chain no longer serializes a whole
@@ -2138,19 +2246,28 @@ private:
         // per-group GM table lookups.
         int32_t prevSum = 0;
         if (coreIdx < params.EP) {
-            prevSum = preSumBeforeRank(coreIdx * params.expertPerRank);
+            prevSum = eprCumsum(coreIdx * params.expertPerRank);
         } else if (pullSliced) {
-            prevSum = preSumBeforeRank(static_cast<int32_t>(pullSrc) * params.expertPerRank);
+            prevSum = eprCumsum(static_cast<int32_t>(pullSrc) * params.expertPerRank);
         }
 
         AscendC::SyncAll<true>();
 
+        // Drop the stale L2 line before this core's first plan read, or the pull gathers another group's rows.
+        if constexpr (ScenarioPolicy::kExpertBalance) {
+            if (params.balanceToken != 0) {
+                DcciPlanTables(params);
+            }
+        }
+
+        // Dispatch-start release: the per-core 0x2 counter needs both AIV subblocks to set, so every lane sets here.
         uint16_t syncgmm1Idx = 0;
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
         syncgmm1Idx++;
 
         uint32_t prevGroupSum1 = 0, dequantSum1 = 0, dequantSum2 = 0;
 
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
         if (BalanceEnabled(params)) {
             DispatchPullBalanced(params, syncgmm1Idx, dequantSum1, dequantSum2);
         } else {
@@ -2193,15 +2310,12 @@ private:
                         }
                     }
                 }
+                // Same settle-then-release as the balanced pull: scalar parks on this lane's MTE3 before the barrier.
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AscendC::SyncAll<true>();
-                // notify the gmm1 of this expert processing
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 syncgmm1Idx++;
-
-                if (coreIdx == 0) {
-                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
-                                              static_cast<int>(groupIdx), static_cast<uint64_t>(currentM));
-                }
 
                 prevGroupSum1 += currentM;
 
@@ -2209,6 +2323,7 @@ private:
                                  params.maxOutputSize, dequantSum1, dequantSum2);
             }
         }  // identity pull (else of the balanced pull)
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
 
         // Copy expert token counts to output (core 0 only).  Moved here from
         // before CrossCoreSetFlag to avoid delaying AIC GMM1 start.
@@ -2216,8 +2331,10 @@ private:
             AscendC::GlobalTensor<int32_t> ExpertTokenNums;
             ExpertTokenNums.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrExpertTokenNums));
             if (coreIdx == 0) {
-                CopyGMToGM(ExpertTokenNums, cumsumMM[(params.EP - 1) * params.expertPerRank], params.expertPerRank,
-                           params.ubMoveNum);
+                // Keep the late copy source: the table row this rank publishes
+                // as out[1] must come from GM after the MTE3 writes drained.
+                const uint32_t tail = (params.EP - 1) * params.expertPerRank;
+                CopyGMToGM(ExpertTokenNums, cumsumMM[tail], params.expertPerRank, params.ubMoveNum);
             }
         }
 
@@ -2250,6 +2367,7 @@ private:
         BlockEpilogue1 blockEpilogue1(resource, n);
 
         // Synchronous wait: SwiGLU waits for GMM1 [1].
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
         AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGC2V);
         AscendC::SyncAll<true>();
         if (dequantSum1 > 0) {
@@ -2301,14 +2419,18 @@ private:
         }
 
         blockEpilogue1.Finalize();
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
 
         CombineSetFlag();
 
         // combineGVA_[] was already computed from remoteMoeGva_[] + fixed offset
         // after CrossRankSync.  No publish/load round-trip needed.
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
         CombineV2(params, blockEpilogue2);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
 
         // Drain every pipe, including the MTE3 queue that may still hold remote
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE);
         // combine GVA writes, before the done flag is published.  Finalize()
         // only waits MTE3_V on the V pipe; SyncAll alone does not fence async
         // MTE3 queues.  This only guarantees the flag copies are ISSUED after
@@ -2320,6 +2442,19 @@ private:
         // SyncAll: ensure all local cores/subblocks issued their combine
         // writes before any subblock publishes its done flag.
         AscendC::SyncAll<true>();
+
+        // let combine data reach the receiver before flag is published
+        {
+            constexpr uint32_t kProbeSlot = 192 * 1024 - 32;
+            for (int32_t r = 0; r < params.EP; ++r) {
+                AscendC::LocalTensor<int32_t> probeUb(AscendC::TPosition::VECIN, kProbeSlot, 8);
+                AscendC::GlobalTensor<int32_t> peerGm;
+                peerGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(remoteCombineGva_[r]));
+                AscendC::DataCopy(probeUb, peerGm, 8);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
+            }
+        }
 
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;
 
@@ -2379,6 +2514,7 @@ private:
                 workspaceInfo.expandedRowIdx, params.probs, reinterpret_cast<GM_ADDR>(params.ptrOutput), &tilingData);
             kernelMoeTokenUnpermuteOp.Process();
         }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE);
     }
 
     // VECIN-poll one combine-done flag slot in own state window until it
@@ -2460,7 +2596,7 @@ private:
                     }
                     GemmCoord realTileShape{actualm, actualBlockShape.n(), 1};
                     blockEpilogue(gmC2, gmPerTokenScale2, realTileCoord, realTileShape, groupIdx, preSrcExpertSum,
-                                  preSumBeforeRank);
+                                  eprCumsum);
                     m_offset += m0;
                 }
             }
@@ -2482,7 +2618,7 @@ private:
         GM_ADDR ptrPerTokenScale2;
         GM_ADDR expandedRowIdx;
         GM_ADDR ptrTokenPerExpert;
-        GM_ADDR ptrSumBeforeRank;
+        GM_ADDR ptrEprCumsum;
         GM_ADDR ptrMoeExpandedX;
         GM_ADDR ptrMoeXScale8;
         GM_ADDR ptrMoePerTokenScale;
@@ -2580,7 +2716,7 @@ private:
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * scaleRow;
                 workspaceOffset += (sz + 511) & ~511;
             }
-            ptrSumBeforeRank = params.ptrWorkspace + workspaceOffset;
+            ptrEprCumsum = params.ptrWorkspace + workspaceOffset;
 
             {
                 // Must mirror the host CalcDispatchFFNCombineWorkspaceSize slot:
@@ -2592,11 +2728,11 @@ private:
                 workspaceOffset += aligned;
             }
 
-            // softFlagBase: buffer between sumBeforeRank and ptrMoeExpandedX.
+            // softFlagBase: buffer between eprCumsum and ptrMoeExpandedX.
             // Must match host CalcDispatchFFNCombineWorkspaceSize layout,
             // otherwise remote GVA derivation and any GMM push-sync logic will
             // use incorrect offsets.  softFlagBase is placed contiguously after
-            // the sumBeforeRank aligned region.
+            // the eprCumsum aligned region.
             ptrSoftFlagBase = reinterpret_cast<__gm__ float *>(params.ptrWorkspace + workspaceOffset);
             {
                 int64_t sz = static_cast<int64_t>(params.EP + 1) * sizeof(int32_t) * FLAGSTRIDE;
@@ -2676,30 +2812,27 @@ private:
                 workspaceOffset += (sz + 511) & ~511;
             }
 
-            // Weight prefetch slots: four per-kind arrays of balanceSlots expert
+            const int64_t slotCnt = params.balanceToken != 0 ? static_cast<int64_t>(params.expertPerRank) : 0;
             ptrSlotW1 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.k() *
-                             params.problemShape.n();
+                int64_t sz = slotCnt * params.problemShape.k() * params.problemShape.n();
                 workspaceOffset += (sz + 511) & ~511;
             }
             ptrSlotS1 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.n() *
+                int64_t sz = slotCnt * params.problemShape.n() *
                              ((params.problemShape.k() + 255) / 256 * 8);
                 workspaceOffset += (sz + 511) & ~511;
             }
             ptrSlotW2 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.balanceSlots) * (params.problemShape.n() / 2) *
-                             params.problemShape.k();
+                int64_t sz = slotCnt * (params.problemShape.n() / 2) * params.problemShape.k();
                 workspaceOffset += (sz + 511) & ~511;
             }
             ptrSlotS2 = params.ptrWorkspace + workspaceOffset;
             {
                 const int64_t kb2 = (params.problemShape.n() / 2 + 31) / 32;
-                int64_t sz = static_cast<int64_t>(params.balanceSlots) * params.problemShape.k() *
-                             ((kb2 + 7) / 8 * 8);
+                int64_t sz = slotCnt * params.problemShape.k() * ((kb2 + 7) / 8 * 8);
                 workspaceOffset += (sz + 511) & ~511;
             }
         }
@@ -2780,7 +2913,7 @@ private:
 
     AscendC::GlobalTensor<int32_t> tokenPerExpert;
     AscendC::GlobalTensor<int32_t> cumsumMM;
-    AscendC::GlobalTensor<int32_t> preSumBeforeRank;
+    AscendC::GlobalTensor<int32_t> eprCumsum;
     Layout3D tokenPerExpertLayout;
     ZbalCommContext epZbalContext_;
     uint64_t remoteMoeGva_[16];       // Remote rank moe workspace GVAs (EP <= 16)

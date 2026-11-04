@@ -154,6 +154,7 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
     /* check if perf is enabled or not */
     if (!EnvHelper::PROF_ENABLED) {
         groupInfo_.devMemoryForProfiling = 0;
+        groupInfo_.hostMemoryForProfiling = 0;
         ZBAL_LOG_DEBUG("Perf tracing is not enabled");
         return Z_OK;
     }
@@ -173,62 +174,51 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
     uint64_t traceMemorySize = traceCap * totalLanes * sizeof(uint64_t);
     ZBAL_LOG_DEBUG("Perf tracing max count " << traceCap << ", memory consumption " << traceMemorySize << " bytes");
 
-    /* allocate host memory */
-    void *hostMemory = nullptr;
-    auto result = DlCannApi::AclrtMallocHost(&hostMemory, traceMemorySize);
+    /* Allocate the trace ring in device HBM: per-record kernel writes stay
+       on-card instead of round-tripping to host DRAM through the registered
+       window; the dump path copies the whole ring back with one D2H memcpy. */
+    void *devMemory = nullptr;
+    auto result = DlCannApi::AclrtMalloc(&devMemory, traceMemorySize, ACL_MEM_MALLOC_HUGE_FIRST);
     if (result != Z_OK) {
-        ZBAL_LOG_ERROR("Failed to allocate host memory for perf, size " << traceMemorySize << " bytes");
+        ZBAL_LOG_ERROR("Failed to allocate device memory for perf, size " << traceMemorySize << " bytes, ret="
+                                                                         << result);
         return result;
     }
 
-    result = DlCannApi::AclrtMemset(hostMemory, traceMemorySize, 0, traceMemorySize);
+    result = DlCannApi::AclrtMemset(devMemory, traceMemorySize, 0, traceMemorySize);
     if (result != Z_OK) {
         ZBAL_LOG_ERROR("Failed to reset perf memory to 0, ret=" << result);
-        DlCannApi::AclrtFreeHost(hostMemory);
+        DlCannApi::AclrtFree(devMemory);
         return result;
     }
 
-    /* register host memory to device */
-    void *devMappedPtr = nullptr;
-    result = DlCannApi::AclrtHostRegister(hostMemory, traceMemorySize, &devMappedPtr);
-    if (result != Z_OK) {
-        ZBAL_LOG_ERROR("Failed to register host memory to device, result: " << result);
-        DlCannApi::AclrtFreeHost(hostMemory);
-        return result;
-    }
-
-    ZBAL_LOG_DEBUG("Allocate and register perf memory successfully, hostPtr: " << std::hex << hostMemory << ", devPtr: "
-                                                                               << std::hex << devMappedPtr);
-    perfHostMemory_ = hostMemory;
-    groupInfo_.hostMemoryForProfiling = reinterpret_cast<uintptr_t>(hostMemory);
-    groupInfo_.devMemoryForProfiling = reinterpret_cast<uintptr_t>(devMappedPtr);
+    ZBAL_LOG_DEBUG("Allocate perf device memory successfully, devPtr: " << std::hex << devMemory << ", size "
+                                                                       << std::dec << traceMemorySize);
+    perfDevMemory_ = devMemory;
+    groupInfo_.hostMemoryForProfiling = reinterpret_cast<uintptr_t>(devMemory);
+    groupInfo_.devMemoryForProfiling = reinterpret_cast<uintptr_t>(devMemory);
     groupInfo_.tracePointPerCore = traceCap;
     return Z_OK;
 }
 
 void NpuCommunicatorBase::DestroyProfMemory()
 {
-    if (perfHostMemory_ == nullptr) {
+    if (perfDevMemory_ == nullptr) {
         return;
     }
 
-    auto result = DlCannApi::AclrtHostUnRegister(perfHostMemory_);
+    auto result = DlCannApi::AclrtFree(perfDevMemory_);
     if (result != Z_OK) {
-        ZBAL_LOG_WARN("UnRegister host memory failed, result: " << result);
+        ZBAL_LOG_WARN("Free perf device memory failed, result: " << result);
     }
 
-    result = DlCannApi::AclrtFreeHost(perfHostMemory_);
-    if (result != Z_OK) {
-        ZBAL_LOG_WARN("Free host memory failed, result: " << result);
-    }
-
-    perfHostMemory_ = nullptr;
+    perfDevMemory_ = nullptr;
 }
 
 void NpuCommunicatorBase::DumpProfilingTrace() noexcept
 {
     const CommGroupInfo &meta = GetMetaInfo();
-    if (meta.hostMemoryForProfiling == 0) {
+    if (meta.devMemoryForProfiling == 0) {
         return;
     }
 
@@ -242,13 +232,29 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
         return;
     }
 
-    uint64_t *hostPerf = reinterpret_cast<uint64_t *>(meta.hostMemoryForProfiling);
     // Mixed AIC/AIV kernels (dfc) record into a block-major triple layout:
     //   lane 3b+0 = AIC b, 3b+1 = AIV block b subblock 0, 3b+2 = subblock 1,
     // so each AIC sits next to its two AIVs.  Pure-AIV collective kernels still
     // use lane = GetBlockIdx() within [0, maxAivCores_); their records appear
     // under the triple naming — only relevant when both run in one dump window.
     const uint64_t totalLanes = maxAivCores_ + maxAivCores_ / 2;
+
+    /* The ring lives in device HBM; copy it back once before parsing. */
+    const uint64_t traceBytes = totalLanes * meta.tracePointPerCore * sizeof(uint64_t);
+    void *hostCopy = nullptr;
+    if (DlCannApi::AclrtMallocHost(&hostCopy, traceBytes) != Z_OK) {
+        ZBAL_LOG_ERROR("rank " << rank << " alloc dump staging buffer failed, size " << traceBytes);
+        return;
+    }
+    auto copyRet = DlCannApi::AclrtMemcpy(hostCopy, traceBytes,
+                                          reinterpret_cast<void *>(meta.devMemoryForProfiling), traceBytes,
+                                          ACL_MEMCPY_DEVICE_TO_HOST);
+    if (copyRet != Z_OK) {
+        ZBAL_LOG_ERROR("rank " << rank << " copy perf buffer from device failed, ret=" << copyRet);
+        DlCannApi::AclrtFreeHost(hostCopy);
+        return;
+    }
+    uint64_t *hostPerf = reinterpret_cast<uint64_t *>(hostCopy);
     for (uint64_t i = 0; i < totalLanes; i++) {
         uint64_t *coreBlock = hostPerf + i * meta.tracePointPerCore;
         std::string tid = ((i % 3) == 0)
@@ -288,6 +294,7 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
         }
     }
     writer.Close();
+    DlCannApi::AclrtFreeHost(hostCopy);
     ZBAL_LOG_WARN("dump trace " << meta.groupIndex << " on rank " << rank << " finished.");
 }
 
@@ -398,7 +405,7 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     static constexpr uint32_t kMaxSlots = 512;
 
     void *devBuf = nullptr;               // base of kMaxSlots × sizeof(TilingData) device buffer
-    std::map<std::tuple<int64_t, int64_t, int64_t>, uint32_t> bsToSlot; // (bs, balanceToken, balanceSlots)->slot index
+    std::map<std::tuple<int64_t, int64_t>, uint32_t> bsToSlot; // (bs, balanceToken)->slot index
     uint32_t nextSlot = 0;                // next free slot index
 
     ~DispatchFFNCombineTilingState() override
@@ -434,10 +441,9 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
 
     int64_t bs = static_cast<int64_t>(x->shape[0]);
     int64_t balanceToken = zbal::EnvHelper::DfcBalanceToken();
-    int64_t balanceSlots = balanceToken > 0 ? zbal::EnvHelper::DfcBalanceSlots() : 0;
     uint32_t slotIdx = 0;
     bool needTilingCopy = true;
-    const auto cacheKey = std::make_tuple(bs, balanceToken, balanceSlots);
+    const auto cacheKey = std::make_tuple(bs, balanceToken);
     auto it = tiling.bsToSlot.find(cacheKey);
     if (it != tiling.bsToSlot.end()) {
         slotIdx = it->second;
@@ -446,7 +452,7 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
         if (tiling.nextSlot >= DispatchFFNCombineTilingState::kMaxSlots) {
             ZBAL_LOG_ERROR("DispatchFFNCombine: out of tiling slots (max="
                            << DispatchFFNCombineTilingState::kMaxSlots << ", bs=" << bs
-                           << ", balanceToken=" << balanceToken << ", balanceSlots=" << balanceSlots << ")");
+                           << ", balanceToken=" << balanceToken << ")");
             return -1;
         }
         slotIdx = tiling.nextSlot++;

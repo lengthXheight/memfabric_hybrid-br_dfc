@@ -110,7 +110,7 @@ protected:
 protected:
     void *kernelMetaH2DArea_ = nullptr;
     void *kernelMetaH2DAreaDevice_ = nullptr;
-    void *perfHostMemory_ = nullptr;
+    void *perfDevMemory_ = nullptr;
     uint32_t maxAivCores_ = 0;
     static uint64_t opRunTimes_;
 

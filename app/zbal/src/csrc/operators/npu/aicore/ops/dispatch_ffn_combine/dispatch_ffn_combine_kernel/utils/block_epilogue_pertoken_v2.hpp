@@ -120,16 +120,22 @@ public:
     void operator()(AscendC::GlobalTensor<ElementC> const &gmC,
                     AscendC::GlobalTensor<ElementPerTokenScale> const &gmPerTokenScale, GemmCoord &blockCoord,
                     GemmCoord &actualBlockShape, int32_t groupIdx, int32_t preSrcExpertSum,
-                    AscendC::GlobalTensor<int32_t> preSumBeforeRank)
+                    AscendC::GlobalTensor<int32_t> eprCumsum)
     {
         is_ping = !is_ping;
         auto event_id = is_ping ? EVENT_ID0 : EVENT_ID1;
         auto event_id_2 = is_ping ? EVENT_ID2 : EVENT_ID3;
 
+        // set to L2 disable to avoid reading dirty data from pre steps
+        AscendC::GlobalTensor<ElementC> gmCBypass = gmC;
+        gmCBypass.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<ElementPerTokenScale> gmScaleBypass = gmPerTokenScale;
+        gmScaleBypass.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
         auto &ubC = ubCList[is_ping];
         auto &ubD = ubDList[is_ping];
         int32_t gmCOffset = preSrcExpertSum * params.n2 + blockCoord.m() * params.n2 + blockCoord.n();
-        auto gmTileC = gmC[gmCOffset];
+        auto gmTileC = gmCBypass[gmCOffset];
         auto &ubCFp32 = ubFp32List[is_ping];
         auto &scaleUb = scaleUbList[is_ping];
 
@@ -158,7 +164,7 @@ public:
         layout::VectorLayout scaleLauout{actualBlockShape.m()};
         if (source_scale_offset[event_id] != gmScaleOffset) {
             source_scale_offset[event_id] = gmScaleOffset;
-            copyScaleGmToUb(scaleUb, gmPerTokenScale[gmScaleOffset], scaleLauout, scaleLauout);
+            copyScaleGmToUb(scaleUb, gmScaleBypass[gmScaleOffset], scaleLauout, scaleLauout);
         }
 
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(event_id_2);
@@ -195,7 +201,7 @@ public:
                 dstExpertOffset = params.planEntrySrcOff[groupIdx * params.EP + dstEpIdx];
             } else {
                 lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-                dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+                dstExpertOffset = eprCumsum(dstEpIdx * params.expertPerRank + groupIdx);
             }
             int32_t stRankInExpert = preSumRankInExpert;
             int32_t edRankInExpert = stRankInExpert + lenRankInExpert;
@@ -341,7 +347,7 @@ public:
     void operator()(AscendC::GlobalTensor<ElementC> const &gmC,
                     AscendC::GlobalTensor<ElementPerTokenScale> const &gmPerTokenScale, GemmCoord &blockCoord,
                     GemmCoord &actualBlockShape, int32_t groupIdx, int32_t preSrcExpertSum,
-                    AscendC::GlobalTensor<int32_t> preSumBeforeRank)
+                    AscendC::GlobalTensor<int32_t> eprCumsum)
     {
         // MX fp8: gmC2 rows are already dequantized; the perTokenScale2 tensor
         // does not exist in this mode.
@@ -390,7 +396,7 @@ public:
                 dstExpertOffset = params.planEntrySrcOff[groupIdx * params.EP + dstEpIdx];
             } else {
                 lenRankInExpert = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-                dstExpertOffset = preSumBeforeRank(dstEpIdx * params.expertPerRank + groupIdx);
+                dstExpertOffset = eprCumsum(dstEpIdx * params.expertPerRank + groupIdx);
             }
             int32_t stRankInExpert = preSumRankInExpert;
             int32_t edRankInExpert = stRankInExpert + lenRankInExpert;

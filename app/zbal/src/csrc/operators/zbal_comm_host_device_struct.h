@@ -85,6 +85,8 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_COMBINE,
     ZBAL_PROF_DFC_COMBINE_DONE,
     ZBAL_PROF_DFC_GMM1_WAIT,
+    ZBAL_PROF_DFC_GMM1_RUN,
+    ZBAL_PROF_DFC_GMM2_RUN,
 
     ZBAL_PROF_BUTT,
 };
@@ -126,7 +128,8 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_PUBLISH_META", false}, {"DFC_CROSS_RANK_SYNC", false},
     {"DFC_DISPATCH", false},     {"DFC_SWIGLU", false},
     {"DFC_COMBINE", false},      {"DFC_COMBINE_DONE", false},
-    {"DFC_GMM1_WAIT", false},
+    {"DFC_GMM1_WAIT", false},    {"DFC_GMM1_RUN", false},
+    {"DFC_GMM2_RUN", false},
 };
 
 struct RankCoreMapping {
@@ -152,7 +155,7 @@ struct CommGroupInfo {
     uint16_t peerGroupRank2WorldRank[ZBAL_MAX_RANKS] = {}; /* rank id in group to world rank id relationship */
     uint64_t localDeviceMemSize;                           /* copy from CommGroupOptions.localDeviceMemSize */
     uint64_t waitSymbol;                                   /* wait symbol for op cross ranks */
-    uintptr_t hostMemoryForProfiling;                      /* memory for perf at host side */
+    uintptr_t hostMemoryForProfiling;                      /* perf ring anchor; device HBM since the host-DRAM swap */
     uintptr_t devMemoryForProfiling;                       /* memory for perf at host side */
     uint64_t tracePointPerCore;                            /* tracing points per core */
     uint16_t groupIndex;                                   /* index of this group, start from 0 */

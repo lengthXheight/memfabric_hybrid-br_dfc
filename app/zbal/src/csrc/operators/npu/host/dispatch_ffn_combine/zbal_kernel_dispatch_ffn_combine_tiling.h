@@ -35,7 +35,6 @@ struct DispatchFFNCombineInfo {
     uint32_t epRankId;
     uint32_t listLen;
     uint32_t balanceToken;
-    uint32_t balanceSlots;
     // offset to moe scratch within workspace - uint64: the coc region alone
     // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)
     uint64_t moeWorkspaceOffset;
@@ -86,12 +85,9 @@ constexpr uint64_t DFC_STATE_COMBINE_GVA_OFFSET = 256 * 1024 + 512;           //
 constexpr uint64_t DFC_STATE_SOFT_SYNC_OFFSET = 900 * 1024 + 512;             // AIC/AIV soft sync flags
 constexpr uint64_t DFC_STATE_COMBINE_GVA_SLOTS_OFFSET = 256 * 1024 + 512;     // EP * 32B combine GVA slots
 constexpr uint64_t DFC_STATE_COMBINE_DONE_OFFSET = 256 * 1024 + 512 + 16 * 32; // combine done flags (after slots)
-// Counts-done flags: one 32B slot per source rank - DataCopy moves whole 32B
-// blocks, so 4B-granular slots would let one publisher's block zero the next
-// sources' flags. State-window padding after the counts rows, below
-// DFC_STATE_COMBINE_GVA_OFFSET.
-constexpr uint64_t DFC_STATE_CNT_DONE_OFFSET = 192 * 1024;
-constexpr uint32_t DFC_STATE_CNT_DONE_STRIDE = 32;  // bytes per source slot (one whole DataCopy block)
+constexpr uint64_t DFC_STATE_CNT_DONE_OFFSET = 192 * 1024; // counts-done flags: one 32B slot per source rank
+constexpr uint32_t DFC_STATE_CNT_DONE_STRIDE = 32;         // bytes per source slot (one whole DataCopy block)
+constexpr uint64_t DFC_STATE_CNT_GEN_OFFSET = 64 * 1024;   // counts generation stamp: this launch's pub-flag value
 
 // EXEC flags for runtime specialization
 constexpr uint32_t EXEC_FLAG_TRANS_B = (1U << 0);

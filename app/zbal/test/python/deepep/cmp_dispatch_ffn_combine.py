@@ -6,13 +6,17 @@ Compares backends under identical configs & data:
   1. deep_ep    — deep_ep fused_deep_moe with DISPATCH_FFN_COMBINE (INT8, original HCCL)
   2. zbal-dfc   — zbal dispatch_ffn_combine (INT8, our migration)
 
+Opt-in single backend (--backend deep-ep-staged): staged DeepEP normal baseline
+(dispatch normal + fused GMM1/SwiGLU + GMM2 + combine normal, per-stage device
+time, perf-only).
+
 deep_ep runs first via init_dist("hccl") in a separate spawn; the zbal backend
 runs second via init_dist("zbal").  Results merged into a single report.
 
 Usage:
   python cmp_dispatch_ffn_combine.py                                # DSv3-style
   python cmp_dispatch_ffn_combine.py -p 4 -t 32 --hidden 2048 --ffn-dim 1536 -e 64 -k 8
-  ZBAL_DFC_BALANCE_TOKEN=256 ZBAL_DFC_BALANCE_SLOTS=4 python cmp_dispatch_ffn_combine.py ...  # balance on
+  ZBAL_DFC_BALANCE_TOKEN=256 python cmp_dispatch_ffn_combine.py ...  # balance on
 """
 
 import argparse
@@ -41,7 +45,6 @@ CMP_DEBUG = os.environ.get("ZBAL_CMP_DEBUG", "") not in ("", "0")
 # Expert-balance knobs are env-only - the single source of truth shared with the
 # C++ chain. Spawned ranks inherit the parent env, so module-level reads agree.
 BALANCE_TK = int(os.environ.get("ZBAL_DFC_BALANCE_TOKEN", "0") or 0)
-BALANCE_SLOTS = int(os.environ.get("ZBAL_DFC_BALANCE_SLOTS", "4") or 4)
 
 
 def install_hang_watchdog():
@@ -342,19 +345,29 @@ def _ref_chunk_size(h, ffn):
     return max(1, int(128 * 1024 * 1024 // max(h * ffn * 4, 1)))
 
 
-def _ref_weight_batch(q, ls, bank, fp8_fmt, fp8_w1_bank, fp8_w2_bank):
-    """Dequantized (and, in MXFP8 mode, MX round-tripped) weights for the
-    local experts `ls` of owner rank q, stacked [g,h,ffn]/[g,ffn//2,h] for
-    one batched GEMM (axis=1 batching preserves the per-expert 32-blocks)."""
-    ls_t = torch.tensor(ls, device=bank[q][0].device)
+def _ref_stage_bank(bank, q, use_cpu):
+    """Owner rank q's bank, staged to host first when the reference runs there
+    (one rank's banks at a time — see reference_dispatch_ffn)."""
+    if bank is None:
+        return None
+    v = bank[q]
+    return tuple(t.cpu() for t in v) if use_cpu else v
+
+
+def _ref_weight_batch(ls, bank_q, fp8_fmt, fp8_w1_q, fp8_w2_q):
+    """Dequantized (and, in MXFP8 mode, MX round-tripped) weights for the local
+    experts `ls` of one owner rank (bank_q = that rank's staged bank), stacked
+    [g,h,ffn]/[g,ffn//2,h] for one batched GEMM (axis=1 batching preserves the
+    per-expert 32-blocks)."""
+    ls_t = torch.tensor(ls, device=bank_q[0].device)
     if fp8_fmt is None:
-        w1_e = bank[q][0][ls_t].to(torch.float32) * bank[q][1][ls_t].unsqueeze(1)
-        w2_e = bank[q][2][ls_t].to(torch.float32) * bank[q][3][ls_t].unsqueeze(1)
+        w1_e = bank_q[0][ls_t].to(torch.float32) * bank_q[1][ls_t].unsqueeze(1)
+        w2_e = bank_q[2][ls_t].to(torch.float32) * bank_q[3][ls_t].unsqueeze(1)
         return w1_e, w2_e
-    w1_raw, s1_q = fp8_w1_bank[q]
+    w1_raw, s1_q = fp8_w1_q
     w1s = w1_raw[ls_t].float() * s1_q[ls_t].unsqueeze(1)
     w1_e = mx_quant_along(w1s, fp8_fmt, axis=1)[2]
-    w2_raw, s2_q = fp8_w2_bank[q]
+    w2_raw, s2_q = fp8_w2_q
     w2s = w2_raw[ls_t].float() * s2_q[ls_t].unsqueeze(1)
     w2_e = mx_quant_along(w2s, fp8_fmt, axis=1)[2]
     return w1_e, w2_e
@@ -395,11 +408,9 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     use_cpu = reference_on_cpu()
     out_dev = x.device
     if use_cpu:
-        bank = {q: tuple(t.cpu() for t in v) for q, v in bank.items()}
-        if fp8_w1_bank is not None:
-            fp8_w1_bank = {q: tuple(t.cpu() for t in v) for q, v in fp8_w1_bank.items()}
-        if fp8_w2_bank is not None:
-            fp8_w2_bank = {q: tuple(t.cpu() for t in v) for q, v in fp8_w2_bank.items()}
+        # Weight banks stage per owner rank at first use (see the q loop), not
+        # upfront: staging all eight ranks' banks costs ~11 GiB host residency
+        # per spawned process plus one long contiguous PCIe stall.
         if x_mx is not None:
             x_mx = x_mx.cpu()
         x, eid, esc = x.cpu(), eid.cpu(), esc.cpu()
@@ -418,8 +429,11 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     # minus whichever pairs landed in GMM1's dead tail.
     contribs = torch.zeros((bs * tk, h), dtype=torch.float32, device=x.device) if return_pairs else None
     pairs = {}
-    for idx in range(bs * tk):
-        pairs.setdefault(int(eid_flat[idx]), []).append(idx)
+    # One bulk host read of the expert ids: element-wise int(eid_flat[idx]) on an
+    # NPU tensor is a device round-trip per pair (131k pairs at t8192xk16 costs
+    # tens of seconds); a single .tolist() is one transfer, the dict build is fast.
+    for idx, e in enumerate(eid_flat.tolist()):
+        pairs.setdefault(e, []).append(idx)
     buckets = {}
     for e, idxs in pairs.items():
         buckets.setdefault((len(idxs), e // nle), []).append((e, idxs))
@@ -427,6 +441,9 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     # banks (~17 GiB) plus a ~0.9 GiB transient exceed the ~20 GiB per-process
     # device quota. Post-run probes only need this rank's OWN bank.
     for q in sorted({qq for _, qq in buckets}):
+        bank_q = _ref_stage_bank(bank, q, use_cpu)
+        fp8w1_q = _ref_stage_bank(fp8_w1_bank, q, use_cpu)
+        fp8w2_q = _ref_stage_bank(fp8_w2_bank, q, use_cpu)
         for (c, _), group in sorted((k, v) for k, v in buckets.items() if k[1] == q):
             for g0 in range(0, len(group), _ref_chunk_size(h, ffn)):
                 sub = group[g0:g0 + _ref_chunk_size(h, ffn)]
@@ -435,8 +452,7 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
                 # faults on A3 (507057); an explicit device index tensor is supported.
                 flat_t = torch.tensor(flat, dtype=torch.long, device=src.device)
                 tok_sel = tok_all.index_select(0, flat_t)
-                w1_e, w2_e = _ref_weight_batch(q, [e % nle for e, _ in sub], bank, fp8_fmt, fp8_w1_bank,
-                                               fp8_w2_bank)
+                w1_e, w2_e = _ref_weight_batch([e % nle for e, _ in sub], bank_q, fp8_fmt, fp8w1_q, fp8w2_q)
                 rows = src.index_select(0, tok_sel).view(len(sub), c, h)
                 y1 = torch.bmm(rows, w1_e)
                 hid = F.silu(y1[..., :g2]) * y1[..., g2:]
@@ -452,6 +468,7 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
                     torch.npu.synchronize()
                     print(f"REFSYNC rank={getattr(reference_dispatch_ffn, '_rank', -1)} q={q} "
                           f"flat={len(flat)} c={c} ok", file=sys.stdout, flush=True)
+        del bank_q, fp8w1_q, fp8w2_q
         if rank is None or q != rank:
             bank.pop(q, None)
             if fp8_w1_bank is not None:
@@ -468,7 +485,186 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     return out
 
 
-def precision_report(rank, out, ref, rtol):
+def _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out, slots):
+    """Byte offsets of the balance plan tables inside the DFC workspace, mirroring
+    the device WorkspaceInfo walk (dispatch_ffn_combine_kernel.hpp). Kept in step
+    with that walk by hand: the layout has no shared header the harness can read.
+    regions lists every section's byte span so any workspace word can be
+    attributed to the section that owns it."""
+    def al(x):
+        return (int(x) + 511) // 512 * 512
+
+    k2, n2 = ffn // 2, h
+    e = ep * epr
+    moe_src_rows = max(bs * tk, max_out)
+    mx_row = ((h + 31) // 32 + 31) & ~31
+    permuted_stride = (k2 + 511) & ~511
+    x2_row = ((k2 + 31) // 32 + 31) & ~31
+    list_cap = 2 * epr
+    sizes = [
+        ("expandedRowIdx", ((bs + 255) // 256 * 256) * tk * 4),
+        ("cumsumMM", ep * ep * epr * 4),
+        ("tokenPerExpert", ep * max(((e + 127) // 128) * 128, 1) * 4),
+        ("perTokenScale1", max_out * 4),
+        ("perTokenScale2", max_out * 4),
+        ("C", max_out * ffn * 2),
+        ("C2", max_out * n2 * 2),
+        ("A", max_out * h),
+        ("permutedToken", max_out * permuted_stride),
+        ("xScale2", max_out * x2_row),
+        ("eprCumsum", ep * epr * 4),
+        ("softFlagBase", (ep + 1) * 4 * 16),
+        ("moeExpandedX", moe_src_rows * (h + 512)),
+        ("moeXScale8", moe_src_rows * mx_row),
+        ("moePerTokenScale", moe_src_rows * 4),
+        ("combineOutput", max_out * n2 * 2),
+        ("planList", list_cap * 4 * 4),
+        ("planCum", list_cap * 4),
+        ("planCnt", list_cap * ep * 4),
+        ("planOff", list_cap * ep * 4),
+        ("planKeep", epr * 4),
+        ("planMeta", 8 * 4),
+        ("slotW1", slots * h * ffn),
+        ("slotS1", slots * ffn * ((h + 255) // 256 * 8)),
+        ("slotW2", slots * (ffn // 2) * h),
+        ("slotS2", slots * h * (((ffn // 2 + 31) // 32 + 7) // 8 * 8)),
+    ]
+    regions = []
+    off = 0
+    for name, sz in sizes:
+        regions.append((name, off, off + al(sz)))
+        off += al(sz)
+    named = {name: start for name, start, _ in regions}
+    return {
+        "list": named["planList"], "cum": named["planCum"], "cnt": named["planCnt"],
+        "off": named["planOff"], "keep": named["planKeep"], "meta": named["planMeta"],
+        "list_cap": list_cap, "tables_end": al(8 * 4) + named["planMeta"],
+        "cumsumMM": named["cumsumMM"], "tokenPerExpert": named["tokenPerExpert"],
+        "regions": regions,
+    }
+
+
+def count_origin_dump(rank, workspace, got, o, ep, epr, bad):
+    """Dump the cumsumMM last-rank block (the bytes the kernel's expert_token_nums
+    copy reads) on every rank; on a mismatch, additionally dump the whole written
+    cumsum table, the count-matrix context, and locate the wrong value 3-gram
+    inside the workspace - the owning section names the writer and the word
+    context pins its stride."""
+    ws = workspace.view(torch.int32)
+
+    def region_of(byte_off):
+        for name, s, b in o["regions"]:
+            if s <= byte_off < b:
+                return f"{name}+{byte_off - s}"
+        return f"past-end+{byte_off - o['regions'][-1][2]}"
+
+    cum_w = o["cumsumMM"] // 4
+    window = ws[cum_w + (ep - 1) * epr: cum_w + (ep - 1) * epr + epr].cpu().tolist()
+    print(f"CNTORIGIN rank={rank} cumsum_window={window}", file=sys.stdout, flush=True)
+    if not bad:
+        return
+    table = ws[cum_w: cum_w + ep * epr].cpu().tolist()
+    for r in range(ep):
+        print(f"CNTORIGIN rank={rank} cumsum_row{r}={table[r * epr:(r + 1) * epr]}", file=sys.stdout, flush=True)
+    tpe_w = o["tokenPerExpert"] // 4
+    npc = ((ep * epr + 127) // 128) * 128
+    src0_tail = ws[tpe_w + npc - 2 * epr: tpe_w + npc].cpu().tolist()
+    print(f"CNTORIGIN rank={rank} tpe_src0_tail={src0_tail}", file=sys.stdout, flush=True)
+    own = rank * epr
+    own_ctx = ws[tpe_w + own - 8: tpe_w + own + epr + 8].cpu().tolist()
+    print(f"CNTORIGIN rank={rank} tpe_own_ctx={own_ctx}", file=sys.stdout, flush=True)
+    needle = [int(v) for v in got[:3]]
+    if len(needle) < 3 or needle[0] == needle[1] == needle[2]:
+        return
+    hits = ((ws[:-2] == needle[0]) & (ws[1:-1] == needle[1]) & (ws[2:] == needle[2])
+            ).nonzero().flatten()[:6].cpu().tolist()
+    for hw in hits:
+        ctx = ws[max(0, hw - 2): hw + 10].cpu().tolist()
+        print(f"CNTORIGIN rank={rank} hit_word={hw} region={region_of(hw * 4)} ctx={ctx}",
+              file=sys.stdout, flush=True)
+
+
+def plan_table_dump(rank, workspace, bs, h, ffn, ep, epr, tk, max_out, slots):
+    """Dump + self-check the plan tables the device wrote into the workspace.
+
+    A run-level all-or-nothing failure points at the plan content itself, and the
+    device has no printf here, so read the tables back from the returned workspace
+    tensor and verify: magic, row total vs geometry, per-entry segment sums, slot
+    ids in range and distinct, expert ids distinct."""
+    o = _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out, slots)
+    ws = workspace.view(torch.int32)
+    base = o["list"] // 4
+    meta = ws[o["meta"] // 4: o["meta"] // 4 + 8].tolist()
+    keep = ws[o["keep"] // 4: o["keep"] // 4 + epr].tolist()
+    kmax = max(o["list_cap"], 1)
+    ent = ws[base: base + kmax * 4].reshape(kmax, 4).tolist()
+    src = ws[o["cnt"] // 4: o["cnt"] // 4 + kmax * ep].reshape(kmax, ep).tolist()
+    soff = ws[o["off"] // 4: o["off"] // 4 + kmax * ep].reshape(kmax, ep).tolist()
+    magic, list_len = meta[0], meta[1]
+    print(f"PLANDUMP rank={rank} magic={magic} listLen={list_len} maxOut={max_out} epr={epr} "
+          f"slots={slots} overflow={meta[2]} keep=[{', '.join(str(x) for x in keep[:8])}...]",
+          file=sys.stdout, flush=True)
+    if list_len < 1 or list_len > kmax:
+        print(f"PLANDUMP rank={rank} BAD_LISTLEN {list_len}", file=sys.stdout, flush=True)
+        return
+    total = 0
+    eids, slot_ids = [], []
+    bad_seg = 0
+    for g in range(list_len):
+        eid_g, row_base, rows, slot = ent[g]
+        total += rows
+        eids.append(eid_g)
+        if slot >= 0:
+            slot_ids.append(slot)
+        if sum(x for x in src[g] if x > 0) != rows:
+            bad_seg += 1
+        print(f"PLANENT rank={rank} g={g} eid={eid_g} rowBase={row_base} rows={rows} slot={slot} "
+              f"src=[{', '.join(str(x) for x in src[g])}] off=[{', '.join(str(x) for x in soff[g])}]",
+              file=sys.stdout, flush=True)
+    slot_ok = len(slot_ids) == len(set(slot_ids)) and all(0 <= s < slots for s in slot_ids)
+    cover_ok = sum(keep) <= total
+    print(f"PLANCHK rank={rank} total={total} maxOut={max_out} fits={int(total <= max_out)} "
+          f"distinct_eids={int(len(eids) == len(set(eids)))} seg_ok={int(bad_seg == 0)} "
+          f"slot_ok={int(slot_ok)} foreign={len(slot_ids)} keep_sum={sum(keep)}",
+          file=sys.stdout, flush=True)
+
+
+def plan_overflow_check(rank, workspace, bs, h, ffn, ep, epr, tk, max_out):
+    """Fail-fast gate on the balance plan's overflow flag (planMeta[2]).
+
+    A set flag means even the salvage pass could not drain the plan inside
+    maxOutputSize: GMM1 clamps the plan tail while the pull and the combine
+    still walk it, so rows are silently lost. Fail the run instead of handing
+    back a corrupted number. A magic mismatch means no plan was written this
+    launch (balance off, identity arm, or regime-gated skip) and is not a
+    failure."""
+    o = _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out, 0)
+    meta = workspace.view(torch.int32)[o["meta"] // 4:o["meta"] // 4 + 8].tolist()
+    if meta[0] != 0x5A42414C:
+        return
+    if meta[2] != 0:
+        print(f"PLANOVERFLOW rank={rank} overflow={meta[2]} listLen={meta[1]} maxOut={max_out}",
+              file=sys.stdout, flush=True)
+        raise RuntimeError(f"rank {rank}: balance plan overflow={meta[2]}, plan does not fit "
+                           f"maxOutputSize={max_out} - refusing a silently truncated plan")
+
+
+def kernel_max_output(bs, tk, ep, epr, max_out):
+    """The maxOutputSize the adaptor actually hands the kernel on the balance
+    path: W(TK) plus the expert-granularity leftover (mirrors BalanceBudgetW in
+    policy/prefill_planner.hpp). The balance path runs for every shape, so only
+    an unset balanceToken keeps the caller's value."""
+    if BALANCE_TK <= 0:
+        return max_out
+    cap = bs * tk
+    min_tk_cap = min(BALANCE_TK, cap)
+    tail = cap + (ep - 1) * min_tk_cap
+    expert_branch = min(epr * BALANCE_TK, ep * cap)
+    tail_plus_expert = cap + (ep - 1 + epr) * min_tk_cap
+    return max(tail, expert_branch, tail_plus_expert)
+
+
+def precision_report(rank, out, ref, rtol, eid=None, nle=0):
     """Compare against the fp32 reference with a noise model that matches the
     kernel: INT8 per-token quantization error is an absolute noise scaled by
     the token-row amplitude, and outputs are zero-centered, so element-wise
@@ -484,7 +680,13 @@ def precision_report(rank, out, ref, rtol):
     row_amp = ref.abs().amax(dim=1, keepdim=True).clamp_min(1e-3)
     row_rel = abs_err / row_amp
     max_row_rel = row_rel.max().item()
-    p95_row_rel = torch.quantile(row_rel.flatten(), 0.95).item()
+    # torch.quantile rejects inputs above 2^24 elements (fp8 t8192 prefill is
+    # 58M), so stride-subsample for the p95 estimate only - the PASS/FAIL
+    # verdict above uses the full tensor.
+    flat_rel = row_rel.flatten()
+    if flat_rel.numel() > (1 << 24):
+        flat_rel = flat_rel[::(flat_rel.numel() + (1 << 24) - 1) // (1 << 24)]
+    p95_row_rel = torch.quantile(flat_rel, 0.95).item()
     bad = int((row_rel > rtol).sum().item())
     worst_tok = int(row_rel.max(dim=1).values.argmax().item())
     verdict = "PASS" if bad == 0 and bad_nonfinite == 0 else "FAIL"
@@ -494,6 +696,57 @@ def precision_report(rank, out, ref, rtol):
           f"worst_token={worst_tok} "
           f"max_abs={abs_err.max().item():.4f} out_l1={out_f.abs().sum().item():.3e} "
                   f"ref_l1={ref.abs().sum().item():.3e}", file=sys.stdout, flush=True)
+    if os.environ.get("ZBAL_CMP_ROWDUMP"):
+        # Row-level forensics: which tokens failed and how much of each row is bad
+        # (a whole-row blowup points at the combine mapping, a single column band
+        # at one GEMM tile).
+        bad_mask = row_rel.max(dim=1).values > rtol
+        bad_rows = torch.nonzero(bad_mask).flatten()
+        head = bad_rows[:16].tolist()
+        cols = int((row_rel[bad_mask] > rtol).sum().item()) if bad_mask.any() else 0
+        print(f"ROWDUMP rank={rank} nbad_rows={int(bad_rows.numel())} first16={head} "
+              f"bad_elems={cols}", file=sys.stdout, flush=True)
+        # Expert/owner attribution: a corrupt expert contribution marks exactly the
+        # tokens routed to that expert, so the bad-row set should match one expert's
+        # (or one owner rank's) token set with high precision AND recall. Scattered
+        # rows matching nothing point at the row mapping instead.
+        nbad = int(bad_mask.sum().item())
+        if eid is not None and nbad > 0 and nbad < bad_mask.numel():
+            eid_l = eid.long()
+            hits = []
+            for e in range(int(eid_l.max().item()) + 1):
+                m = (eid_l == e).any(dim=1)
+                tp = int((m & bad_mask).sum().item())
+                if tp:
+                    hits.append((tp, e, int(m.sum().item())))
+            hits.sort(reverse=True)
+            for tp, e, cnt in hits[:3]:
+                print(f"BADEXP rank={rank} e={e} owner={e // max(nle, 1)} tp={tp} nbad={nbad} "
+                      f"ntokens={cnt} prec={tp / max(cnt, 1):.3f} rec={tp / max(nbad, 1):.3f}",
+                      file=sys.stdout, flush=True)
+            rank_hits = []
+            for q in range(int(eid_l.max().item()) // max(nle, 1) + 1):
+                m = (eid_l // max(nle, 1) == q).any(dim=1)
+                tp = int((m & bad_mask).sum().item())
+                if tp:
+                    rank_hits.append((tp, q, int(m.sum().item())))
+            rank_hits.sort(reverse=True)
+            for tp, q, cnt in rank_hits[:2]:
+                print(f"BADOWNER rank={rank} owner={q} tp={tp} nbad={nbad} ntokens={cnt} "
+                      f"prec={tp / max(cnt, 1):.3f} rec={tp / max(nbad, 1):.3f}",
+                      file=sys.stdout, flush=True)
+            # Is the damage load-correlated? Print the local per-expert pick count
+            # and the bad rate for the most-picked experts (the group-common skew
+            # table makes the local ranking track the global one).
+            cnt_all = torch.bincount(eid_l.flatten(), minlength=int(eid_l.max().item()) + 1).float()
+            top = cnt_all.topk(min(6, int(cnt_all.numel())))
+            parts = []
+            for e in top.indices.tolist():
+                m = (eid_l == e).any(dim=1)
+                ntok = int(m.sum().item())
+                br = float((m & bad_mask).sum().item()) / max(ntok, 1)
+                parts.append(f"e{e}:cnt{int(cnt_all[e].item())}:tok{ntok}:bad{br:.2f}")
+            print(f"EXPLOAD rank={rank} bad={nbad} " + " ".join(parts), file=sys.stdout, flush=True)
 
 
 def dead_pair_attribution(rank, out_t, ref, contribs, eid, rtol):
@@ -508,46 +761,57 @@ def dead_pair_attribution(rank, out_t, ref, contribs, eid, rtol):
     rest carry error the dead rows cannot explain."""
     import itertools
     from collections import Counter
-    out_f = out_t.to(torch.float32)
+    # One bulk host copy, then a vectorized subset search: the previous
+    # per-token loop issued a device round-trip per candidate subset
+    # (bs * C(tk,<=3) syncs - minutes at t8192); host ops over [bs, h] blocks do
+    # the same math, in the same fp32 add order, in seconds.
+    out_f = out_t.to(torch.float32).cpu()
+    ref_c = ref.cpu()
+    eid_c = eid.cpu()
     bs, h = out_f.shape
     tk = eid.shape[1]
-    row_amp = ref.abs().amax(dim=1).clamp_min(1e-3)
-    bad_full = int((((out_f - ref).abs() / row_amp.unsqueeze(1)) > rtol).sum())
-    drops = []
-    dead_pairs = []
-    bad_adj = 0
-    rel_after = []
-    unexp = []
-    for t in range(bs):
-        pairs = contribs[t * tk:(t + 1) * tk]
-        target = out_f[t]
-        base = ref[t]
-        best_err, best_s = None, ()
-        for size in range(0, min(3, tk) + 1):
-            for combo in itertools.combinations(range(tk), size):
-                adj = base - pairs[list(combo)].sum(dim=0) if combo else base
-                err = float((target - adj).abs().max())
-                if best_err is None or err < best_err:
-                    best_err, best_s = err, combo
-        drops.append(len(best_s))
-        dead_pairs.extend((t, int(eid[t, k])) for k in best_s)
-        adj = base - pairs[list(best_s)].sum(dim=0) if best_s else base
-        rr = (target - adj).abs() / row_amp[t]
-        bad_adj += int((rr > rtol).sum())
-        rel_after.append(float(rr.max()))
-        if float(rr.max()) > rtol:
-            unexp.append(t)
-    rel_sorted = sorted(rel_after)
-    p95_adj = rel_sorted[int(len(rel_sorted) * 0.95)] if rel_sorted else float("nan")
+    pair_mat = contribs.cpu().view(bs, tk, h)
+    row_amp = ref_c.abs().amax(dim=1).clamp_min(1e-3)
+    bad_full = int((((out_f - ref_c).abs() / row_amp.unsqueeze(1)) > rtol).sum())
+    combos = [()]
+    for size in range(1, min(3, tk) + 1):
+        combos.extend(itertools.combinations(range(tk), size))
+    best_err = (out_f - ref_c).abs().amax(dim=1).clone()
+    best_c = torch.zeros(bs, dtype=torch.long)
+    for ci in range(1, len(combos)):
+        pm = pair_mat[:, combos[ci][0]]
+        for k in combos[ci][1:]:
+            pm = pm + pair_mat[:, k]
+        err = (out_f - (ref_c - pm)).abs().amax(dim=1)
+        upd = err < best_err
+        best_err[upd] = err[upd]
+        best_c[upd] = ci
+    # Row error under each token's winning subset - only a handful of distinct
+    # winners, so batch each once instead of reading per token.
+    rel = torch.empty((bs, h), dtype=torch.float32)
+    for ci in torch.unique(best_c).tolist():
+        m = best_c == ci
+        rows = pair_mat[m]
+        pm = rows[:, combos[ci][0]]
+        for k in combos[ci][1:]:
+            pm = pm + rows[:, k]
+        rel[m] = (out_f[m] - (ref_c[m] - pm)).abs() / row_amp[m].unsqueeze(1)
+    row_max = rel.amax(dim=1)
+    bad_adj = int((rel > rtol).sum())
+    p95_adj = float(row_max.sort().values[int(bs * 0.95)])
+    best_list = best_c.tolist()
+    drops = [len(combos[c]) for c in best_list]
+    dead_pairs = [(t, int(eid_c[t, k])) for t, c in enumerate(best_list) for k in combos[c]]
     hist = Counter(drops)
+    unexp = (row_max > rtol).nonzero().flatten().tolist()
     print(f"FP8ATTR rank={rank} drop_hist={dict(sorted(hist.items()))} dead_pairs={len(dead_pairs)} "
           f"bad_full={bad_full}/{bs * h} bad_adj={bad_adj}/{bs * h} p95_adj={p95_adj:.4f} "
           f"unexplained_tok={len(unexp)}/{bs} {unexp[:12]} "
-          f"unexp_maxrel={[(t, round(rel_after[t], 3)) for t in unexp[:8]]} "
+          f"unexp_maxrel={[(t, round(float(row_max[t]), 3)) for t in unexp[:8]]} "
           f"dead_first={[(t, e) for t, e in dead_pairs[:12]]}", file=sys.stdout, flush=True)
 
 
-def precision_counts_check(rank, got, eid, ne, num_ranks):
+def precision_counts_check(rank, got, eid, ne, num_ranks, workspace=None, dump_offs=None):
     """Ground-truth check of expert_token_nums: bincount of ALL ranks' eid.
 
     Routing counts are exactly computable — each (token, k) pair contributes
@@ -557,13 +821,14 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
     """
     eids = [torch.empty_like(eid, dtype=torch.int64) for _ in range(num_ranks)]
     dist.all_gather(eids, eid.to(torch.int64))
-    expected = torch.bincount(torch.cat([e.flatten() for e in eids]), minlength=ne)
+    expected_all = torch.bincount(torch.cat([e.flatten() for e in eids]), minlength=ne)
+    expected = expected_all
     got = got.to(torch.int64).flatten()
     nle = ne // num_ranks
     if got.numel() == ne:
         pass
     elif got.numel() == nle:
-        expected = expected[rank * nle:(rank + 1) * nle]
+        expected = expected_all[rank * nle:(rank + 1) * nle]
     else:
         print(f"COUNTS rank={rank} SKIP unexpected_shape={tuple(got.shape)}", file=sys.stdout, flush=True)
         return
@@ -573,8 +838,17 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
     if bad:
         idx = diff.nonzero().flatten()[:8].tolist()
         detail = " first_bad=" + str([(i, int(got[i]), int(expected[i])) for i in idx])
+    if workspace is not None and dump_offs is not None:
+        count_origin_dump(rank, workspace, got.tolist(), dump_offs, num_ranks, nle, bad > 0)
     print(f"COUNTS rank={rank} {'OK' if bad == 0 else 'MISMATCH'} bad={bad}/{expected.numel()}{detail}",
           file=sys.stdout, flush=True)
+    if os.environ.get("ZBAL_CMP_PLANDUMP") is not None:
+        # Ground truth this rank must compute = its own expert block's total; the
+        # balance plan's row total has to match it (and fit maxOutputSize).
+        blk = expected_all[rank * nle:(rank + 1) * nle]
+        print(f"COUNTSGT rank={rank} block_sum={int(blk.sum().item())} block_max={int(blk.max().item())} "
+              f"got_sum={int(got.sum().item())} gt_all={int(expected_all.sum().item())}",
+              file=sys.stdout, flush=True)
 
 
 # ids 1 (uniform), 2 (random), 3 (singlehot), 4 (zipf) and 7 (dsv41 mix)
@@ -792,7 +1066,7 @@ def run_exact_check(rank, num_ranks, args, group):
     exp_counts = _exact_expected_counts(rank, bs, tk, ne, nle, num_ranks)
     counts_bad = int((tok_nums != exp_counts.to(tok_nums.device)).sum())
     flavor = ((W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
-              + (f"+bal{BALANCE_TK}s{BALANCE_SLOTS}" if BALANCE_TK > 0 else ""))
+              + (f"+bal{BALANCE_TK}" if BALANCE_TK > 0 else ""))
     xdtype = "fp16" if X_DTYPE == torch.float16 else "bf16"
     verdict = "PASS" if bad == 0 and counts_bad == 0 else "FAIL"
     print(f"EXACT backend=zbal-dfc mode={MODE} flavor={flavor} x={xdtype} rank={rank} {verdict} bad={bad}/{exp.numel()} "
@@ -846,6 +1120,191 @@ def run_deep_ep(rank, num_ranks, args):
 
 
 # ---------------------------------------------------------------------------
+# deep-ep-staged: staged DeepEP normal baseline (perf-only, opt-in backend).
+# dispatch normal + aclnnGroupedMatmulSwigluQuantV2 (GMM1 + SwiGLU + requant
+# fused) + GMM2 + combine normal. One event pair per stage per iteration and a
+# single sync after the loop, so the intervals are in-stream device time.
+# ---------------------------------------------------------------------------
+STAGED_STAGES = ("dispatch", "gmm1_swiglu", "gmm2", "combine")
+
+
+def _staged_inputs(rank, args, bs, h, ne, tk, num_ranks):
+    """x/eid/esc in generate_data's RNG order, so the staged arms see the same
+    tokens as the zbal arms without materializing zbal weight formats."""
+    seed = hash((bs, h, args.ffn_dim, ne, tk, num_ranks)) & 0x7FFFFFFF
+    torch.manual_seed(seed + rank)
+    x = (torch.rand((bs, h), device="npu") * 10 - 5).to(X_DTYPE)
+    # Normal-mode dispatch layout rejects int32 topk_idx (its OpDef is int64).
+    eid = torch.randint(0, ne, (bs, tk), dtype=torch.int64, device="npu")
+    esc = torch.rand((bs, tk), dtype=torch.float32, device="npu")
+    if args.perf_routing is not None:
+        eid = _balance_routing(args.perf_routing, rank, bs, tk, ne, ne // num_ranks).to(torch.int64)
+    return x, eid, esc
+
+
+def _staged_weights(rank, args, bs, h, ne, tk, num_ranks):
+    """Weights in the pertoken contract of GroupedMatmulSwigluQuantV2.
+
+    fp8: the int8 bank is dequantized, then per-N-axis (per-channel) scaled to
+    e4m3, matching the op's pertoken scenario (x and w both e4m3). The MX
+    scenario of the v2 wrapper rejects dequant_dtype on this torch_npu build.
+    """
+    w1, s1, w2, s2 = regenerate_weights(rank, bs, h, args.ffn_dim, ne, tk, num_ranks)
+    if args.w1_fp8 is None:
+        return w1, s1, w2, s2
+
+    def to_fp8(w, s):
+        wf = w.float() * s.unsqueeze(1)
+        scale = (wf.abs().amax(dim=1).clamp_min(1e-12) / 448.0).contiguous()
+        q = (wf / scale.unsqueeze(1)).to(torch.float8_e4m3fn)
+        return q, scale
+
+    w1q, w1s = to_fp8(w1, s1)
+    w2q, w2s = to_fp8(w2, s2)
+    return w1q, w1s, w2q, w2s
+
+
+def _run_staged_pipeline(steps, num_iters):
+    """One event pair per stage per iteration, one sync after the loop."""
+    n = len(steps)
+    evs = [[torch.npu.Event(enable_timing=True) for _ in range(n + 1)] for _ in range(num_iters)]
+    for it in range(num_iters):
+        e = evs[it]
+        e[0].record()
+        for i, step in enumerate(steps):
+            step()
+            e[i + 1].record()
+    torch.npu.synchronize()
+    per_stage = [[] for _ in range(n)]
+    totals = []
+    for e in evs:
+        for i in range(n):
+            per_stage[i].append(e[i].elapsed_time(e[i + 1]) * 1e3)
+        totals.append(e[0].elapsed_time(e[n]) * 1e3)
+    return [sum(v) / len(v) for v in per_stage], totals
+
+
+def run_deep_ep_staged(rank, num_ranks, args):
+    import deep_ep
+
+    global X_DTYPE
+    X_DTYPE = torch.float16 if args.x_fp16 else torch.bfloat16
+    quant = "fp8" if args.w1_fp8 is not None else "int8"
+    if args.w1_fp8 == "e5m2":
+        raise SystemExit("deep-ep-staged supports e4m3 only: dispatch pertoken fp8 is e4m3")
+    if quant == "int8":
+        # Deprecated but still the only int8 switch on the public dispatch API.
+        os.environ["DEEP_NORMAL_MODE_USE_INT8_QUANT"] = "1"
+    else:
+        os.environ.pop("DEEP_NORMAL_MODE_USE_INT8_QUANT", None)
+
+    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
+    install_hang_watchdog()
+    _, _, group = init_dist(rank, num_ranks, "hccl")
+    x, eid, esc = _staged_inputs(rank, args, bs, h, ne, tk, num_ranks)
+    w1q, w1s, w2q, w2s = _staged_weights(rank, args, bs, h, ne, tk, num_ranks)
+    if CMP_DEBUG:
+        logging.info(f"[staged] prep inputs+weights done rank={rank}")
+    # Normal-mode buffers live in the dispatch/combine ops and HCCL; the
+    # constructor's nvl/rdma sizes are only consumed by low-latency mode.
+    buf = deep_ep.Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
+    if CMP_DEBUG:
+        logging.info(f"[staged] buffer ready rank={rank}")
+    dist.barrier()
+
+    st = {}
+    # First-call stage checkpoints (ZBAL_CMP_DEBUG=1 only): a native abort in
+    # one of the ops otherwise leaves no python frame naming the caller.
+    dbg_first = {"pending": bool(CMP_DEBUG)}
+
+    def dbg(tag):
+        if dbg_first["pending"]:
+            logging.info(f"[staged] first-call stage={tag}")
+
+    def step_dispatch():
+        layout = buf.get_dispatch_layout(eid, ne)
+        # Old deep_ep builds (a3) reject the use_fp8 kwarg outright; new builds
+        # default it to False, so int8 arms simply omit it.
+        kw = {"use_fp8": True} if quant == "fp8" else {}
+        out = buf.dispatch(
+            x, num_tokens_per_rank=layout[0], is_token_in_rank=layout[3],
+            num_tokens_per_expert=layout[2], topk_idx=eid, topk_weights=esc,
+            **kw)
+        st["recv"], st["counts"], st["handle"] = out[0], out[3], out[4]
+        dbg("dispatch")
+
+    def step_gmm1_swiglu():
+        data, xscale = st["recv"]
+        st["gl"] = torch.tensor(st["counts"], dtype=torch.int64, device="npu")
+        y, ys = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
+            data, [w1q], [w1s], xscale, st["gl"], group_list_type=1,
+            dequant_mode=0, quant_mode=0, dequant_dtype=torch.float32,
+            quant_dtype=torch.int8 if quant == "int8" else torch.float8_e4m3fn)
+        st["a2"], st["a2s"] = y, ys
+        dbg("gmm1_swiglu")
+
+    def step_gmm2():
+        st["y2"] = torch_npu.npu_grouped_matmul(
+            x=[st["a2"]], weight=[w2q], scale=[w2s], per_token_scale=[st["a2s"]],
+            split_item=2, group_list_type=1, group_type=0, group_list=st["gl"],
+            output_dtype=X_DTYPE)[0]
+        dbg("gmm2")
+
+    def step_combine():
+        st["out"] = buf.combine(x=st["y2"], handle=st["handle"])[0]
+        for k in ("y2", "a2", "a2s"):
+            st.pop(k, None)
+        dbg("combine")
+        dbg_first["pending"] = False
+
+    steps = [step_dispatch, step_gmm1_swiglu, step_gmm2, step_combine]
+
+    # Warmup builds the op tiling caches; the workspace baseline is taken after
+    # dropping its intermediates so only one call's footprint is counted.
+    for _ in range(args.num_warmups):
+        for step in steps:
+            step()
+    torch.npu.synchronize()
+    st.clear()
+    torch.npu.empty_cache()
+    base_alloc = torch.npu.memory_allocated()
+    torch.npu.reset_peak_memory_stats()
+
+    avg_stage, totals = _run_staged_pipeline(steps, args.num_iters)
+    torch.npu.synchronize()
+    ws_peak = torch.npu.max_memory_allocated() - base_alloc
+
+    recv_data, recv_scale = st["recv"]
+    rows = recv_data.shape[0]
+    # Widest explicit chain footprint: the fused GMM1+SwiGLU output (quantized)
+    # and the combined output can be live together with the dispatch output.
+    ws_chain = (recv_data.numel() * recv_data.element_size()
+                + recv_scale.numel() * recv_scale.element_size()
+                + rows * (ffn // 2) + rows * 4
+                + st["out"].numel() * st["out"].element_size())
+    finite = int(torch.isfinite(st["out"].float()).all().item())
+
+    stats = {"rank": rank, "rows": int(rows), "stage_us": avg_stage, "iters_us": totals,
+             "ws_peak": int(ws_peak), "ws_chain": int(ws_chain)}
+    gathered = [None] * num_ranks
+    dist.all_gather_object(gathered, stats)
+    if rank == 0:
+        stage_avg = [sum(p["stage_us"][i] for p in gathered) / num_ranks
+                     for i in range(len(STAGED_STAGES))]
+        summary = " ".join(f"{name}_us={v:.1f}" for name, v in zip(STAGED_STAGES, stage_avg))
+        print(f"STAGED backend=deep-ep-staged quant={quant} routing={args.perf_routing or 'rand'} "
+              f"tb={bs} rows_max={max(p['rows'] for p in gathered)} {summary} "
+              f"sum_us={sum(stage_avg):.1f} ws_peak_gib={max(p['ws_peak'] for p in gathered) / 2**30:.2f} "
+              f"ws_chain_gib={max(p['ws_chain'] for p in gathered) / 2**30:.2f} finite={finite}",
+              file=sys.stdout, flush=True)
+        result = aggregate_cross_rank([p["iters_us"] for p in gathered], args.num_iters)
+        print(f"RESULT backend=deep-ep-staged-{quant} avg_us={result['avg']:.1f} min_us={result['min']:.1f} "
+              f"max_us={result['max']:.1f} p95_us={result['p95']:.1f} routing={args.perf_routing or 'rand'}",
+              file=sys.stdout, flush=True)
+    dist.barrier()
+
+
+# ---------------------------------------------------------------------------
 # Step 2: zbal backends
 # ---------------------------------------------------------------------------
 def run_cmp_zbal(rank, num_ranks, args, backend_name):
@@ -868,6 +1327,10 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
         return run_exact_check(rank, num_ranks, args, group)
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     max_out = bs * tk * num_ranks
+    # Diagnostic override: the balance arm rewrites maxOutputSize to W(TK) in the
+    # adaptor, so pinning it here lets the balance-off arm run on the same
+    # geometry (isolates the workspace shape from the balance code path).
+    max_out = int(os.environ.get("ZBAL_CMP_MAXOUT", str(max_out)))
     tag = f"h{h}_f{ffn}_ep{num_ranks}_bs{bs}_e{ne}_k{tk}"
     logging.info(f"[rank {rank}] Config: {tag}  backend: {backend_name}")
 
@@ -887,7 +1350,7 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
     if backend_name == "zbal-dfc":
         buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
         if BALANCE_TK > 0:
-            logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK} slots={BALANCE_SLOTS}")
+            logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK}")
         n_calls = 0
         def fn():
             nonlocal n_calls
@@ -916,6 +1379,11 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
         return
 
     if args.check_precision:
+        # All num_ranks spawned processes run the reference at once; the A3 host
+        # reference under torch's default all-core intraop team oversubscribes
+        # the host ~num_ranks-fold and the ranks serialize each other. Split
+        # the cores evenly instead.
+        torch.set_num_threads(max(1, (os.cpu_count() or 8) // num_ranks))
         # Steady-state measurement (warmup discarded, matching perf methodology):
         # call-1-only failures are a known bug class (kernel reading its own
         # uninitialized workspace); ZBAL_CMP_FIRST_CALL=1 captures the first call.
@@ -943,21 +1411,87 @@ def run_cmp_zbal(rank, num_ranks, args, backend_name):
             fp8_w1_bank = {q: (bank[q][0], bank[q][1]) for q in range(num_ranks)}
             fp8_w2_bank = {q: (bank[q][2], bank[q][3]) for q in range(num_ranks)}
             x_mx = mx_quant_along(x, W1_FP8_FMT, axis=1)[2]
-        want_pairs = W1_FP8_FMT is not None
+        want_pairs = W1_FP8_FMT is not None or os.environ.get("ZBAL_CMP_PAIRS") is not None
         ref = reference_dispatch_ffn(x, eid, esc, bank, num_ranks, ne // num_ranks,
                                      fp8_fmt=W1_FP8_FMT, fp8_w1_bank=fp8_w1_bank, x_mx=x_mx,
                                      fp8_w2_bank=fp8_w2_bank, return_pairs=want_pairs, rank=rank)
         if want_pairs:
             ref, contribs = ref
-        precision_report(rank, out_t, ref, args.precision_rtol)
-        if want_pairs:
+        precision_report(rank, out_t, ref, args.precision_rtol, eid=eid, nle=ne // num_ranks)
+        if isinstance(out, tuple):
+            # Unconditional overflow gate: no env gate, so every check-precision
+            # run fails loudly on a plan that does not fit maxOutputSize instead
+            # of reporting the truncated-plan corruption as bad rows.
+            plan_overflow_check(rank, out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
+                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out))
+        if os.environ.get("ZBAL_CMP_PLANDUMP") is not None and isinstance(out, tuple):
+            try:
+                # Slot ids are bounded by epr (the salvage pass lifts the env
+                # slot budget to epr), so validate them against epr.
+                plan_table_dump(rank, out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
+                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out),
+                                ne // num_ranks)
+            except Exception as exc:  # never let a diagnostic break the precision verdict
+                print(f"PLANDUMP rank={rank} EXC {type(exc).__name__}: {exc}", file=sys.stdout, flush=True)
+        if os.environ.get("ZBAL_CMP_PAIRS") is not None and contribs is not None:
+            # Split the reference into "own-expert contributions only" vs the rest.
+            # If a failing rank matches the own-only sum, the remote ranks' combine
+            # writes never reached its buffer (a cross-rank write/visibility fault,
+            # not a compute fault).
+            nle_ = max(ne // num_ranks, 1)
+            eid_flat = eid.long().view(-1)
+            own = (eid_flat // nle_) == rank
+            tok_all = torch.arange(out_t.shape[0], device=contribs.device).repeat_interleave(eid.shape[1])
+            ref_local = torch.zeros_like(ref)
+            ref_local.index_add_(0, tok_all[own], contribs[own].to(ref.dtype))
+            out_f = out_t.to(torch.float32)
+            row_amp = ref.abs().amax(dim=1, keepdim=True).clamp_min(1e-3)
+            # NaN/inf must not poison the metric: zero them (they then read as a
+            # full-row error), exactly like precision_report.
+            out_c = torch.where(torch.isfinite(out_f), out_f, torch.zeros_like(out_f))
+            bad_local = int((((out_c - ref_local).abs() / row_amp) > args.precision_rtol).sum().item())
+            bad_full = int((((out_c - ref).abs() / row_amp) > args.precision_rtol).sum().item())
+            nrow = int(row_amp.numel())
+            print(f"LOCALONLY rank={rank} bad_localonly={bad_local} bad_full={bad_full} of={out_f.numel()} "
+                  f"own_pairs={int(own.sum().item())}/{int(own.numel())} rows={nrow}",
+                  file=sys.stdout, flush=True)
+        if W1_FP8_FMT is not None:
             dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
         if isinstance(out, tuple):
-            precision_counts_check(rank, out[1], eid, ne, num_ranks)
+            precision_counts_check(rank, out[1], eid, ne, num_ranks,
+                                   workspace=out[2],
+                                   dump_offs=_plan_dump_offsets(bs, args.hidden, args.ffn_dim, num_ranks,
+                                                                ne // num_ranks, tk,
+                                                                kernel_max_output(bs, tk, num_ranks,
+                                                                                  ne // num_ranks, max_out),
+                                                                ne // num_ranks))
         dist.barrier()
         return
 
     logging.info(f"[rank {rank}] Benchmarking {backend_name}...")
+    if os.environ.get("ZBAL_CMP_PLANDUMP") is not None and not args.check_precision:
+        # Perf arms carry the plan dump too: one extra call, then the returned
+        # workspace is decoded and released before the timing loop.
+        dump_out = fn()
+        torch.npu.synchronize()
+        if isinstance(dump_out, tuple):
+            try:
+                plan_table_dump(rank, dump_out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
+                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out),
+                                ne // num_ranks)
+            except Exception as exc:  # never let a diagnostic break the benchmark
+                print(f"PLANDUMP rank={rank} EXC {type(exc).__name__}: {exc}", file=sys.stdout, flush=True)
+            # Outside the try: an overflowing plan invalidates the perf number
+            # too, so the gate must not be swallowed by the diagnostic guard.
+            plan_overflow_check(rank, dump_out[2], bs, args.hidden, args.ffn_dim, num_ranks,
+                                ne // num_ranks, tk, kernel_max_output(bs, tk, num_ranks,
+                                                                      ne // num_ranks, max_out))
+        # The dumped workspace is one full row-geometry buffer; holding it across
+        # the timing loop keeps a second one alive and can exhaust the SMA pool
+        # at t8192 (measured: rank abort inside sma_malloc).
+        del dump_out
+        torch.npu.empty_cache()
+        dist.barrier()
     result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks)
 
     if args.single_backend:
@@ -1047,6 +1581,10 @@ def run_deep_ep_entry(rank, num_ranks, args):
     run_deep_ep(rank, num_ranks, args)
 
 
+def run_deep_ep_staged_entry(rank, num_ranks, args):
+    run_deep_ep_staged(rank, num_ranks, args)
+
+
 def run_zbal_dfc_entry(rank, num_ranks, args):
     # Success path only: run_cmp_zbal raising (incl. the SystemExit arg guards)
     # takes the normal exception path so mp.spawn fails loudly.
@@ -1054,10 +1592,12 @@ def run_zbal_dfc_entry(rank, num_ranks, args):
     # a3 teardown: one child intermittently dies AFTER all verdicts are printed
     # (SIGSEGV / glibc heap corruption in native destructors). Verdicts are
     # flushed, so skip the corrupt teardown via os._exit; the native heap bug
-    # is a separate follow-up.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(0)
+    # is a separate follow-up. ZBAL_CMP_SKIP_TEARDOWN=1 keeps the normal return
+    # so communicator destroy runs (needed for ZBAL_PROF trace dumps).
+    if os.environ.get("ZBAL_CMP_SKIP_TEARDOWN", "") in ("", "0"):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
@@ -1070,8 +1610,10 @@ if __name__ == "__main__":
     parser.add_argument("-k", "--num-topk", type=int, default=8)
     parser.add_argument("-w", "--num-warmups", type=int, default=10)
     parser.add_argument("-i", "--num-iters", type=int, default=100)
-    parser.add_argument("--backend", choices=["deep-ep", "zbal-dfc"],
-                        default="", help="run single backend only")
+    parser.add_argument("--backend", choices=["deep-ep", "deep-ep-staged", "zbal-dfc"],
+                        default="", help="run single backend only; deep-ep-staged is the staged "
+                                         "DeepEP normal baseline (dispatch + fused GMM1/SwiGLU + "
+                                         "GMM2 + combine, perf-only)")
     parser.add_argument("--check-hash", action="store_true",
                         help="skip perf run; print per-rank output hashes for base-vs-variant comparison")
     parser.add_argument("--w1-fp8", choices=["e4m3", "e5m2"], default=None,
@@ -1109,10 +1651,15 @@ if __name__ == "__main__":
         parser.error("--check-exact and --check-precision are separate modes; pick one")
     if BALANCE_TK > 0 and args.mode != "prefill":
         parser.error("expert balance (ZBAL_DFC_BALANCE_TOKEN > 0) only supports --mode prefill")
-    if BALANCE_TK > 0 and BALANCE_SLOTS < 1:
-        parser.error("expert balance requires ZBAL_DFC_BALANCE_SLOTS >= 1")
     if args.perf_routing and args.uniform_routing:
         parser.error("--perf-routing and --uniform-routing are exclusive routing overrides")
+    if args.backend == "deep-ep-staged":
+        if args.w1_fp8 == "e5m2":
+            parser.error("deep-ep-staged supports e4m3 only: dispatch pertoken fp8 is e4m3")
+        if args.mode != "prefill":
+            parser.error("deep-ep-staged is normal-mode (prefill-equivalent) only")
+        if args.check_precision or args.check_exact or args.check_hash:
+            parser.error("deep-ep-staged is a perf baseline; no --check-precision/--check-exact/--check-hash")
     args.single_backend = bool(args.backend)
     if args.uniform_routing:
         # Env var, not a module global: spawn'ed workers re-import this module
@@ -1122,7 +1669,8 @@ if __name__ == "__main__":
     bs, h, ffn, ep, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_processes, args.num_experts, args.num_topk
     tag = f"h{h}_f{ffn}_ep{ep}_bs{bs}_e{ne}_k{tk}"
 
-    os.environ["HCCL_BUFFSIZE"] = os.environ.get("ZBAL_CMP_HCCL_BUFFSIZE", "800")
+    os.environ["HCCL_BUFFSIZE"] = os.environ.get(
+        "ZBAL_CMP_HCCL_BUFFSIZE", "8000" if args.backend == "deep-ep-staged" else "800")
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     # Respect an externally injected port (RC tasks pass a fresh port per run):
     # children skipping teardown via os._exit leave sockets half-closed, so
@@ -1142,6 +1690,12 @@ if __name__ == "__main__":
                 logging.error("deep_ep not installed")
                 sys.exit(1)
             torch.multiprocessing.spawn(run_deep_ep_entry, args=(args.num_processes, args),
+                                        nprocs=args.num_processes, join=True)
+        elif args.backend == "deep-ep-staged":
+            if not deep_ep_ok:
+                logging.error("deep_ep not installed")
+                sys.exit(1)
+            torch.multiprocessing.spawn(run_deep_ep_staged_entry, args=(args.num_processes, args),
                                         nprocs=args.num_processes, join=True)
         elif args.backend == "zbal-dfc":
             torch.multiprocessing.spawn(run_zbal_dfc_entry, args=(args.num_processes, args),

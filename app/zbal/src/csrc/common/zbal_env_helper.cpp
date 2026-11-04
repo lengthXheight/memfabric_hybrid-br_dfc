@@ -39,9 +39,4 @@ int64_t EnvHelper::DfcBalanceToken()
 {
     return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_TOKEN, 0);
 }
-
-int64_t EnvHelper::DfcBalanceSlots()
-{
-    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_SLOTS, 4);
-}
 } // namespace zbal

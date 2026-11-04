@@ -23,7 +23,6 @@
 #define ENV_NAME_HCCL_OP            "ZBAL_HCCL_OP"
 #define ENV_NAME_OP_DEFUALT_STREAM  "ZBAL_OP_DEFUALT_STREAM"
 #define ENV_NAME_DFC_BALANCE_TOKEN "ZBAL_DFC_BALANCE_TOKEN"
-#define ENV_NAME_DFC_BALANCE_SLOTS "ZBAL_DFC_BALANCE_SLOTS"
 
 namespace zbal {
 
@@ -33,7 +32,6 @@ public:
     static void DumpEnv() noexcept;
 
     static int64_t DfcBalanceToken(); /* L2 reject threshold in rows, 0 = disabled */
-    static int64_t DfcBalanceSlots(); /* weight prefetch slot count, default 4 */
 
 public:
     static bool PROF_ENABLED;               /* if the perf enabled, any str is ok */

@@ -31,7 +31,7 @@ static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
-                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceSlots)
+                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken)
 {
     uint32_t M = static_cast<uint32_t>(bs);
     uint32_t K = static_cast<uint32_t>(h);
@@ -61,7 +61,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     // ptrPermutedToken (all copies of this layout must stay in lockstep).
     size_t xScale2Row = ((static_cast<size_t>(k2) + 31) / 32 + 31) & ~static_cast<size_t>(31);
     size_t xScale2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * xScale2Row, 512);
-    size_t sumBeforeRankSize = ceilUp(static_cast<size_t>(EP) * sizeof(int32_t) * 16, 512);
+    size_t eprCumsumSize = ceilUp(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t), 512);
     size_t softFlagBaseSize = ceilUp(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16, 512);
 
     // Moe local workspace: quantized tokens + per-token dynamic quant scales.
@@ -100,7 +100,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
     // 32B block, and the 512B-rounded slot is unchanged either way
     size_t planMetaSize = ceilUp(8 * sizeof(int32_t), 512);
-    size_t slotsU = static_cast<size_t>(balanceSlots);                      // slot size
+    size_t slotsU = balanceToken > 0 ? static_cast<size_t>(expertPerRank) : 0;  // slot count
     size_t slotW1Size = ceilUp(slotsU * K * N, 512);                        // w1 weights size
     size_t slotS1Size = ceilUp(slotsU * N * (((K + 255) / 256) * 8), 512);  // w1 scale slot size
     size_t slotW2Size = ceilUp(slotsU * (N / 2) * K, 512);  // w2 weights size
@@ -109,7 +109,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
-                          ptrPermutedTokenSize + xScale2Size + sumBeforeRankSize + softFlagBaseSize +
+                          ptrPermutedTokenSize + xScale2Size + eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size;
@@ -791,10 +791,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const
 {
     int64_t balance_tk = EnvHelper::DfcBalanceToken();
-    int64_t balance_slots = EnvHelper::DfcBalanceSlots();
-    TORCH_CHECK(balance_tk >= 0 && balance_slots >= 0, "unexpected token=", balance_tk, " slots=", balance_slots);
+    TORCH_CHECK(balance_tk >= 0, "unexpected token=", balance_tk);
     TORCH_CHECK(!(balance_tk != 0 && scenario_mode != 0), "balance is prefill-only, got scenario_mode=", scenario_mode);
-    TORCH_CHECK(!(balance_tk != 0 && balance_slots <= 0), "balance requires slots > 0, got slots=", balance_slots);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
 
@@ -805,15 +803,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t topk = expert_ids.size(1);
 
     if (balance_tk > 0) {
-        // balance compute bound W(TK) instead of R*CAP:
-        // ==>> W(TK) = max(CAP + (R-1)*min(TK, CAP), min((E/R)*TK, R*CAP))
+        // balance compute bound W(TK) instead of R*CAP, incl. the independently
+        // accumulating slicing leftovers:
+        // ==>> W(TK) = max(CAP + (R-1)*min(TK, CAP), min((E/R)*TK, R*CAP), CAP + (R-1+E/R)*min(TK, CAP))
+        // Up to ~R times tighter than R*CAP when min(TK, CAP) << CAP; the HBM saving is this operator's point,
+        // so every shape on the balance path uses it; identity survives only through the device payback gate.
         const int64_t cap = bs * topk;
-        const int64_t minTkCap = balance_tk < cap ? balance_tk : cap;
+        const int64_t minTkCap = std::min(balance_tk, cap);
         const int64_t tail = cap + (ep_rank_size - 1) * minTkCap;
         const int64_t expertRaw = num_local_experts * balance_tk;
         const int64_t expertCap = ep_rank_size * cap;
-        const int64_t expertBranch = expertRaw < expertCap ? expertRaw : expertCap;
-        const int64_t wtk = tail > expertBranch ? tail : expertBranch;
+        const int64_t expertBranch = std::min(expertRaw, expertCap);
+        const int64_t tailPlusExpert = cap + (ep_rank_size - 1 + num_local_experts) * minTkCap;
+        int64_t wtk = std::max(tail, expertBranch);
+        wtk = std::max(wtk, tailPlusExpert);
         TORCH_CHECK(max_output_size >= cap, "max_output_size (", max_output_size, ") must cover bs*topk (", cap, ")");
         max_output_size = wtk;
     }
@@ -831,8 +834,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
                          weight1.scalar_type() == at::kFloat8_e5m2;
     int64_t ffn_dim = w1Fp8Nd ? weight1.size(1) : weight1.size(2);
     int64_t ws_bytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
-        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num,
-        balance_tk > 0 ? balance_slots : 0));
+        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance_tk));
     // Print only when the size changes: bench loops enter here 100+ times per config
     // and the size depends solely on the shape params, so one line per distinct size.
     static int64_t lastPrintedWsBytes = -1;
