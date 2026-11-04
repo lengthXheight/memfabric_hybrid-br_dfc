@@ -262,6 +262,44 @@ public:
         }
     }
 
+    // Warm the shared L2 with B tiles.
+    // Tiles are streamed GM->L1 and discarded.
+    // tileStart/tileStride split the tile grid across cores.
+    CATLASS_DEVICE
+    void PrefetchB(AscendC::GlobalTensor<ElementB> const &gmBlockB, LayoutB const &layoutB, uint32_t tileStart,
+                   uint32_t tileStride, GemmCoord const &groupShape)
+    {
+        uint32_t kTileCount = CeilDiv<L1TileShape::K>(groupShape.k());
+        uint32_t nTileCount = CeilDiv<L1TileShape::N>(groupShape.n());
+        uint32_t tileTotal = kTileCount * nTileCount;
+        uint32_t launched = 0;
+        for (uint32_t tile = tileStart; tile < tileTotal; tile += tileStride) {
+            uint32_t kTileIdx = tile % kTileCount;
+            uint32_t nTileIdx = tile / kTileCount;
+            uint32_t kActual =
+                (kTileIdx < kTileCount - 1) ? L1TileShape::K : (groupShape.k() - kTileIdx * L1TileShape::K);
+            uint32_t nActual =
+                (nTileIdx < nTileCount - 1) ? L1TileShape::N : (groupShape.n() - nTileIdx * L1TileShape::N);
+            uint32_t stage = launched % L1_STAGES;
+            if (launched < L1_STAGES) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[stage]);
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[stage]);
+            }
+            MatrixCoord gmTileBOffset{kTileIdx * L1TileShape::K, nTileIdx * L1TileShape::N};
+            auto gmTileB = gmBlockB[layoutB.GetOffset(gmTileBOffset)];
+            auto layoutTileB = layoutB.GetTileLayout(MakeCoord(kActual, nActual));
+            copyGmToL1B(l1BTensorList[stage], gmTileB, L1B_LAYOUT, layoutTileB);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[stage]);
+            ++launched;
+        }
+        uint32_t usedStages = (launched < L1_STAGES) ? launched : L1_STAGES;
+        for (uint32_t s = 0; s < usedStages; ++s) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[s]);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[s]);
+        }
+    }
+
     CATLASS_DEVICE
     void SynchronizeBlock()
     {

@@ -65,6 +65,13 @@ constexpr uint16_t SYNCFLAGV2C = 10;
 // <=16-row chunks keeps every Mmad on the verified single-fractal path.
 constexpr uint32_t MMAD_SAFE_M = 16;
 
+// N2: number of leading groups whose GMM1 B1 weights are prefetched into L2
+
+#ifndef DFC_B_PREFETCH_GROUPS
+#define DFC_B_PREFETCH_GROUPS 2
+#endif
+constexpr int32_t DFC_B_PREFETCH_GROUP_CNT = DFC_B_PREFETCH_GROUPS;
+
 __aicore__ inline void SPIN_WAIT_CYCLES()
 {
     constexpr int64_t SLEEP_CYCLE = 25;
@@ -918,6 +925,24 @@ private:
 #include "dispatch_ffn_combine_kernel/utils/gemm_official_int8.hpp"
 #endif
 
+    // Prefetch the leading groups' B1 weights into the shared L2. 
+    CATLASS_DEVICE
+    void PrefetchB1Weights(Params const &params, BlockMmad &blockMmad)
+    {
+        AscendC::GlobalTensor<ElementB> gmB1;
+        gmB1.SetGlobalBuffer(params.ptrB1);
+        // B1 tile grid per group: [kTiles x nTiles]; m is irrelevant for B.
+        GemmCoord groupShape{0, params.problemShape.n(), params.problemShape.k()};
+        int64_t groupStride = static_cast<int64_t>(params.problemShape.k()) * params.problemShape.n();
+        uint32_t groups = (static_cast<uint32_t>(params.expertPerRank) < DFC_B_PREFETCH_GROUP_CNT)
+                              ? static_cast<uint32_t>(params.expertPerRank)
+                              : static_cast<uint32_t>(DFC_B_PREFETCH_GROUP_CNT);
+        for (uint32_t g = 0; g < groups; ++g) {
+            blockMmad.PrefetchB(gmB1[static_cast<int64_t>(g) * groupStride], params.layoutB1, coreIdx, coreNum,
+                                groupShape);
+        }
+    }
+
     CATLASS_DEVICE
     void GMM1(Params const &params)
     {
@@ -949,6 +974,14 @@ private:
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
         uint16_t syncgmmIdx = 0;
+        // warm L2 with the leading groups' B1 weights. 
+        // Only for the shared-weight layout(listLen == 1) without expert balance; 
+        const bool b1PrefetchOn = (params.listLen == 1) && !BalanceEnabled(params);
+        if constexpr (DFC_B_PREFETCH_GROUP_CNT > 0) {
+            if (b1PrefetchOn) {
+                PrefetchB1Weights(params, blockMmad);
+            }
+        }
         AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx /
                                         CROSS_CORE_FLAG_MAX_SET_COUNT);  // Wait for AIV to finish cumsum for matmul
         syncgmmIdx++;
@@ -979,8 +1012,13 @@ private:
                 gmS.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
             AscendC::PipeBarrier<PIPE_ALL>();
+            // keep L2 enabled for prefetched groups so their B loads hit the warmed lines; 
+            // unprefetched groups still bypass L2.
+            bool groupPrefetched = b1PrefetchOn && (groupIdx < static_cast<uint32_t>(DFC_B_PREFETCH_GROUP_CNT));
             if (currentM <= L1TileShape::M) {
-                gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                if (!groupPrefetched) {
+                    gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                }
                 if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
                     // AIV dispatch MTE3 rewrites gmA right before GEMM1 stages it;
                     // without this the AIC MTE1 read can hit a stale L2 line (e.g.
