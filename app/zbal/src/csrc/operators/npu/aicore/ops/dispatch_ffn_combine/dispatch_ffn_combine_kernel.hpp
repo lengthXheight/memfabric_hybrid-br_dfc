@@ -2458,17 +2458,10 @@ private:
 
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;
 
-        // Writer (BOTH subblocks, all cores): deliver this subblock's done flag
-        // to every receiver's state window slot via MTE3, enqueued after this
-        // subblock's combine GVA writes in the same MTE3 queue so the flag
-        // lands behind the data on the same push path.  One slot per
-        // (rank, subblock) is required: CombineV2 splits every m-tile across
-        // the two AIV subblocks, so a flag written by subblock 0 alone does
-        // not fence subblock 1's rows.  A local scalar flag cannot order this
-        // either: receivers would poll it via GVA reads on a different path
-        // than the data pushes.  Protocol mirrors fused_deep_moe SyncAll ->
-        // SetStatus -> WaitDispatch.
-        {
+        // Writer (one core per subblock): Publish this subblock's combine-done
+        // flag into every rank's state window. One slot per (rank, subblock) is
+        // required: CombineV2 splits every m-tile across the two AIV subblocks.
+        if (get_block_idx() == 0) {
             constexpr uint32_t kFlagSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> flagUb =
                 resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
@@ -2492,18 +2485,11 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }
 
-        // Reader (subblock 1): VECIN poll own state window slots, one per
-        // (source rank, source subblock) writer.  The self rank is included:
-        // its two slots are written by this rank's own subblocks after their
-        // local combine writes, which is the only fence for the rows the
-        // unpermute below reads from ptrCombineOutput.
+        // Reader (subblock 1): Wait for all (source rank, source subblock)
+        // slots of the own state window, then unpermute the combine output.
         if (get_subblockid() != 0) {
-            for (int32_t srcEpIdx = 0; srcEpIdx < params.EP; ++srcEpIdx) {
-                for (int32_t srcSb = 0; srcSb < 2; ++srcSb) {
-                    WaitCombineDoneSlot(params, combineDoneFlagOffset + (srcEpIdx * 2 + srcSb) * 32);
-                }
-            }
-            // Drain all pipelines before reading combine data via unpermute.
+            WaitCombineDoneSlots(params, combineDoneFlagOffset, params.EP * 2);
+            // Drain all pipes before reading combine data.
             AscendC::PipeBarrier<PIPE_ALL>();
 
             MoeTokenUnpermuteTilingData tilingData;
@@ -2517,24 +2503,30 @@ private:
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE);
     }
 
-    // VECIN-poll one combine-done flag slot in own state window until it
-    // carries this launch's flag value (VECIN bypasses L2, no DCCI needed).
-    // offset must be combineDoneFlagOffset + (srcRank * 2 + srcSubblock) * 32.
+    // Poll the own state window until every one of slotCount contiguous 32B
+    // slots (starting at baseOffset) carries this launch's flag value.
     CATLASS_DEVICE
-    void WaitCombineDoneSlot(Params const &params, uint64_t offset)
+    void WaitCombineDoneSlots(Params const &params, uint64_t baseOffset, int32_t slotCount)
     {
         constexpr uint32_t kUbTop = 192 * 1024;
-        constexpr uint32_t vBuf = kUbTop - 32;
-        __gm__ int32_t *doneSlotAddr = reinterpret_cast<__gm__ int32_t *>(
-            GetZbalStateAddr(&epZbalContext_, params.rank, offset));
+        const uint32_t vBuf = kUbTop - 32 - static_cast<uint32_t>(slotCount) * 32;
+        __gm__ int32_t *doneBase = reinterpret_cast<__gm__ int32_t *>(
+            GetZbalStateAddr(&epZbalContext_, params.rank, baseOffset));
         do {
-            AscendC::LocalTensor<int32_t> vecUb(AscendC::TPosition::VECIN, vBuf, 8);
+            AscendC::LocalTensor<int32_t> vecUb(AscendC::TPosition::VECIN, vBuf, slotCount * 8);
             AscendC::GlobalTensor<int32_t> flagGm;
-            flagGm.SetGlobalBuffer(doneSlotAddr);
-            AscendC::DataCopy(vecUb, flagGm, 8);
+            flagGm.SetGlobalBuffer(doneBase);
+            AscendC::DataCopy(vecUb, flagGm, slotCount * 8);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
-            if (static_cast<uint32_t>(vecUb(0)) == crossRankFlagValue_) {
+            bool allDone = true;
+            for (int32_t slot = 0; slot < slotCount; ++slot) {
+                if (static_cast<uint32_t>(vecUb(slot * 8)) != crossRankFlagValue_) {
+                    allDone = false;
+                    break;
+                }
+            }
+            if (allDone) {
                 return;
             }
             SPIN_WAIT_CYCLES();
