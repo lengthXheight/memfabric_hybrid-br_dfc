@@ -440,7 +440,7 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
     }
 
     int64_t bs = static_cast<int64_t>(x->shape[0]);
-    int64_t balanceToken = zbal::EnvHelper::DfcBalanceToken();
+    int64_t balanceToken = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
     uint32_t slotIdx = 0;
     bool needTilingCopy = true;
     const auto cacheKey = std::make_tuple(bs, balanceToken);

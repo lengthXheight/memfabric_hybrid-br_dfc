@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Callable, List, Optional, Tuple, Union
 import torch
@@ -7,6 +8,39 @@ import torch.distributed as dist
 from zbal.zbal import deepep_adaptor
 from zbal.zbal.deepep_adaptor import Config, EventHandle
 from .zbal_utils import EventOverlap
+
+_DEFAULT_BALANCE_TOKEN = 256
+_balance_token_warned = False
+
+
+def effective_balance_token(mode: str) -> int:
+    """Token the launch runs with (mirrors EnvHelper::EffectiveDfcBalanceToken): 256 by
+    default, 256 when the value is unparsable (Func::GetEnv falls back to its default),
+    0 when disabled, and always 0 on decode (balance is prefill-only)."""
+    if mode != "prefill":
+        return 0
+    raw = os.environ.get("ZBAL_DFC_BALANCE_TOKEN")
+    if raw is None:
+        return _DEFAULT_BALANCE_TOKEN
+    try:
+        token = int(raw)
+    except ValueError:
+        _warn_invalid_balance_token(raw)
+        return _DEFAULT_BALANCE_TOKEN
+    return token if token > 0 else 0
+
+
+def _warn_invalid_balance_token(raw: str) -> None:
+    """Warn once: the env is read on every launch, so per-call logging would spam."""
+    global _balance_token_warned
+    if _balance_token_warned:
+        return
+    _balance_token_warned = True
+    logging.warning(
+        "ZBAL_DFC_BALANCE_TOKEN=%r is not an integer; falling back to %d to match the C++ GetEnv default",
+        raw,
+        _DEFAULT_BALANCE_TOKEN,
+    )
 
 
 class Buffer:
@@ -674,7 +708,7 @@ class Buffer:
             num_experts: int,
             quant_mode: int = 1,
             mode: str = "prefill",
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
 
@@ -707,9 +741,8 @@ class Buffer:
         Returns:
             output: combined output tokens, shape [bs, h], same dtype as x.
             expert_token_nums: token count per local expert, shape [num_experts // group_size], dtype int32.
-            workspace: raw op workspace tensor, returned only when balance is
-                env-enabled so callers can parse the plan tables (contents are
-                otherwise scratch).
+            workspace: raw op workspace, appended when prefill expert balance runs
+                (default tk=256; ZBAL_DFC_BALANCE_TOKEN=0 disables) for plan-table parsing.
         """
         topk_idx = topk_idx.int()
 
@@ -756,6 +789,7 @@ class Buffer:
             quant_mode,
             scenario_mode,
         )
-        if os.environ.get("ZBAL_DFC_BALANCE_TOKEN", "0") not in ("", "0"):
+
+        if effective_balance_token(mode) > 0:
             return output, expert_token_nums, workspace
         return output, expert_token_nums

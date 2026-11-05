@@ -14,6 +14,7 @@
 #include "zbal_logger.h"
 
 namespace zbal {
+int64_t DFC_BALANCE_TOKEN_DEFAULT = 256;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
 uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
@@ -35,8 +36,11 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
 }
 
-int64_t EnvHelper::DfcBalanceToken()
+int64_t EnvHelper::EffectiveDfcBalanceToken(int64_t scenarioMode)
 {
-    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_TOKEN, 0);
+    if (scenarioMode != 0) {
+        return 0;
+    }
+    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_TOKEN, DFC_BALANCE_TOKEN_DEFAULT);
 }
 } // namespace zbal

@@ -1786,9 +1786,9 @@ private:
     // All plan tables; sizes mirror the WorkspaceInfo walk.
     CATLASS_DEVICE void DcciPlanTables(Params const &params) const
     {
-        const uint32_t listCap = 2 * static_cast<uint32_t>(params.expertPerRank);
         const uint32_t ep = static_cast<uint32_t>(params.EP);
         const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
+        const uint32_t listCap = epr + BalanceSlotCnt(ep, epr);
         DcciPlanTable(workspaceInfo.ptrPlanMeta, 8 * static_cast<uint32_t>(sizeof(int32_t)));
         DcciPlanTable(workspaceInfo.ptrPlanExpertList, listCap * 4 * static_cast<uint32_t>(sizeof(int32_t)));
         DcciPlanTable(workspaceInfo.ptrPlanListCumsum, listCap * static_cast<uint32_t>(sizeof(int32_t)));
@@ -1806,8 +1806,9 @@ private:
         if (params.balanceToken == 0) {
             return static_cast<uint32_t>(params.expertPerRank);
         }
-        return BalancePlanLen(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanMeta),
-                              static_cast<uint32_t>(params.expertPerRank));
+        const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
+        return BalancePlanLen(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanMeta), epr,
+                              BalanceSlotCnt(static_cast<uint32_t>(params.EP), epr));
     }
 
     // Rows of compute-list group g (cumsumMM expert total in the identity path).
@@ -2770,9 +2771,11 @@ private:
                 workspaceOffset += (sz + 511) & ~511;
             }
 
-            // Prefill expert-balance plan tables (policy/prefill_planner.hpp):
-            // listCap = 2*epr. Sizes must mirror the host Calc adaptor Compute workspace
-            uint32_t listCap = 2 * static_cast<uint32_t>(params.expertPerRank);
+            // Prefill expert-balance plan tables: listCap = epr + S, slotCnt = S.
+            // Must mirror the host Calc / adaptor Compute workspace walks.
+            const uint32_t slots = BalanceSlotCnt(static_cast<uint32_t>(params.EP),
+                                                  static_cast<uint32_t>(params.expertPerRank));
+            uint32_t listCap = static_cast<uint32_t>(params.expertPerRank) + slots;
             ptrPlanExpertList = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * 4 * sizeof(int32_t);
@@ -2804,7 +2807,7 @@ private:
                 workspaceOffset += (sz + 511) & ~511;
             }
 
-            const int64_t slotCnt = params.balanceToken != 0 ? static_cast<int64_t>(params.expertPerRank) : 0;
+            const int64_t slotCnt = params.balanceToken != 0 ? static_cast<int64_t>(slots) : 0;
             ptrSlotW1 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = slotCnt * params.problemShape.k() * params.problemShape.n();

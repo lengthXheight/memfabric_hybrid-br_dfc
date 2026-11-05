@@ -184,6 +184,15 @@ constexpr uint64_t BALANCE_UB_LIMIT = 248 * 1024;
 #else
 constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
 #endif
+// Prefetch slot budget; lockstep with BalanceSlotCnt (device policy + adaptor copy), uncapped on purpose.
+static inline uint32_t BalanceSlotCnt(uint32_t R, uint32_t epr)
+{
+    uint32_t slots = epr;
+    if (R > 1 && slots < R - 1) {
+        slots = R - 1;
+    }
+    return slots;
+}
 
 static inline uint32_t AlignUp(uint32_t x, uint32_t y)
 {
@@ -252,7 +261,8 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t ptrCombineOutputSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t), GM_ALIGN_SIZE);
     // Prefill expert-balance plan tables + weight prefetch slots. Must mirror the device WorkspaceInfo plan slots and
     // the adaptor Compute copy (zbal_deepep.cpp:ComputeDispatchFFNCombineWorkspaceSize).
-    uint32_t planListCap = 2 * expertPerRank;
+    const uint32_t balanceSlots = BalanceSlotCnt(EP, expertPerRank);
+    uint32_t planListCap = expertPerRank + balanceSlots;
     size_t planExpertListSize = CeilUpTiling(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t), GM_ALIGN_SIZE);
     size_t planListCumsumSize = CeilUpTiling(static_cast<size_t>(planListCap) * sizeof(int32_t), GM_ALIGN_SIZE);
     size_t planEntrySrcCntSize = CeilUpTiling(static_cast<size_t>(planListCap) * EP * sizeof(int32_t), GM_ALIGN_SIZE);
@@ -260,7 +270,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t planKeepRowsSize = CeilUpTiling(static_cast<size_t>(expertPerRank) * sizeof(int32_t), GM_ALIGN_SIZE);
     size_t planMetaSize = CeilUpTiling(8 * sizeof(int32_t), GM_ALIGN_SIZE);
 
-    const uint32_t slotCnt = info.balanceToken > 0 ? expertPerRank : 0;
+    const uint32_t slotCnt = info.balanceToken > 0 ? balanceSlots : 0;
     size_t slotW1Size = CeilUpTiling(static_cast<size_t>(slotCnt) * K * N, GM_ALIGN_SIZE);
     size_t slotS1Size =
         CeilUpTiling(static_cast<size_t>(slotCnt) * N * (((K + 255) / 256) * 8), GM_ALIGN_SIZE);
@@ -307,30 +317,27 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     // Balance knobs come from the environment (the adaptor reads the same pair
     // for workspace sizing earlier in this synchronous launch path).
-    const int64_t balanceToken = zbal::EnvHelper::DfcBalanceToken();
-    if (scenarioMode != 0 && balanceToken != 0) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: balance prefill-only, scenarioMode=" << scenarioMode);
-        return -1;
-    }
+    const int64_t balanceToken = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
     if (balanceToken < 0 || balanceToken > 0xFFFF) {
         ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid balanceToken=" << balanceToken << " (0 or 1..65535)");
         return -1;
     }
     if (balanceToken > 0 && numExperts > 2048) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid numExperts=" << numExperts << " tk=" << balanceToken);
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: numExperts=" << numExperts << " exceeds 2048, tk=" << balanceToken);
         return -1;
     }
     const int64_t deviceBalanceToken = balanceToken;
     if (balanceToken > 0) {
         const uint64_t r = static_cast<uint64_t>(epGroupInfo.groupSize);
         const uint64_t e = r * (static_cast<uint64_t>(numExperts) / r);
-        // cnt/srcPrefix/alloc are the three R*E matrices; 16K is headroom for the
-        // remaining tables (entrySrc/entryOff/migSeg alone are 8E ints)
-        const uint64_t ints = 3 * r * e + 16 * 1024;
+        const uint64_t epr = e / r;
+        const uint64_t listCap = epr + BalanceSlotCnt(static_cast<uint32_t>(r), static_cast<uint32_t>(epr));
+        // Mirrors BalanceMakeLayout in policy/prefill_planner.hpp word for word.
+        const uint64_t ints = 8 + 3 * r * e + 5 * r + e + 2 * r * r + 2 * epr + 5 * listCap + 2 * r * listCap;
         if (ints * sizeof(int32_t) > BALANCE_UB_LIMIT) {
             ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: balance plan does not fit the decision kernel UB, ints="
                            << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << numExperts
-                           << " epRankSize=" << r << "\n");
+                           << " epRankSize=" << r << ", set ZBAL_DFC_BALANCE_TOKEN=0 for identity");
             return -1;
         }
     }

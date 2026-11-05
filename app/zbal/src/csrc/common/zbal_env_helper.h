@@ -30,8 +30,7 @@ class EnvHelper {
 public:
     static void Initialize() noexcept;
     static void DumpEnv() noexcept;
-
-    static int64_t DfcBalanceToken(); /* L2 reject threshold in rows, 0 = disabled */
+    static int64_t EffectiveDfcBalanceToken(int64_t scenarioMode);
 
 public:
     static bool PROF_ENABLED;               /* if the perf enabled, any str is ok */

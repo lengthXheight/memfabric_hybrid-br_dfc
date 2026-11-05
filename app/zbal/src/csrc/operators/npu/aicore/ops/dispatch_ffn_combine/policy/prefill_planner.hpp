@@ -14,17 +14,18 @@
  * aggregated global count matrix into this rank's compute list, and the readers
  * the shared orchestration uses to walk that list.
  *
- * Two-level greedy, run by every rank independently on the same integer counts,
- * so no communication:
+ * Two-level greedy plus a slot budget, run by every rank independently on the same
+ * integer counts, so no communication:
  *   L1 rank water-filling: move the excess of each rank above CAP = M*topK to
  *      the idlest ranks. A receiver may be topped up by several home ranks,
  *      never beyond its own CAP deficit.
+ *   Slot budget: each receiver's S prefetch slabs are shared over its senders (one
+ *      each, then by quota), so no routing shape can outgrow the slab region.
  *   L2 expert slicing: per hot rank, pair the largest remaining quota with its
  *      largest expert, declining slices below TK rows and pairings that would
- *      exceed the receiver's epr distinct foreign experts (the slot region
- *      bound; a dropped quota strands rows on the hot rank).
+ *      spend more than that owner's slot budget (a dropped quota strands rows).
  *   meta[2] flags a plan that still overruns W(TK) for the host-side fail-fast
- *      gate.
+ *      gate; the slot dimension is no longer one of its causes.
  *
  * Plan tables (workspace tail, written by core 0 of the AIV half):
  *   expertList[listCap][4]   {expertId, rowBase, rows, slot} per compute group,
@@ -34,7 +35,7 @@
  *   entrySrcOff[listCap][EP] absolute source-side row offset per source rank
  *   keepRows[epr]            rows kept at home per local expert
  *   planMeta[3]              [0]=magic [1]=listLen [2]=overflow flag
- *   listCap = 2*epr.
+ *   listCap = epr + S.
  */
 
 #ifndef ZBAL_DFC_POLICY_PREFILL_PLANNER_H
@@ -56,6 +57,15 @@ constexpr uint64_t BALANCE_UB_LIMIT = 248 * 1024;
 #else
 constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
 #endif
+// Prefetch slot budget S: epr drains a deficit, R-1 keeps senders alive; uncapped on purpose.
+CATLASS_DEVICE uint32_t BalanceSlotCnt(uint32_t R, uint32_t epr)
+{
+    uint32_t slots = epr;
+    if (R > 1 && slots < R - 1) {
+        slots = R - 1;
+    }
+    return slots;
+}
 
 struct BalanceUbLayout {
     uint32_t meta;        // 8 words: [0]=magic [1]=listLen, 2..7 pad so the GM copy stays one >=32B DataCopy block
@@ -69,21 +79,19 @@ struct BalanceUbLayout {
     uint32_t remaining;   // epr   L2: original tokens per experts
     uint32_t quotas;      // R     L2: the quota token rank can receive
     uint32_t finalLoad;   // R     rank total tokens after balance
-    uint32_t hotSentRows; // R     rank send out tokens
+    uint32_t slotQuota;   // R*R   slot budget[d*R+h]: foreign experts owner h may place at d
     uint32_t expertList;  // listCap*4 {expertId,rowBase,rows,slot}; slot -1=home slab, >=0=prefetch slot
     uint32_t listCumsum;  // listCap   per-entry rowBase (redundant with expertList word 1, kept for readers)
     uint32_t entrySrc;    // listCap*R the token counts pull from src r
     uint32_t entryOff;    // listCap*R the token offset pull from src r
-    uint32_t migSeg;      // migCap*4 outer tokens details, {srcRank,expertId,srcRow,rows}
     uint32_t keepRows;    // epr   local expert kept tokens
     uint32_t totalInts;   // total length of self layout
 };
 
-CATLASS_DEVICE BalanceUbLayout BalanceMakeLayout(uint32_t R, uint32_t epr)
+CATLASS_DEVICE BalanceUbLayout BalanceMakeLayout(uint32_t R, uint32_t epr, uint32_t slots)
 {
     const uint32_t E = R * epr;
-    const uint32_t listCap = 2 * epr;
-    const uint32_t migCap = epr * R;
+    const uint32_t listCap = epr + slots;
     BalanceUbLayout L;
     L.meta = 0;
     L.cnt = L.meta + 8;
@@ -96,13 +104,12 @@ CATLASS_DEVICE BalanceUbLayout BalanceMakeLayout(uint32_t R, uint32_t epr)
     L.remaining = L.alloc + E * R;
     L.quotas = L.remaining + epr;
     L.finalLoad = L.quotas + R;
-    L.hotSentRows = L.finalLoad + R;
-    L.expertList = L.hotSentRows + R;
+    L.slotQuota = L.finalLoad + R;
+    L.expertList = L.slotQuota + R * R;
     L.listCumsum = L.expertList + listCap * 4;
     L.entrySrc = L.listCumsum + listCap;
     L.entryOff = L.entrySrc + listCap * R;
-    L.migSeg = L.entryOff + listCap * R;
-    L.keepRows = L.migSeg + migCap * 4;
+    L.keepRows = L.entryOff + listCap * R;
     L.totalInts = L.keepRows + epr;
     return L;
 }
@@ -150,19 +157,84 @@ CATLASS_DEVICE void BalanceL1WaterFilling(AscendC::LocalTensor<int32_t> &ub, con
     }
 }
 
-// The slot cap counts every foreign expert the receiver hosts, so slot ids stay inside the epr-slab array.
-CATLASS_DEVICE bool BalanceReceiverSlotsFull(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
-                                             uint32_t R, uint32_t epr, uint32_t E, uint32_t d,
-                                             int32_t slots)
+// Share each receiver's slabs over its senders (one each, then largest quota-per-slab)
+// so the split follows the quota, sums to S, and needs no cross-rank agreement.
+CATLASS_DEVICE void BalancePlanSlotQuota(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
+                                         uint32_t R, uint32_t slots, int64_t tk)
 {
-    int32_t distinct = 0;
-    for (uint32_t e = 0; e < E; e++) {
-        if (e / epr == d) {
+    const int32_t tkRows = static_cast<int32_t>(tk);
+    for (uint32_t d = 0; d < R; d++) {
+        uint32_t senders = 0;
+        // Seed one slab per sender whose quota reaches a full tk slice; a sub-tk leftover
+        // never pairs (L2 declines slices below TK), so it cannot bill a prefetch slab.
+        for (uint32_t h = 0; h < R; h++) {
+            const bool sends = ub(L.migMatrix + h * R + d) >= tkRows;
+            ub.SetValue(L.slotQuota + d * R + h, sends ? 1 : 0);
+            senders += sends ? 1 : 0;
+        }
+        if (senders == 0) {
             continue;
         }
-        if (ub(L.alloc + e * R + d) > 0) {
-            distinct++;
-            if (distinct >= slots) {
+
+        if (senders > slots) {
+            // Ceiling-clamped grid: only the largest quotas keep a slab, the rest strand.
+            for (uint32_t h = 0; h < R; h++) {
+                if (ub(L.slotQuota + d * R + h) == 0) {
+                    continue;
+                }
+                const int32_t mine = ub(L.migMatrix + h * R + d);
+                uint32_t rank = 0;
+                for (uint32_t o = 0; o < R; o++) {
+                    const int32_t other = ub(L.migMatrix + o * R + d);
+                    if (o == h || other < tkRows) {
+                        continue;
+                    }
+                    // Ties resolve by sender index, so the ranks stay distinct.
+                    if (other > mine || (other == mine && o < h)) {
+                        rank++;
+                    }
+                }
+                if (rank >= slots) {
+                    ub.SetValue(L.slotQuota + d * R + h, 0);
+                }
+            }
+            continue;
+        }
+
+        for (uint32_t step = senders; step < slots; step++) {
+            uint32_t best = R;
+            // Find the sender with the best quota-per-slab ratio and give it the leftover slab.
+            for (uint32_t h = 0; h < R; h++) {
+                const uint32_t mine = static_cast<uint32_t>(ub(L.slotQuota + d * R + h));
+                if (mine == 0) {
+                    continue;
+                }
+                if (best == R) {
+                    best = h;
+                    continue;
+                }
+                const uint32_t bestSlots = static_cast<uint32_t>(ub(L.slotQuota + d * R + best));
+                // quota/(slots+1) by cross-multiplication: integer-only, so ranks agree.
+                if (static_cast<int64_t>(ub(L.migMatrix + h * R + d)) * (bestSlots + 1) >
+                    static_cast<int64_t>(ub(L.migMatrix + best * R + d)) * (mine + 1)) {
+                    best = h;
+                }
+            }
+            ub.SetValue(L.slotQuota + d * R + best, ub(L.slotQuota + d * R + best) + 1);
+        }
+    }
+}
+
+// Foreign experts this owner already holds at d; the budget caps them, so no overrun.
+CATLASS_DEVICE bool BalancePairSlotsUsed(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L, uint32_t R,
+                                         uint32_t epr, uint32_t h, uint32_t d, int32_t budget)
+{
+    const uint32_t base = h * epr;
+    int32_t used = 0;
+    for (uint32_t le = 0; le < epr; le++) {
+        if (ub(L.alloc + (base + le) * R + d) > 0) {
+            used++;
+            if (used >= budget) {
                 return true;
             }
         }
@@ -173,7 +245,7 @@ CATLASS_DEVICE bool BalanceReceiverSlotsFull(AscendC::LocalTensor<int32_t> &ub, 
 
 // L2 quota slicing for one hot rank expert tokens to other ranks; returns migrated rows.
 CATLASS_DEVICE int64_t BalanceL2Assign(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L, uint32_t R,
-                                       uint32_t epr, uint32_t E, uint32_t h, int64_t tk, int32_t slots)
+                                       uint32_t epr, uint32_t h, int64_t tk)
 {
     const uint32_t homeBase = h * epr;
     int64_t sent = 0;
@@ -203,8 +275,9 @@ CATLASS_DEVICE int64_t BalanceL2Assign(AscendC::LocalTensor<int32_t> &ub, const 
             break;
         }
 
-        // Slot-full: drop the quota (reassigning breaks maxOutputSize); stranded rows surface as the overflow flag.
-        if (BalanceReceiverSlotsFull(ub, L, R, epr, E, d, slots)) {
+        // Budget spent for this pair: drop the quota (reassigning breaks maxOutputSize);
+        // the stranded rows surface as the overflow flag.
+        if (BalancePairSlotsUsed(ub, L, R, epr, h, d, ub(L.slotQuota + d * R + h))) {
             ub.SetValue(L.quotas + d, 0);
             continue;
         }
@@ -235,17 +308,14 @@ CATLASS_DEVICE int64_t BalanceL2Assign(AscendC::LocalTensor<int32_t> &ub, const 
     return sent;
 }
 
-// Zero + seed alloc from expertCnt, run L1 then per-hot-rank L2 at tk.
+// Zero + seed alloc from expertCnt, run L1, budget the slots, then slice per hot rank.
 CATLASS_DEVICE void BalanceRunGreedy(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L, uint32_t R,
-                                     uint32_t epr, int64_t tk, int64_t cap, int32_t slots)
+                                     uint32_t epr, int64_t tk, int64_t cap, uint32_t slots)
 {
     // prepare and init arrays
     const uint32_t E = R * epr;
     for (uint32_t i = 0; i < R * R; i++) {
         ub.SetValue(L.migMatrix + i, 0);
-    }
-    for (uint32_t h = 0; h < R; h++) {
-        ub.SetValue(L.hotSentRows + h, 0);
     }
     for (uint32_t e = 0; e < E; e++) {
         for (uint32_t d = 0; d < R; d++) {
@@ -257,6 +327,9 @@ CATLASS_DEVICE void BalanceRunGreedy(AscendC::LocalTensor<int32_t> &ub, const Ba
     // L1 water filling: move hot ranks' exceed tokens to idle ranks
     BalanceL1WaterFilling(ub, L, R, cap);
 
+    // Divides the slot slabs out before the slicing: who may hold how much where
+    BalancePlanSlotQuota(ub, L, R, slots, tk);
+
     for (uint32_t h = 0; h < R; h++) {
         int32_t quotaSum = 0;
         for (uint32_t d = 0; d < R; d++) {
@@ -265,7 +338,7 @@ CATLASS_DEVICE void BalanceRunGreedy(AscendC::LocalTensor<int32_t> &ub, const Ba
 
         // gt 0 means hot rank has some exceed tokens to send out
         if (quotaSum > 0) {
-            ub.SetValue(L.hotSentRows + h, static_cast<int32_t>(BalanceL2Assign(ub, L, R, epr, E, h, tk, slots)));
+            BalanceL2Assign(ub, L, R, epr, h, tk);
         }
     }
 }
@@ -338,10 +411,9 @@ CATLASS_DEVICE void BalanceResetIdentity(AscendC::LocalTensor<int32_t> &ub, cons
 }
 
 // build local/foreign experts token/weights/scales details
-CATLASS_DEVICE uint32_t BalanceEmitEntrySegments(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
-                                                 uint32_t R, uint32_t E, uint32_t e, int32_t g0, int32_t g1,
-                                                 uint32_t entryRowOff, uint32_t entryOffRowOff, bool foreign,
-                                                 uint32_t migCnt, uint32_t migCap)
+CATLASS_DEVICE void BalanceEmitEntrySegments(AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
+                                             uint32_t R, uint32_t E, uint32_t e, int32_t g0, int32_t g1,
+                                             uint32_t entryRowOff, uint32_t entryOffRowOff)
 {
     int32_t cum = 0;
     for (uint32_t r = 0; r < R; r++) {
@@ -353,20 +425,9 @@ CATLASS_DEVICE uint32_t BalanceEmitEntrySegments(AscendC::LocalTensor<int32_t> &
             // Absolute source-side row of this segment; the pull and the
             // combine write-back both key off it.
             ub.SetValue(entryOffRowOff + r, ub(L.srcPrefix + r * (E + 1) + e) + (segStart - cum));
-            if (foreign) {
-                if (migCnt < migCap) {
-                    const uint32_t seg = L.migSeg + migCnt * 4;
-                    ub.SetValue(seg, static_cast<int32_t>(r));
-                    ub.SetValue(seg + 1, static_cast<int32_t>(e));
-                    ub.SetValue(seg + 2, ub(L.srcPrefix + r * (E + 1) + e) + (segStart - cum));
-                    ub.SetValue(seg + 3, segEnd - segStart);
-                    migCnt++;
-                }
-            }
         }
         cum += c;
     }
-    return migCnt;
 }
 
 CATLASS_DEVICE void BalanceLoadCounts(AscendC::GlobalTensor<int32_t> &tokenPerExpert,
@@ -409,13 +470,11 @@ CATLASS_DEVICE void BalanceLoadCounts(AscendC::GlobalTensor<int32_t> &tokenPerEx
 }
 
 // build foreign experts token/weights/scales details
-CATLASS_DEVICE void BalanceAppendForeignEntries(uint32_t R, uint32_t epr, uint32_t me,
+CATLASS_DEVICE void BalanceAppendForeignEntries(uint32_t R, uint32_t epr, uint32_t me, uint32_t slots,
                                                 AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
-                                                uint32_t &listLen, uint32_t &migCnt,
-                                                int32_t &rowBase)
+                                                uint32_t &listLen, int32_t &rowBase)
 {
     const uint32_t E = R * epr;
-    const uint32_t migCap = epr * R;
     uint32_t foreignCnt = 0;
     int32_t usedSlots = 0;
     for (uint32_t e = 0; e < E; e++) {
@@ -424,8 +483,8 @@ CATLASS_DEVICE void BalanceAppendForeignEntries(uint32_t R, uint32_t epr, uint32
         if (!isForeign) {
             continue;
         }
-        if (foreignCnt >= epr) {
-            break;  // unreachable under L1 single-filler; bound guard
+        if (foreignCnt >= slots) {
+            break;  // unreachable while the slot budget sums to slots; bound guard
         }
         int32_t g0 = 0;
         for (uint32_t d = 0; d < me; d++) {
@@ -438,12 +497,11 @@ CATLASS_DEVICE void BalanceAppendForeignEntries(uint32_t R, uint32_t epr, uint32
         ub.SetValue(ent + 1, rowBase);
         ub.SetValue(ent + 2, got);
 
-        // Every foreign entry carries a prefetch slot id in emission order; the
-        // greedy's slot cap (= epr, the region bound) bounds foreignCnt.
+        // Slot ids follow emission order; the budget bounds foreignCnt by slots.
         ub.SetValue(ent + 3, usedSlots++);
         ub.SetValue(L.listCumsum + listLen, rowBase);
-        migCnt = BalanceEmitEntrySegments(ub, L, R, E, e, g0, g0 + got, L.entrySrc + listLen * R,
-                                          L.entryOff + listLen * R, true, migCnt, migCap);
+        BalanceEmitEntrySegments(ub, L, R, E, e, g0, g0 + got, L.entrySrc + listLen * R,
+                                 L.entryOff + listLen * R);
         rowBase += got;
         foreignCnt++;
         listLen++;
@@ -451,13 +509,12 @@ CATLASS_DEVICE void BalanceAppendForeignEntries(uint32_t R, uint32_t epr, uint32
 }
 
 // build local/foreign experts token/weights/scales details, return listLen
-CATLASS_DEVICE uint32_t BalanceBuildMyTables(uint32_t R, uint32_t epr, uint32_t me,
+CATLASS_DEVICE uint32_t BalanceBuildMyTables(uint32_t R, uint32_t epr, uint32_t me, uint32_t slots,
                                              AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L)
 {
     const uint32_t E = R * epr;
     const uint32_t homeBase = me * epr;
-    const uint32_t listCap = 2 * epr;
-    const uint32_t migCap = epr * R;
+    const uint32_t listCap = epr + slots;
 
     // firstly init to 0
     for (uint32_t i = 0; i < listCap * 4; i++) {
@@ -470,16 +527,12 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(uint32_t R, uint32_t epr, uint32_t 
         ub.SetValue(L.entrySrc + i, 0);
         ub.SetValue(L.entryOff + i, 0);
     }
-    for (uint32_t i = 0; i < migCap * 4; i++) {
-        ub.SetValue(L.migSeg + i, 0);
-    }
     for (uint32_t i = 0; i < epr; i++) {
         ub.SetValue(L.keepRows + i, 0);
     }
 
     // build the kept experts token/weights/scales details
     uint32_t listLen = 0;
-    uint32_t migCnt = 0;
     int32_t rowBase = 0;
     for (uint32_t le = 0; le < epr; le++) {
         const int32_t kept = ub(L.alloc + (homeBase + le) * R + me);
@@ -495,16 +548,15 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(uint32_t R, uint32_t epr, uint32_t 
         ub.SetValue(ent + 2, kept);
         ub.SetValue(ent + 3, -1);  // local weight slab marker
         ub.SetValue(L.listCumsum + listLen, rowBase);
-        migCnt = BalanceEmitEntrySegments(ub, L, R, E, homeBase + le, g0Local, g0Local + kept,
-                                          L.entrySrc + listLen * R, L.entryOff + listLen * R, false, migCnt,
-                                          migCap);
+        BalanceEmitEntrySegments(ub, L, R, E, homeBase + le, g0Local, g0Local + kept,
+                                 L.entrySrc + listLen * R, L.entryOff + listLen * R);
         ub.SetValue(L.keepRows + le, kept);
         rowBase += kept;
         listLen++;
     }
 
     // then build foreign experts token/weights/scales details
-    BalanceAppendForeignEntries(R, epr, me, ub, L, listLen, migCnt, rowBase);
+    BalanceAppendForeignEntries(R, epr, me, slots, ub, L, listLen, rowBase);
     return listLen;
 }
 
@@ -521,11 +573,11 @@ CATLASS_DEVICE void BalanceCopyTableOut(GM_ADDR tableGm, AscendC::LocalTensor<in
 CATLASS_DEVICE void BalanceWritePlanTables(GM_ADDR planExpertList, GM_ADDR planListCumsum,
                                            GM_ADDR planEntrySrcCnt, GM_ADDR planEntrySrcOff,
                                            GM_ADDR planKeepRows, GM_ADDR planMeta,
-                                           uint32_t R, uint32_t epr,
+                                           uint32_t R, uint32_t epr, uint32_t slots,
                                            AscendC::LocalTensor<int32_t> &ub, const BalanceUbLayout &L,
                                            uint32_t listLen)
 {
-    const uint32_t listCap = 2 * epr;
+    const uint32_t listCap = epr + slots;
     ub.SetValue(L.meta + 0, static_cast<int32_t>(BALANCE_PLAN_MAGIC));
     ub.SetValue(L.meta + 1, static_cast<int32_t>(listLen));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -550,9 +602,10 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
                                               uint32_t balanceToken, uint32_t maxOut)
 {
     const uint32_t E = R * epr;
+    const uint32_t slots = BalanceSlotCnt(R, epr);
     const int64_t cap = static_cast<int64_t>(m) * topK;
     const int64_t tk = balanceToken;
-    const BalanceUbLayout L = BalanceMakeLayout(R, epr);
+    const BalanceUbLayout L = BalanceMakeLayout(R, epr, slots);
     if (static_cast<uint64_t>(L.totalInts) * sizeof(int32_t) > BALANCE_UB_LIMIT) {
         // No plan is written - there is no fallback once balanceToken != 0.
         // The host-side UB gate rejects these launches first; defensive only.
@@ -562,8 +615,8 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     // prepare original expert token details
     BalanceLoadCounts(tokenPerExpert, ub, L, R, epr);
 
-    // L1 + L2 greedy; the slot bound is epr, the prefetch region size.
-    BalanceRunGreedy(ub, L, R, epr, tk, cap, static_cast<int32_t>(epr));
+    // L1 + slot budget + L2 greedy; the budget is what bounds distinct(me) by slots.
+    BalanceRunGreedy(ub, L, R, epr, tk, cap, slots);
 
     // Drop a migration set whose prefetch bill exceeds the critical-path saving.
     if (!BalanceMigrationPaysOff(ub, L, R, E, epr, maxOut)) {
@@ -575,18 +628,18 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
 
     // build the local/foreign experts token/weights/scales details and write out to GM
-    const uint32_t listLen = BalanceBuildMyTables(R, epr, me, ub, L);
+    const uint32_t listLen = BalanceBuildMyTables(R, epr, me, slots, ub, L);
     BalanceWritePlanTables(planExpertList, planListCumsum, planEntrySrcCnt, planEntrySrcOff,
-                           planKeepRows, planMeta, R, epr, ub, L, listLen);
+                           planKeepRows, planMeta, R, epr, slots, ub, L, listLen);
 }
 
-CATLASS_DEVICE uint32_t BalancePlanLen(__gm__ int32_t *meta, uint32_t epr)
+CATLASS_DEVICE uint32_t BalancePlanLen(__gm__ int32_t *meta, uint32_t epr, uint32_t slots)
 {
     if (static_cast<uint32_t>(meta[0]) != BALANCE_PLAN_MAGIC) {
         return epr;
     }
     const int32_t len = meta[1];
-    if (len < 1 || len > 2 * static_cast<int32_t>(epr)) {
+    if (len < 1 || len > static_cast<int32_t>(epr + slots)) {
         return epr;
     }
     return static_cast<uint32_t>(len);

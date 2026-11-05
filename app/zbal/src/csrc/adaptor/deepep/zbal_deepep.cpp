@@ -29,6 +29,16 @@ constexpr uint32_t kMxBlockSize = 32;
 // Workspace size constant (must match the host-side kSystemNeedWorkspace)
 static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 
+// Prefetch slot budget; lockstep with BalanceSlotCnt (device policy + host copy), uncapped on purpose.
+static uint32_t DfcBalanceSlotCnt(uint32_t R, uint32_t epr)
+{
+    uint32_t slots = epr;
+    if (R > 1 && slots < R - 1) {
+        slots = R - 1;
+    }
+    return slots;
+}
+
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
                                                      int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken)
@@ -83,7 +93,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     
     /* Prefill expert-balance plan tables + weight prefetch slots */
     // remain infos and migrate In infos of current rank experts
-    size_t planListCap = static_cast<size_t>(2 * expertPerRank);
+    size_t planListCap = static_cast<size_t>(expertPerRank) + DfcBalanceSlotCnt(EP, expertPerRank);
 
     //// plan table size
     // 4-num tuple. (1)expertId (2)rowBase:expert gmm output write to local offset
@@ -100,7 +110,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
     // 32B block, and the 512B-rounded slot is unchanged either way
     size_t planMetaSize = ceilUp(8 * sizeof(int32_t), 512);
-    size_t slotsU = balanceToken > 0 ? static_cast<size_t>(expertPerRank) : 0;  // slot count
+    size_t slotsU = balanceToken > 0 ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0;  // slot count
     size_t slotW1Size = ceilUp(slotsU * K * N, 512);                        // w1 weights size
     size_t slotS1Size = ceilUp(slotsU * N * (((K + 255) / 256) * 8), 512);  // w1 scale slot size
     size_t slotW2Size = ceilUp(slotsU * (N / 2) * K, 512);  // w2 weights size
@@ -790,9 +800,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
     int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const
 {
-    int64_t balance_tk = EnvHelper::DfcBalanceToken();
+    int64_t balance_tk = EnvHelper::EffectiveDfcBalanceToken(scenario_mode);
     TORCH_CHECK(balance_tk >= 0, "unexpected token=", balance_tk);
-    TORCH_CHECK(!(balance_tk != 0 && scenario_mode != 0), "balance is prefill-only, got scenario_mode=", scenario_mode);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
 
