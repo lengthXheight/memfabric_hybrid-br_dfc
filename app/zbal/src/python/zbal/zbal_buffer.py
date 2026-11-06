@@ -708,7 +708,7 @@ class Buffer:
             num_experts: int,
             quant_mode: int = 1,
             mode: str = "prefill",
-    ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
 
@@ -741,8 +741,9 @@ class Buffer:
         Returns:
             output: combined output tokens, shape [bs, h], same dtype as x.
             expert_token_nums: token count per local expert, shape [num_experts // group_size], dtype int32.
-            workspace: raw op workspace, appended when prefill expert balance runs
-                (default tk=256; ZBAL_DFC_BALANCE_TOKEN=0 disables) for plan-table parsing.
+
+        The op workspace stays internal; its size is printed to the log by the op
+        (one line per distinct size) for slice budgeting.
         """
         topk_idx = topk_idx.int()
 
@@ -776,7 +777,7 @@ class Buffer:
         if scenario_mode == 1 and scale1.dtype == torch.int8 and weight1.dtype == torch.uint8:
             raise ValueError("dispatch_ffn_combine: decode mode with fp8 weights is not available until P1")
 
-        output, expert_token_nums, workspace = self.runtime.dispatch_ffn_combine(
+        output, expert_token_nums = self.runtime.dispatch_ffn_combine(
             x,
             topk_idx,
             weight1,
@@ -789,7 +790,4 @@ class Buffer:
             quant_mode,
             scenario_mode,
         )
-
-        if effective_balance_token(mode) > 0:
-            return output, expert_token_nums, workspace
         return output, expert_token_nums

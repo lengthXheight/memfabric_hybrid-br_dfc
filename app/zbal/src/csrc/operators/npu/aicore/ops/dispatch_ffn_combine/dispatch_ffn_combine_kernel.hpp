@@ -978,8 +978,8 @@ private:
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
         uint16_t syncgmmIdx = 0;
-        // warm L2 with the leading groups' B1 weights. 
-        // Only for the shared-weight layout(listLen == 1) without expert balance; 
+        // warm L2 with the leading groups' B1 weights.
+        // Only for the shared-weight layout(listLen == 1) without expert balance;
         const bool b1PrefetchOn = (params.listLen == 1) && !BalanceEnabled(params);
         if constexpr (DFC_B_PREFETCH_GROUP_CNT > 0) {
             if (b1PrefetchOn) {
@@ -2444,17 +2444,18 @@ private:
         // writes before any subblock publishes its done flag.
         AscendC::SyncAll<true>();
 
-        // let combine data reach the receiver before flag is published
-        {
+        // let combine data reach the receiver before flag is published: one core
+        // per subblock reads one line back from every receiver. 
+        if (get_block_idx() == 0) {
             constexpr uint32_t kProbeSlot = 192 * 1024 - 32;
+            AscendC::LocalTensor<int32_t> probeUb(AscendC::TPosition::VECIN, kProbeSlot, 8);
             for (int32_t r = 0; r < params.EP; ++r) {
-                AscendC::LocalTensor<int32_t> probeUb(AscendC::TPosition::VECIN, kProbeSlot, 8);
                 AscendC::GlobalTensor<int32_t> peerGm;
                 peerGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(remoteCombineGva_[r]));
                 AscendC::DataCopy(probeUb, peerGm, 8);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
             }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
         }
 
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;

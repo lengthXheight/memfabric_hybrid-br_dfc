@@ -24,6 +24,11 @@ PHASES = [
     "DFC_SWIGLU",
     "DFC_COMBINE",
     "DFC_COMBINE_DONE",
+    # AIC-side lanes: they overlap the AIV stages above, so they are reported
+    # separately and never folded into the AIV subtotals.
+    "DFC_GMM1_WAIT",
+    "DFC_GMM1_RUN",
+    "DFC_GMM2_RUN",
 ]
 
 
@@ -133,6 +138,8 @@ def main():
                        phase_vals.get("DFC_COMBINE_DONE", 0)
                 data = phase_vals.get("DFC_DISPATCH", 0) + \
                        phase_vals.get("DFC_COMBINE", 0)
+                gmm = phase_vals.get("DFC_GMM1_RUN", 0) + \
+                      phase_vals.get("DFC_GMM2_RUN", 0)
                 total_ref = args.ref_times[i]
                 other = total_ref - calc - sync - data
 
@@ -142,6 +149,10 @@ def main():
                 print(f"  {'Data movement (dispatch+combine):':<30s} {data:8.2f} us  ({data/total_ref*100:5.1f}%)")
                 print(f"  {'Other / gap:':<30s} {other:8.2f} us  ({other/total_ref*100:5.1f}%)")
                 print(f"  {'TOTAL (from --ref-time):':<30s} {total_ref:8.2f} us")
+                if gmm:
+                    print(f"  {'AIC GMM1+GMM2 (overlaps above):':<30s} {gmm:8.2f} us  "
+                          f"({gmm/total_ref*100:5.1f}%)  "
+                          f"wait={phase_vals.get('DFC_GMM1_WAIT', 0):.2f} us")
 
 
 if __name__ == "__main__":

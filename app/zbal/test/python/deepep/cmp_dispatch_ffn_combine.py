@@ -69,22 +69,6 @@ def _phase(rank, name, t0):
         print(f"PHASE rank={rank} {name}={time.time() - t0:.2f}s", file=sys.stdout, flush=True)
 
 
-def _has_plan(out):
-    """The public API appends the raw workspace only when prefill balance runs, so the
-    tuple arity itself says whether a plan exists (2-tuple = identity arm)."""
-    return isinstance(out, tuple) and len(out) == 3
-
-
-def _slot_cnt(ep, epr):
-    """Prefetch slot budget S, mirroring BalanceSlotCnt: max(epr, ep-1), uncapped so a
-    shape whose real budget does not fit fails at the UB/workspace gate. Must match the
-    device/host/adaptor copies."""
-    slots = epr
-    if ep > 1 and slots < ep - 1:
-        slots = ep - 1
-    return slots
-
-
 def install_hang_watchdog():
     try:
         timeout = int(os.environ.get("ZBAL_CMP_HANG_TIMEOUT", "0"))
@@ -538,188 +522,6 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     return out
 
 
-def _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out):
-    """Byte offsets of the balance plan tables inside the DFC workspace, mirroring
-    the device WorkspaceInfo walk (dispatch_ffn_combine_kernel.hpp). Kept in step
-    with that walk by hand: the layout has no shared header the harness can read.
-    regions lists every section's byte span so any workspace word can be
-    attributed to the section that owns it."""
-    def al(x):
-        return (int(x) + 511) // 512 * 512
-
-    k2, n2 = ffn // 2, h
-    e = ep * epr
-    moe_src_rows = max(bs * tk, max_out)
-    mx_row = ((h + 31) // 32 + 31) & ~31
-    permuted_stride = (k2 + 511) & ~511
-    x2_row = ((k2 + 31) // 32 + 31) & ~31
-    slots = _slot_cnt(ep, epr)
-    list_cap = epr + slots
-    sizes = [
-        ("expandedRowIdx", ((bs + 255) // 256 * 256) * tk * 4),
-        ("cumsumMM", ep * ep * epr * 4),
-        ("tokenPerExpert", ep * max(((e + 127) // 128) * 128, 1) * 4),
-        ("perTokenScale1", max_out * 4),
-        ("perTokenScale2", max_out * 4),
-        ("C", max_out * ffn * 2),
-        ("C2", max_out * n2 * 2),
-        ("A", max_out * h),
-        ("permutedToken", max_out * permuted_stride),
-        ("xScale2", max_out * x2_row),
-        ("eprCumsum", ep * epr * 4),
-        ("softFlagBase", (ep + 1) * 4 * 16),
-        ("moeExpandedX", moe_src_rows * (h + 512)),
-        ("moeXScale8", moe_src_rows * mx_row),
-        ("moePerTokenScale", moe_src_rows * 4),
-        ("combineOutput", max_out * n2 * 2),
-        ("planList", list_cap * 4 * 4),
-        ("planCum", list_cap * 4),
-        ("planCnt", list_cap * ep * 4),
-        ("planOff", list_cap * ep * 4),
-        ("planKeep", epr * 4),
-        ("planMeta", 8 * 4),
-        ("slotW1", slots * h * ffn),
-        ("slotS1", slots * ffn * ((h + 255) // 256 * 8)),
-        ("slotW2", slots * (ffn // 2) * h),
-        ("slotS2", slots * h * (((ffn // 2 + 31) // 32 + 7) // 8 * 8)),
-    ]
-    regions = []
-    off = 0
-    for name, sz in sizes:
-        regions.append((name, off, off + al(sz)))
-        off += al(sz)
-    named = {name: start for name, start, _ in regions}
-    return {
-        "list": named["planList"], "cum": named["planCum"], "cnt": named["planCnt"],
-        "off": named["planOff"], "keep": named["planKeep"], "meta": named["planMeta"],
-        "list_cap": list_cap, "tables_end": al(8 * 4) + named["planMeta"],
-        "cumsumMM": named["cumsumMM"], "tokenPerExpert": named["tokenPerExpert"],
-        "regions": regions,
-    }
-
-
-def count_origin_dump(rank, workspace, got, o, ep, epr, bad):
-    """Dump the cumsumMM last-rank block (the bytes the kernel's expert_token_nums
-    copy reads) on every rank; on a mismatch, additionally dump the whole written
-    cumsum table, the count-matrix context, and locate the wrong value 3-gram
-    inside the workspace - the owning section names the writer and the word
-    context pins its stride."""
-    ws = workspace.view(torch.int32)
-
-    def region_of(byte_off):
-        for name, s, b in o["regions"]:
-            if s <= byte_off < b:
-                return f"{name}+{byte_off - s}"
-        return f"past-end+{byte_off - o['regions'][-1][2]}"
-
-    cum_w = o["cumsumMM"] // 4
-    window = ws[cum_w + (ep - 1) * epr: cum_w + (ep - 1) * epr + epr].cpu().tolist()
-    print(f"CNTORIGIN rank={rank} cumsum_window={window}", file=sys.stdout, flush=True)
-    if not bad:
-        return
-    table = ws[cum_w: cum_w + ep * epr].cpu().tolist()
-    for r in range(ep):
-        print(f"CNTORIGIN rank={rank} cumsum_row{r}={table[r * epr:(r + 1) * epr]}", file=sys.stdout, flush=True)
-    tpe_w = o["tokenPerExpert"] // 4
-    npc = ((ep * epr + 127) // 128) * 128
-    src0_tail = ws[tpe_w + npc - 2 * epr: tpe_w + npc].cpu().tolist()
-    print(f"CNTORIGIN rank={rank} tpe_src0_tail={src0_tail}", file=sys.stdout, flush=True)
-    own = rank * epr
-    own_ctx = ws[tpe_w + own - 8: tpe_w + own + epr + 8].cpu().tolist()
-    print(f"CNTORIGIN rank={rank} tpe_own_ctx={own_ctx}", file=sys.stdout, flush=True)
-    needle = [int(v) for v in got[:3]]
-    if len(needle) < 3 or needle[0] == needle[1] == needle[2]:
-        return
-    hits = ((ws[:-2] == needle[0]) & (ws[1:-1] == needle[1]) & (ws[2:] == needle[2])
-            ).nonzero().flatten()[:6].cpu().tolist()
-    for hw in hits:
-        ctx = ws[max(0, hw - 2): hw + 10].cpu().tolist()
-        print(f"CNTORIGIN rank={rank} hit_word={hw} region={region_of(hw * 4)} ctx={ctx}",
-              file=sys.stdout, flush=True)
-
-
-def plan_table_dump(rank, workspace, bs, h, ffn, ep, epr, tk, max_out):
-    """Dump + self-check the plan tables the device wrote into the workspace.
-
-    A run-level all-or-nothing failure points at the plan content itself, and the
-    device has no printf here, so read the tables back from the returned workspace
-    tensor and verify: magic, row total vs geometry, per-entry segment sums, slot
-    ids in range and distinct, expert ids distinct."""
-    o = _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out)
-    slots = _slot_cnt(ep, epr)
-    ws = workspace.view(torch.int32)
-    base = o["list"] // 4
-    meta = ws[o["meta"] // 4: o["meta"] // 4 + 8].tolist()
-    keep = ws[o["keep"] // 4: o["keep"] // 4 + epr].tolist()
-    kmax = max(o["list_cap"], 1)
-    ent = ws[base: base + kmax * 4].reshape(kmax, 4).tolist()
-    src = ws[o["cnt"] // 4: o["cnt"] // 4 + kmax * ep].reshape(kmax, ep).tolist()
-    soff = ws[o["off"] // 4: o["off"] // 4 + kmax * ep].reshape(kmax, ep).tolist()
-    magic, list_len = meta[0], meta[1]
-    print(f"PLANDUMP rank={rank} magic={magic} listLen={list_len} maxOut={max_out} epr={epr} "
-          f"slots={slots} overflow={meta[2]} keep=[{', '.join(str(x) for x in keep[:8])}...]",
-          file=sys.stdout, flush=True)
-    if list_len < 1 or list_len > kmax:
-        print(f"PLANDUMP rank={rank} BAD_LISTLEN {list_len}", file=sys.stdout, flush=True)
-        return
-    total = 0
-    eids, slot_ids = [], []
-    bad_seg = 0
-    for g in range(list_len):
-        eid_g, row_base, rows, slot = ent[g]
-        total += rows
-        eids.append(eid_g)
-        if slot >= 0:
-            slot_ids.append(slot)
-        if sum(x for x in src[g] if x > 0) != rows:
-            bad_seg += 1
-        print(f"PLANENT rank={rank} g={g} eid={eid_g} rowBase={row_base} rows={rows} slot={slot} "
-              f"src=[{', '.join(str(x) for x in src[g])}] off=[{', '.join(str(x) for x in soff[g])}]",
-              file=sys.stdout, flush=True)
-    slot_ok = len(slot_ids) == len(set(slot_ids)) and all(0 <= s < slots for s in slot_ids)
-    cover_ok = sum(keep) <= total
-    # foreign/slots = slot-budget headroom; at the ceiling the routing starved senders.
-    print(f"PLANCHK rank={rank} total={total} maxOut={max_out} fits={int(total <= max_out)} "
-          f"distinct_eids={int(len(eids) == len(set(eids)))} seg_ok={int(bad_seg == 0)} "
-          f"slot_ok={int(slot_ok)} foreign={len(slot_ids)}/{slots} keep_sum={sum(keep)}",
-          file=sys.stdout, flush=True)
-
-
-def plan_overflow_check(rank, workspace, bs, h, ffn, ep, epr, tk, max_out):
-    """Fail-fast gate on the balance plan's overflow flag (planMeta[2]).
-
-    A set flag means the plan still could not be drained inside maxOutputSize
-    (the slot dimension is no longer a possible cause): GMM1 clamps the plan tail
-    while the pull and the combine still walk it, so rows are silently lost. Fail
-    the run instead of handing back a corrupted number. A magic mismatch means no
-    plan was written this launch (balance off, identity arm, or regime-gated skip)
-    and is not a failure."""
-    o = _plan_dump_offsets(bs, h, ffn, ep, epr, tk, max_out)
-    meta = workspace.view(torch.int32)[o["meta"] // 4:o["meta"] // 4 + 8].tolist()
-    if meta[0] != 0x5A42414C:
-        return
-    if meta[2] != 0:
-        print(f"PLANOVERFLOW rank={rank} overflow={meta[2]} listLen={meta[1]} maxOut={max_out}",
-              file=sys.stdout, flush=True)
-        raise RuntimeError(f"rank {rank}: balance plan overflow={meta[2]}, plan does not fit "
-                           f"maxOutputSize={max_out} - refusing a silently truncated plan")
-
-
-def kernel_max_output(bs, tk, ep, epr, max_out):
-    """The maxOutputSize the adaptor actually hands the kernel on the balance
-    path: W(TK) plus the expert-granularity leftover (mirrors BalanceBudgetW in
-    policy/prefill_planner.hpp). The balance path runs for every shape, so only
-    an unset balanceToken keeps the caller's value."""
-    if BALANCE_TK <= 0:
-        return max_out
-    cap = bs * tk
-    min_tk_cap = min(BALANCE_TK, cap)
-    tail = cap + (ep - 1) * min_tk_cap
-    expert_branch = min(epr * BALANCE_TK, ep * cap)
-    tail_plus_expert = cap + (ep - 1 + epr) * min_tk_cap
-    return max(tail, expert_branch, tail_plus_expert)
-
-
 def precision_report(rank, out, ref, rtol, eid=None, nle=0):
     """Compare against the fp32 reference with a noise model that matches the
     kernel: INT8 per-token quantization error is an absolute noise scaled by
@@ -872,7 +674,7 @@ def dead_pair_attribution(rank, out_t, ref, contribs, eid, rtol):
           f"dead_first={[(t, e) for t, e in dead_pairs[:12]]}", file=sys.stdout, flush=True)
 
 
-def precision_counts_check(rank, got, eid, ne, num_ranks, workspace=None, dump_offs=None):
+def precision_counts_check(rank, got, eid, ne, num_ranks):
     """Ground-truth check of expert_token_nums: bincount of ALL ranks' eid.
 
     Routing counts are exactly computable — each (token, k) pair contributes
@@ -899,8 +701,6 @@ def precision_counts_check(rank, got, eid, ne, num_ranks, workspace=None, dump_o
     if bad:
         idx = diff.nonzero().flatten()[:8].tolist()
         detail = " first_bad=" + str([(i, int(got[i]), int(expected[i])) for i in idx])
-    if workspace is not None and dump_offs is not None:
-        count_origin_dump(rank, workspace, got.tolist(), dump_offs, num_ranks, nle, bad > 0)
     print(f"COUNTS rank={rank} {'OK' if bad == 0 else 'MISMATCH'} bad={bad}/{expected.numel()}{detail}",
           file=sys.stdout, flush=True)
     if os.environ.get("ZBAL_CMP_PLANDUMP") is not None:
@@ -1005,6 +805,27 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
 # chain: payloadA=256, y1_gate=448, silu(448)=448, y1_up=2, y2=896 (exact
 # requant), gmC2=50176 (fp16-exact), out unit 12544 (bf16-exact up to 8
 # hits/token); the SwiGLU product keeps one 7-factor (A payload is 2^k).
+#
+# Extensions (--exact-family, each stays on the proven lattice):
+#   mixed - per-token amp {AMP, 0} (t%3: zero rows probe the dispatch-quant
+#     zero-amax path), per-slot esc {0.25, 0.5, 1.0} (combine weight indexing
+#     with varying magnitudes), w2 diagonal +/-DIAG by column parity (negative
+#     w2 payload / fp16 gmC2 / bf16 combine sums; silu itself must stay on the
+#     saturated positive branch - it is not odd, a negative x breaks the table).
+#   sat (fp8 only) - second one-hot at AMP/2 in the same MX block as the
+#     primary (primary moved to slot 1, secondary at the block's slot 0), so
+#     dispatch quant picks the block amax from one element while the other
+#     lands strictly below format max. The secondary columns are gate-dead in
+#     w1 (else y1_gate=(A+A/2)*GATE leaves the lattice); the 2:1 power ratio
+#     keeps every requant exact under both per-block and per-token scale
+#     conventions. int8 rejects sat: its per-token 127 scale makes a
+#     half-amplitude payload inexact.
+# Routing: --perf-routing feeds the same deterministic skew generators as the
+# perf arms (CPU-generated, seeded by pattern+rank, so any rank can regenerate
+# every rank's picks bit-identically for the counts expectation and the tight
+# maxOutputSize); default stays the certified round-robin. Expert counts are
+# bincount-derived, so no bs*topk%E divisibility is needed (g2%nle is geometry
+# of the position encoding and stays).
 # ---------------------------------------------------------------------------
 
 def _exact_params():
@@ -1013,25 +834,53 @@ def _exact_params():
     return dict(gate=224.0, amp=2.0, diag=56.0, unit=50176.0)
 
 
-def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk):
-    """Special-tensor inputs and logical weights for the closed-form check."""
+def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
+    """Special-tensor inputs and logical weights for the closed-form check.
+    Returns (par, cols, eid, esc, x, w1, w2, amp) where amp[t] scales token t's
+    contribution (1 everywhere outside the mixed family)."""
     nle, g2 = ne // num_ranks, ffn // 2
     par = _exact_params()
     cols = (1 + torch.arange(bs) * num_ranks + rank) % (h - 2)
-    cols = cols.to(torch.int64).to("npu")
+    cols = cols.to(torch.int64)
+    if family == "sat":
+        # Primary at slot 1 of block t%nblk, secondary at the same block's
+        # slot 0: same MX block, two magnitudes (see the family notes above).
+        cols = (32 * (torch.arange(bs) % (h // 32)) + 1).to(torch.int64)
     eid = ((torch.arange(bs * tk) + rank * nle) % ne).reshape(bs, tk).to(torch.int32).to("npu")
     esc = torch.full((bs, tk), 0.25, dtype=torch.float32, device="npu")
-    x = torch.zeros((bs, h), dtype=X_DTYPE, device="npu")
-    x[torch.arange(bs, device="npu"), cols] = par["amp"]
+    amp = torch.ones(bs, dtype=torch.float32)
+    if family == "mixed":
+        amp = torch.where(torch.arange(bs) % 3 == 2, torch.zeros(bs), torch.ones(bs))
+        esc = (0.25 * 2.0 ** (torch.arange(tk, device="npu") % 3)).repeat(bs, 1)
+    # The hot-column write must be dtype-uniform: aclnnIndexPutImpl rejects a
+    # tensor value whose dtype differs from self on both SoCs' op-plugin builds
+    # (A5 EZ1001, A3 ERR01002), so cast to X_DTYPE before the write. Under the
+    # ambient npu device context every factory here lands on the device; without
+    # it the same code builds on CPU and the trailing .to("npu") moves it once.
+    # Values {AMP, AMP/2, 0} are exact in bf16/fp16, so base stays bit-identical.
+    x = torch.zeros((bs, h), dtype=X_DTYPE)
+    rows = torch.arange(bs)
+    x[rows, cols] = (par["amp"] * amp).to(X_DTYPE)
+    if family == "sat":
+        x[rows, cols - 1] = par["amp"] / 2
+    x = x.to("npu")
+    cols = cols.to("npu")
+    amp = amp.to("npu")
     w1 = torch.zeros((nle, h, ffn), dtype=torch.float32, device="npu")
     w1[:, :, :g2] = par["gate"]
+    if family == "sat":
+        w1[:, torch.arange(0, h, 32, device="npu"), :g2] = 0.0
     pp = torch.arange(h, device="npu").unsqueeze(0).expand(nle, h)
     gg = torch.arange(nle, device="npu").view(nle, 1).expand(nle, h)
     w1[gg, pp, g2 + (pp * nle + gg) % g2] = 1.0
     w2 = torch.zeros((nle, g2, h), dtype=torch.float32, device="npu")
     d = torch.arange(g2, device="npu")
     w2[:, d, d] = par["diag"]
-    return par, cols, eid, esc, x, w1, w2
+    if family == "mixed":
+        # Elementwise sign flip: a tensor-valued diagonal assignment would route
+        # through aclnnIndexPutImpl again (see the x construction note).
+        w2 = w2 * torch.where(d % 2 == 0, 1.0, -1.0)
+    return par, cols, eid, esc, x, w1, w2, amp
 
 
 def _exact_pack(w1, w2, nle, h, ffn):
@@ -1050,25 +899,57 @@ def _exact_pack(w1, w2, nle, h, ffn):
     return w1p, s1, w2p, s2
 
 
-def _exact_expected(par, eid, cols, bs, h, ffn, nle):
-    """Closed-form expected output, from the construction formulas alone."""
+def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, cols2=None):
+    """Closed-form expected output, from the construction formulas alone.
+    Per pick (t, s) the contribution is esc[t,s] * amp[t] * unit, at column
+    enc(p_t, gl) (sign-flipped by column parity when col_sign); cols2 adds the
+    sat family's secondary hot at AMP/2. Base-family values stay bit-identical
+    to the constant-weight form (esc=0.25 and amp=1 multiply by exact ones)."""
     g2 = ffn // 2
     gl = eid.to(torch.int64) % nle
+    wt = (0.25 * par["unit"]) * (esc / 0.25) * amp.unsqueeze(1)
     qq = (cols.unsqueeze(1) * nle + gl) % g2
+    if col_sign:
+        wt = wt * torch.where(qq % 2 == 0, 1.0, -1.0)
+    pairs = [(qq, wt)]
+    if cols2 is not None:
+        qq2 = (cols2.unsqueeze(1) * nle + gl) % g2
+        wt2 = (0.25 * par["unit"] * 0.5) * (esc / 0.25) * amp.unsqueeze(1)
+        if col_sign:
+            wt2 = wt2 * torch.where(qq2 % 2 == 0, 1.0, -1.0)
+        pairs.append((qq2, wt2))
     exp = torch.zeros((bs, h), dtype=torch.float32, device="npu")
-    flat = (torch.arange(bs, device="npu").unsqueeze(1) * h + qq).flatten()
-    src = torch.full((flat.numel(),), 0.25 * par["unit"], dtype=torch.float32, device="npu")
-    exp.view(-1).index_add_(0, flat, src)
+    for q_, w_ in pairs:
+        flat = (torch.arange(bs, device="npu").unsqueeze(1) * h + q_).flatten()
+        exp.view(-1).index_add_(0, flat, w_.flatten())
     return exp.to(X_DTYPE)
 
 
-def _exact_expected_counts(rank, bs, tk, ne, nle, num_ranks):
-    """expert_token_nums for this rank's local experts from the routing
-    formula across ALL ranks (deterministic - no communication needed)."""
-    counts = torch.zeros(ne, dtype=torch.int64)
+def _exact_routing(pattern, rank, bs, tk, ne, nle, out_device="npu"):
+    """Deterministic routing for the exact check. None = the certified
+    round-robin; otherwise the named skew generator shared with the perf arms
+    (fixed pattern+rank seeds, generated on CPU regardless of out_device, so
+    the counts expectation and the tight maxOutputSize regenerated on any
+    device are bit-identical to what the run dispatched)."""
+    if pattern is None:
+        flat = (torch.arange(bs * tk) + rank * nle) % ne
+        return flat.reshape(bs, tk).to(torch.int32).to(out_device)
+    return _balance_routing(pattern, rank, bs, tk, ne, nle, out_device=out_device)
+
+
+def _exact_expected_counts(bs, tk, ne, nle, num_ranks, pattern=None):
+    """Per-expert pick counts across ALL ranks (deterministic - no
+    communication needed). Full [ne] vector; callers slice their local block
+    and derive the tight per-rank receive budget from the block sums."""
+    # device="cpu" is load-bearing: the rank body runs under an ambient npu
+    # device context that forces no-device factories onto NPU, and the routing
+    # input below is CPU - the += would raise a device mismatch (ERR01002).
+    counts = torch.zeros(ne, dtype=torch.int64, device="cpu")
     for r in range(num_ranks):
-        counts += torch.bincount((torch.arange(bs * tk) + r * nle) % ne, minlength=ne)
-    return counts[rank * nle:(rank + 1) * nle]
+        counts += torch.bincount(
+            _exact_routing(pattern, r, bs, tk, ne, nle, out_device="cpu")
+            .flatten().to(torch.int64), minlength=ne)
+    return counts
 
 
 def _exact_report_bad(rank, got, exp, cols, nle, g2, limit=4):
@@ -1094,8 +975,19 @@ def run_exact_check(rank, num_ranks, args, group):
     exit code (unlike --check-precision, which only prints PASS/FAIL)."""
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     nle, g2 = ne // num_ranks, ffn // 2
-    assert g2 % nle == 0 and bs * tk % ne == 0, "exact check needs g2%nle==0 and bs*topk%E==0"
-    par, cols, eid, esc, x, w1, w2 = _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk)
+    # g2%nle is the position-encoding geometry; expert counts are bincount-
+    # derived, so no bs*topk%E divisibility is required.
+    assert g2 % nle == 0, "exact check needs g2%nle==0"
+    pattern = args.perf_routing
+    par, cols, eid, esc, x, w1, w2, amp = _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk,
+                                                          args.exact_family)
+    if pattern is not None:
+        # Same generators (and seeds) as the perf arms, so exact and precision
+        # arms of one config see byte-identical routing.
+        eid = _exact_routing(pattern, rank, bs, tk, ne, nle)
+        print(f"ROUTEHASH ctx=exact pat={pattern} rank={rank} bytesum={hash_tensor(eid)} "
+              f"elemsum={int(eid.to(torch.int64).sum().item())}", file=sys.stdout, flush=True)
+        _routing_stat_line(f"exact-{pattern}", rank, eid, ne)
     if W1_FP8_FMT is not None and not torch.equal(mx_quant_along(x, W1_FP8_FMT, axis=1)[2], x):
         raise AssertionError("exact x value table is not MX-quantization-invariant; construction bug")
     w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn)
@@ -1104,10 +996,16 @@ def run_exact_check(rank, num_ranks, args, group):
     # test tensors, so the 4.2 GiB they hold decides whether the launch fits.
     del w1, w2
     torch.npu.empty_cache()
+    full_counts = _exact_expected_counts(bs, tk, ne, nle, num_ranks, pattern)
     # Worst case is bs*tk*EP rows (~53 GiB at t=16384, unallocatable in the
-    # exchange slice); the exact check's uniform routing only fills bs*tk, so
-    # ZBAL_EXACT_MAXOUT can shrink the reservation for memory-bound rows.
+    # exchange slice); the run's actual routing fills at most `tight`, so
+    # ZBAL_EXACT_MAXOUT can shrink the reservation for memory-bound rows
+    # (uniform fills bs*tk exactly; the default stays the absolute worst case
+    # so certified arms keep their reservation).
+    tight = int(full_counts.view(num_ranks, nle).sum(dim=1).max().item())
     maxout = int(os.environ.get("ZBAL_EXACT_MAXOUT", str(bs * tk * num_ranks)))
+    print(f"EXACTMAXOUT rank={rank} default={bs * tk * num_ranks} tight={tight} using={maxout}",
+          file=sys.stdout, flush=True)
     from zbal import Buffer
     buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
 
@@ -1130,12 +1028,16 @@ def run_exact_check(rank, num_ranks, args, group):
     out = fn()
     torch.npu.synchronize()
     got, tok_nums = out[0].contiguous(), out[1].to(torch.int64)
-    exp = _exact_expected(par, eid, cols, bs, h, ffn, nle)
+    exp = _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle,
+                          col_sign=(args.exact_family == "mixed"),
+                          cols2=(cols - 1 if args.exact_family == "sat" else None))
     bad = int((got != exp).sum())
-    exp_counts = _exact_expected_counts(rank, bs, tk, ne, nle, num_ranks)
+    exp_counts = full_counts[rank * nle:(rank + 1) * nle]
     counts_bad = int((tok_nums != exp_counts.to(tok_nums.device)).sum())
     flavor = ((W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
-              + (f"+bal{BALANCE_TK}" if BALANCE_TK > 0 else ""))
+              + (f"+bal{BALANCE_TK}" if BALANCE_TK > 0 else "")
+              + (f"+{args.exact_family}" if args.exact_family != "base" else "")
+              + (f"+{pattern}" if pattern is not None else ""))
     xdtype = "fp16" if X_DTYPE == torch.float16 else "bf16"
     verdict = "PASS" if bad == 0 and counts_bad == 0 else "FAIL"
     print(f"EXACT backend=zbal-dfc mode={MODE} flavor={flavor} x={xdtype} rank={rank} {verdict} bad={bad}/{exp.numel()} "
@@ -1621,19 +1523,6 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         _t0 = time.time()
         precision_report(rank, out_t, ref, args.precision_rtol, eid=eid, nle=ne // num_ranks)
         _phase(rank, "report", _t0)
-        if _has_plan(out):
-            # Unconditional overflow gate: no env gate, so every check-precision
-            # run fails loudly on a plan that does not fit maxOutputSize instead
-            # of reporting the truncated-plan corruption as bad rows.
-            plan_overflow_check(rank, out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
-                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out))
-        if os.environ.get("ZBAL_CMP_PLANDUMP") is not None and _has_plan(out):
-            try:
-                # Slot ids are bounded by the planner's slot budget S.
-                plan_table_dump(rank, out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
-                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out))
-            except Exception as exc:  # never let a diagnostic break the precision verdict
-                print(f"PLANDUMP rank={rank} EXC {type(exc).__name__}: {exc}", file=sys.stdout, flush=True)
         if os.environ.get("ZBAL_CMP_PAIRS") is not None and contribs is not None:
             # Split the reference into "own-expert contributions only" vs the rest.
             # If a failing rank matches the own-only sum, the remote ranks' combine
@@ -1659,13 +1548,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         try:
             if W1_FP8_FMT is not None:
                 dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
-            if _has_plan(out):
-                precision_counts_check(rank, out[1], eid, ne, num_ranks,
-                                       workspace=out[2],
-                                       dump_offs=_plan_dump_offsets(bs, args.hidden, args.ffn_dim, num_ranks,
-                                                                    ne // num_ranks, tk,
-                                                                    kernel_max_output(bs, tk, num_ranks,
-                                                                                      ne // num_ranks, max_out)))
+            precision_counts_check(rank, out[1], eid, ne, num_ranks)
         except Exception as exc:  # diagnostics must never crash an already-printed verdict
             print(f"POSTDIAG_SKIP rank={rank} {type(exc).__name__}: {_one_line(exc)}",
                   file=sys.stdout, flush=True)
@@ -1673,28 +1556,6 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         return
 
     logging.info(f"[rank {rank}] Benchmarking {backend_name}...")
-    if os.environ.get("ZBAL_CMP_PLANDUMP") is not None and not args.check_precision:
-        # Perf arms carry the plan dump too: one extra call, then the returned
-        # workspace is decoded and released before the timing loop.
-        dump_out = fn()
-        torch.npu.synchronize()
-        if _has_plan(dump_out):
-            try:
-                plan_table_dump(rank, dump_out[2], bs, args.hidden, args.ffn_dim, num_ranks, ne // num_ranks,
-                                tk, kernel_max_output(bs, tk, num_ranks, ne // num_ranks, max_out))
-            except Exception as exc:  # never let a diagnostic break the benchmark
-                print(f"PLANDUMP rank={rank} EXC {type(exc).__name__}: {exc}", file=sys.stdout, flush=True)
-            # Outside the try: an overflowing plan invalidates the perf number
-            # too, so the gate must not be swallowed by the diagnostic guard.
-            plan_overflow_check(rank, dump_out[2], bs, args.hidden, args.ffn_dim, num_ranks,
-                                ne // num_ranks, tk, kernel_max_output(bs, tk, num_ranks,
-                                                                      ne // num_ranks, max_out))
-        # The dumped workspace is one full row-geometry buffer; holding it across
-        # the timing loop keeps a second one alive and can exhaust the SMA pool
-        # at t8192 (measured: rank abort inside sma_malloc).
-        del dump_out
-        torch.npu.empty_cache()
-        dist.barrier()
     result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks)
 
     if args.single_backend:
@@ -1894,7 +1755,15 @@ if __name__ == "__main__":
     parser.add_argument("--check-exact", action="store_true",
                         help="skip perf run; special-tensor closed-form check at ZERO tolerance (complements "
                              "--check-precision: hand-predictable outputs, mismatch decodes to (expert, A-row); "
-                             "fails with a nonzero exit code, so it can gate CI/RC directly)")
+                             "fails with a nonzero exit code, so it can gate CI/RC directly). Honors --perf-routing "
+                             "(deterministic skew routing; counts/maxOutputSize derive from the same generators) "
+                             "and --exact-family")
+    parser.add_argument("--exact-family", choices=["base", "mixed", "sat"], default="base",
+                        help="--check-exact value-table family: base = the certified round-robin table; "
+                             "mixed = zero rows (dispatch-quant zero-amax path) + alternating-sign w2 diagonal "
+                             "(negative gmC2/combine half-axis) + per-slot {0.25,0.5,1} topk weights; "
+                             "sat = fp8-only second one-hot at amp/2 in the same MX block (block amax picked "
+                             "from a neighbor, payload strictly below format max)")
     parser.add_argument("--perf-routing", choices=["normal", "dispersed", "onesink"],
                         default=None,
                         help="override the perf-mode routing table; normal/dispersed are the two DSV4.1-"
@@ -1913,6 +1782,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.check_exact and args.check_precision:
         parser.error("--check-exact and --check-precision are separate modes; pick one")
+    if args.exact_family != "base" and not args.check_exact:
+        parser.error("--exact-family applies to --check-exact only")
+    if args.exact_family == "sat" and args.w1_fp8 is None:
+        parser.error("--exact-family sat needs --w1-fp8: the int8 per-token 127 scale makes a "
+                     "half-amplitude payload inexact")
     if BALANCE_TK > 0 and args.mode != "prefill":
         # Balance is prefill-only: the runtime ignores it on decode, so the harness
         # mirrors that instead of refusing to start.
