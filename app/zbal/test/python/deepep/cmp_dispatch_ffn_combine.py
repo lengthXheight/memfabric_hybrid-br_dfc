@@ -1205,7 +1205,11 @@ def run_deep_ep_staged(local_rank, num_local_ranks, args):
 
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     install_hang_watchdog()
-    _, _, group = init_dist(rank, num_ranks, "hccl")
+    # init_dist's first two args are the LOCAL rank/count: it sets the device from
+    # the first and derives the global rank from WORLD_SIZE/RANK, so passing the
+    # global rank here would call set_device(global) and fail on node 1 of a
+    # multi-node job (8 devices per node -> 107001 for ranks >= 8).
+    _, _, group = init_dist(local_rank, num_local_ranks, "hccl")
     x, eid, esc = _staged_inputs(rank, args, bs, h, ne, tk, num_ranks)
     w1q, w1s, w2q, w2s = _staged_weights(rank, args, bs, h, ne, tk, num_ranks)
     if CMP_DEBUG:

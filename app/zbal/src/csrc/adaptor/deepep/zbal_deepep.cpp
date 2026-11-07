@@ -39,6 +39,12 @@ static uint32_t DfcBalanceSlotCnt(uint32_t R, uint32_t epr)
     return slots;
 }
 
+// 32B window padding, lockstep with BalanceWindowInts in policy/prefill_planner.hpp.
+static inline size_t DfcBalanceWindowInts(size_t ints)
+{
+    return (ints + 7) & ~static_cast<size_t>(7);
+}
+
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
                                                      int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken)
@@ -117,21 +123,27 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t slotS2KB = ((N / 2 + 31) / 32 + 7) / 8 * 8;      // w2 scale bytes per row
     size_t slotS2Size = ceilUp(slotsU * K * slotS2KB, 512); // w2 scale slot size
 
+    // GM planner scratch (cnt/srcPrefix row store + alloc + allocMe)
+    size_t planGmScratchSize = 0;
+    if (balanceToken > 0) {
+        const size_t eU = static_cast<size_t>(EP) * expertPerRank;
+        planGmScratchSize = ceilUp(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU + 1) * sizeof(int32_t), 512) +
+                            ceilUp(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU) * sizeof(int32_t), 512) +
+                            ceilUp(eU * sizeof(int32_t), 512);
+    }
+
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
                           ptrPermutedTokenSize + xScale2Size + eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
-                          planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size;
+                          planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
+                          planGmScratchSize;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
         static_cast<size_t>(aicNum * 2) * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
 
-    // MOE scratch must NOT overlap with the coc region because the migrated zbal
-    // version places moe output buffers inside the coc workspace.  In the original
-    // HCCL version these outputs lived in the HCCL exchange window, so max() was
-    // safe.  Here we allocate initRouting scratch immediately after coc.
     return kDfcSystemNeedWorkspace + cocWorkspace + initRoutingWorkspace;
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED

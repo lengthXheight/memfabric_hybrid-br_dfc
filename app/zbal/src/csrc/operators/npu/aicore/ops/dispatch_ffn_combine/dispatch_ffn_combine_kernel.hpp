@@ -2221,12 +2221,14 @@ private:
         if constexpr (ScenarioPolicy::kExpertBalance) {
             if (params.balanceToken != 0 && coreIdx == 0) {
                 AscendC::LocalTensor<int32_t> planUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+                const BalancePlanScratch scratch{workspaceInfo.ptrPlanGmSrcPrefix, workspaceInfo.ptrPlanGmAlloc,
+                                                 workspaceInfo.ptrPlanGmAllocMe};
                 BalanceDecideAndWritePlan(
                     tokenPerExpert, planUb,
                     workspaceInfo.ptrPlanExpertList, workspaceInfo.ptrPlanListCumsum,
                     workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff,
-                    workspaceInfo.ptrPlanKeepRows, workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
-                    static_cast<uint32_t>(params.expertPerRank), params.rank,
+                    workspaceInfo.ptrPlanKeepRows, workspaceInfo.ptrPlanMeta, scratch,
+                    static_cast<uint32_t>(params.EP), static_cast<uint32_t>(params.expertPerRank), params.rank,
                     static_cast<uint32_t>(params.problemShape.m()), static_cast<uint32_t>(params.topK),
                     params.balanceToken, params.maxOutputSize);
             }
@@ -2633,6 +2635,11 @@ private:
         GM_ADDR ptrSlotW2;
         GM_ADDR ptrSlotS2;
 
+        // GM planner scratch (policy/prefill_planner.hpp BalancePlanScratch);
+        GM_ADDR ptrPlanGmSrcPrefix;
+        GM_ADDR ptrPlanGmAlloc;
+        GM_ADDR ptrPlanGmAllocMe;
+
         CATLASS_DEVICE
         WorkspaceInfo() {}
 
@@ -2830,6 +2837,30 @@ private:
                 const int64_t kb2 = (params.problemShape.n() / 2 + 31) / 32;
                 int64_t sz = slotCnt * params.problemShape.k() * ((kb2 + 7) / 8 * 8);
                 workspaceOffset += (sz + 511) & ~511;
+            }
+
+            // GM planner scratch (cnt/srcPrefix rows + alloc + allocMe): the
+            // plan's O(R*E) arrays always live here, rows/blocks padded to 32B;
+            {
+                const int64_t epr = params.expertPerRank;
+                const int64_t ep = static_cast<int64_t>(params.EP);
+                const int64_t e = ep * epr;
+                const bool balance = params.balanceToken != 0;
+                ptrPlanGmSrcPrefix = params.ptrWorkspace + workspaceOffset;
+                if (balance) {
+                    int64_t sz = ep * BalanceWindowInts(static_cast<uint32_t>(e) + 1) * sizeof(int32_t);
+                    workspaceOffset += (sz + 511) & ~511;
+                }
+                ptrPlanGmAlloc = params.ptrWorkspace + workspaceOffset;
+                if (balance) {
+                    int64_t sz = ep * BalanceWindowInts(static_cast<uint32_t>(e)) * sizeof(int32_t);
+                    workspaceOffset += (sz + 511) & ~511;
+                }
+                ptrPlanGmAllocMe = params.ptrWorkspace + workspaceOffset;
+                if (balance) {
+                    int64_t sz = e * sizeof(int32_t);
+                    workspaceOffset += (sz + 511) & ~511;
+                }
             }
         }
     };
