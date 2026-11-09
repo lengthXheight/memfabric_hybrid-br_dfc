@@ -111,8 +111,7 @@ void OfficialInt8TileLoop(OffI8Block &offBlock, GemmCoord problemShape, __gm__ i
         AscendC::SyncAll<true>();
         for (; *catchUpIdx <= static_cast<int32_t>(catchUpGroup); (*catchUpIdx)++) {
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
-                ZBAL_CATCHUP_ID_BASE(expertPerRank) +
-                (*catchUpIdx) / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                ZBAL_CATCHUP_ID_BASE + (*catchUpIdx) / CROSS_CORE_FLAG_MAX_SET_COUNT);
         }
     }
     startCoreIdx = (startCoreIdx + coreLoops) % coreNum;

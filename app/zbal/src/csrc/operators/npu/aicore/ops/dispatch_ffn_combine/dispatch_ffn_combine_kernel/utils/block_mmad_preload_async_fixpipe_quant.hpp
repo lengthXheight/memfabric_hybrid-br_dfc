@@ -333,8 +333,7 @@ public:
             // GMM2 combine catch-up: ids placed behind the dispatch and C2V
             // segments (see ZBAL_CATCHUP_ID_BASE in const_args.hpp).
             for (; syncGroupIdx <= target; syncGroupIdx++) {
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
-                    ZBAL_CATCHUP_ID_BASE(expertPerRank_) + syncGroupIdx / 15);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE + syncGroupIdx / 15);
             }
         }
     }

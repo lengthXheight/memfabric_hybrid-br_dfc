@@ -559,7 +559,7 @@ private:
             return;
         }
         for (; syncLoopIdx <= static_cast<int32_t>(targetGroup); syncLoopIdx++) {
-            int32_t flag_id = static_cast<int32_t>(ZBAL_CATCHUP_ID_BASE(params.expertPerRank)) +
+            int32_t flag_id = static_cast<int32_t>(ZBAL_CATCHUP_ID_BASE) +
                               syncLoopIdx / CROSS_CORE_FLAG_MAX_SET_COUNT;
             AscendC::CrossCoreWaitFlag<0x2>(flag_id);
         }
@@ -910,8 +910,7 @@ private:
             if (participated) {
                 for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
                     AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
-                        ZBAL_CATCHUP_ID_BASE(params.expertPerRank) +
-                        syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT);
+                        ZBAL_CATCHUP_ID_BASE + syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 }
             }
             preCurrentmSum += currentM;
@@ -1186,6 +1185,7 @@ private:
 
         uint32_t n2 = params.problemShape.k();
         uint32_t k2 = params.problemShape.n() / 2;
+
         // MX fp8: the SwiGLU requant emits fp8 payload rows (gmPermutedToken) +
         // per-32-block e8m0 rows (gmXScale2); B = w2 fp8 zN + e8m0 scale packed
         // k-tile outer per expert (same packing as the GEMM1 w1 scale).
@@ -1200,6 +1200,8 @@ private:
         // group loop, mirroring the 3510 official path's round cursor.
         int32_t syncGroupIdx2 = 0;
 
+        // any tile owned since the last release
+        bool segParticipated = false;
         AscendC::PipeBarrier<PIPE_ALL>();
 
         int64_t preCurrentmSum = 0;
@@ -1252,7 +1254,6 @@ private:
 
             // Determine the starting loopIdx of the current core under the current groupIdx
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-            const bool participated = startLoopIdx < coreLoops;
             // Loop through the matmul of each groupIdx
             if (groupsG2 > lastDequantExpertNum && groupIdx + 1 == groupsG2 - lastDequantExpertNum) {
                 Gmm2WaitSwiglu(params);
@@ -1329,17 +1330,23 @@ private:
                     }
                 }
             }
-            // Catch-up release is group-synchronous and round-ordered: a fast core's later-round set would
-            // release Combine2WaitGroup's round-g wait before a straggler's group-g fixpipe retired (stale C2 rows).
-            blockMmad.SynchronizeBlock();
-            AscendC::PipeBarrier<PIPE_FIX>();
-            AscendC::SyncAll<true>();
-            if (participated) {
-                for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
-                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
-                        ZBAL_CATCHUP_ID_BASE(params.expertPerRank) +
-                        syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT);
+
+            // Single-M-tile (decode) groups pay one SyncAll per expert for no
+            // pipelining gain; release them once per 0x2 flag-id segment instead.
+            segParticipated = segParticipated || (startLoopIdx < coreLoops);
+            const bool segmentEnd = ((groupIdx + 1) % CROSS_CORE_FLAG_MAX_SET_COUNT) == 0 || (groupIdx + 1 == groupsG2);
+            const bool releaseNow = currentM > L1TileShape::M || segmentEnd;
+            if (releaseNow) {
+                blockMmad.SynchronizeBlock();
+                AscendC::PipeBarrier<PIPE_FIX>();
+                AscendC::SyncAll<true>();
+                if (segParticipated) {
+                    for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
+                        const int32_t flagSeg = syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT;
+                        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE + flagSeg);
+                    }
                 }
+                segParticipated = false;
             }
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
