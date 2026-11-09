@@ -417,15 +417,23 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     uint32_t topK = static_cast<uint32_t>(expertIds->shape[1]);
     uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
 
-    // The per-group flag layout on tag 0x2 (dispatch ids 0..8, resident 9/10,
-    // notify 9..17, catch-up base 20) only holds expertPerRank <= 128; larger
-    // grids exhaust the 32 ids and cross-release the waits into a deadlock
-    // (e512-p2, epr=256).
-    if (expertPerRank > 128U) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: expertPerRank exceeds the supported maximum, expertPerRank="
-                       << expertPerRank << ", worldSize=" << epRankSize
-                       << ", expertNum=" << expertPerRank * epRankSize << ", maxSupported=128"
-                       << "\n");
+    const uint32_t totalExperts = expertPerRank * epRankSize;
+    if (epRankSize > DFC_MAX_EP || totalExperts * sizeof(int32_t) > DFC_STATE_CNT_GEN_OFFSET) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: EP/epr exceed, EP=" << epRankSize << ", epr=" << expertPerRank);
+        return -1;
+    }
+
+    const uint64_t stateNeed = DfcStateWindowNeed(epRankSize, totalExperts);
+    if (stateNeed > epGroupInfo.sizeForExchangeAddress) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: EP/E make meta exceed, EP=" << epRankSize << ",E=" << totalExperts);
+        return -1;
+    }
+
+    // ids 0..8 hold 135 dispatch sets (9/10 are the C2V/V2C handshake); overflow deadlocks the grid
+    const uint32_t planGroups = expertPerRank + BalanceSlotCnt(epRankSize, expertPerRank);
+    const uint32_t groups = balanceToken > 0 ? planGroups : expertPerRank;
+    if (groups + 1U > DFC_MAX_DISPATCH_SETS) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: groups make flags exceed, groups=" << groups);
         return -1;
     }
 

@@ -1368,8 +1368,8 @@ private:
         AscendC::DataCopy(flagGlobalBase, tmpBuffer1, (params.EP + 1) * FLAGSTRIDE);
     }
 
-    // Cross-rank sync: read token counts + GVA from local state window
-    // (pushed here by each rank's PublishMetaSlice).  Zero HCCS reads.
+    // Cross-rank sync: read the GVA slots pushed by each rank's PublishMetaSlice
+    // and pull each source's own counts row
     CATLASS_DEVICE
     void CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(Params const &params)
     {
@@ -1585,15 +1585,11 @@ private:
         }
     }
 
-    // Publish GVA+flag AND token counts to all ranks' state windows.
-    // GVA+flag at DFC_STATE_DISPATCH_GVA_OFFSET (32B slot per rank).
-    // Counts at DFC_STATE_DISPATCH_GVA_OFFSET + EP*32B (compact, per rank).
-    // CrossRankSync reads everything from local state window — zero HCCS.
+    // Publish the local GVA+flag slot to all ranks' state windows.
     CATLASS_DEVICE
     void PublishMetaSlice(const Params &params)
     {
         uint32_t metaDwords = metaSlotSize_ / sizeof(uint32_t);
-        uint32_t totalExperts = params.EP * params.expertPerRank;
 
         // Partition remote ranks across AIV cores.
         uint32_t ranksPerCore = params.EP / coreNum;
@@ -1633,49 +1629,13 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
 
-        // --- Read local token counts from exchange window ---
-        AscendC::LocalTensor<int32_t> cntUb =
-            resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        {
-            AscendC::GlobalTensor<int32_t> cntGm;
-            cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_TOKEN_COUNTS_OFFSET)));
-            uint32_t cntBytes = totalExperts * sizeof(int32_t);
-            uint32_t nLines = (cntBytes + 63) / 64 + 1;
-            for (uint32_t i = 0; i < nLines; i++) {
-                AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                                  AscendC::DcciDst::CACHELINE_OUT>(cntGm[i * 16]);
-            }
-            AscendC::DataCopy(cntUb, cntGm, totalExperts);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-            // The remote publish below is an MTE3 read of the MTE2-written
-            // buffer; without this fence the copy can race ahead and emit the
-            // stale buffer contents instead.
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
-        }
-
-        // --- Push GVA slot + counts to all remote state windows ---
+        // --- Push the GVA slot to all remote state windows ---
         uint64_t gvaSlotBase = DFC_STATE_DISPATCH_GVA_OFFSET;
-        uint64_t cntsBase = DFC_STATE_DISPATCH_GVA_OFFSET + params.EP * metaSlotSize_;
         for (uint32_t r = startRank; r < endRank; r++) {
-            // GVA+flag slot: 32B at gvaSlotBase + rank * 32B
-            {
-                GM_ADDR dst = GetZbalStateAddr(&epZbalContext_, r,
-                    gvaSlotBase + params.rank * metaSlotSize_);
-                AscendC::GlobalTensor<int32_t> dstGm;
-                dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(dst));
-                AscendC::DataCopy(dstGm, slotUb, metaDwords);
-            }
-            // Token counts: compact at cntsBase + rank * totalExperts * 4B
-            {
-                GM_ADDR dst = GetZbalStateAddr(&epZbalContext_, r,
-                    cntsBase + params.rank * totalExperts * static_cast<uint64_t>(sizeof(int32_t)));
-                AscendC::GlobalTensor<int32_t> dstGm;
-                dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(dst));
-                AscendC::DataCopy(dstGm, cntUb, totalExperts);
-            }
+            GM_ADDR dst = GetZbalStateAddr(&epZbalContext_, r, gvaSlotBase + params.rank * metaSlotSize_);
+            AscendC::GlobalTensor<int32_t> dstGm;
+            dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(dst));
+            AscendC::DataCopy(dstGm, slotUb, metaDwords);
         }
 
         PublishCountsDone(params, startRank, endRank);
@@ -2071,42 +2031,44 @@ private:
     CATLASS_DEVICE
     void CountSourcePreamble(Params const &params)
     {
-        // Core 0: flip PubFlag.  Core 1: zero token counts.
-        // No SyncAll here — most cores don't need crossRankFlagValue_ until
-        // PublishMetaSlice (after moe).  moe's own SyncAll below guarantees
-        // core 0's flag write is visible before the flag read there.
+        const uint32_t selfRank = epZbalContext_.myRankId;
+        // Core 0: flip PubFlag.  Core 1: zero token counts. No SyncAll here
+        // most cores don't need crossRankFlagValue_ until PublishMetaSlice (after moe).
         if (coreIdx == 0) {
-            __gm__ uint32_t *pf = reinterpret_cast<__gm__ uint32_t *>(
-                GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_PUB_FLAG_OFFSET));
+            GM_ADDR pubFlagAddr = GetZbalStateAddr(&epZbalContext_, selfRank, DFC_STATE_PUB_FLAG_OFFSET);
+            __gm__ uint32_t *pf = reinterpret_cast<__gm__ uint32_t *>(pubFlagAddr);
             uint32_t cur = ZbalStateFlagGet(pf);
             // Per-call unique flag, never 0: a 1<->2 toggle would repeat every two calls and release a stale waiter.
             crossRankFlagValue_ = (cur >= 0xFFFFFFFEu) ? 1u : cur + 1u;
             ZbalStateFlagSet(pf, crossRankFlagValue_);
         } else if (coreIdx == 1) {
-            // Zero token counts in own exchange window before moe AtomicAdd.
-            // Wait MTE3 to guarantee zeroes reach DDR before moe starts.
+            // create a zero buffer in UB
+            constexpr uint32_t kZeroChunk = 4096;
             AscendC::LocalTensor<int32_t> zeroUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
-            AscendC::Duplicate(zeroUb, (int32_t)0, 4096);
+            AscendC::Duplicate(zeroUb, (int32_t)0, kZeroChunk);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+
+            // init set cntGM to zero
             uint32_t totalExperts = params.EP * params.expertPerRank;
+            GM_ADDR cntAddr = GetZbalStateAddr(&epZbalContext_, selfRank, DFC_STATE_TOKEN_COUNTS_OFFSET);
             AscendC::GlobalTensor<int32_t> cntGm;
-            cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_TOKEN_COUNTS_OFFSET)));
-            AscendC::DataCopy(cntGm, zeroUb, totalExperts);
-            // Zero own combine-done flag slots ((srcRank, srcSubblock) x EP)
-            // so an uninitialized state window can never carry this launch's
-            // flag value before the real writers publish it.
+            cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cntAddr));
+            for (uint32_t off = 0; off < totalExperts; off += kZeroChunk) {
+                const uint32_t remain = totalExperts - off;
+                AscendC::DataCopy(cntGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+            }
+
+            // init set doneGM to zero
+            GM_ADDR doneAddr = GetZbalStateAddr(&epZbalContext_, selfRank, DFC_STATE_COMBINE_DONE_OFFSET);
             AscendC::GlobalTensor<int32_t> doneGm;
-            doneGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId,
-                                 DFC_STATE_COMBINE_DONE_OFFSET)));
+            doneGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(doneAddr));
             AscendC::DataCopy(doneGm, zeroUb, params.EP * 16);
 
-            // Zero the counts generation stamp so an uninitialized window's garbage never passes the launch gate.
+            // init set genZeroGm to zero
+            GM_ADDR genAddr = GetZbalStateAddr(&epZbalContext_, selfRank, DFC_STATE_CNT_GEN_OFFSET);
             AscendC::GlobalTensor<int32_t> genZeroGm;
-            genZeroGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_CNT_GEN_OFFSET)));
+            genZeroGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(genAddr));
             AscendC::DataCopy(genZeroGm, zeroUb, 8);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -2300,6 +2262,10 @@ private:
                     }
                 } else {
                     for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
+                        // A lane serving several ranks (EP > coreNum) must restart the
+                        // source-row accumulator at each rank's first expert
+                        prevSum = eprCumsum(dstEpIdx * params.expertPerRank);
+
                         const int32_t srcBaseRow = (dstEpIdx - 1) * params.expertPerRank + groupIdx;
                         uint32_t rowStart = prevGroupSum1 + (dstEpIdx == 0 ? 0 : cumsumMM(srcBaseRow));
                         if (rowStart < params.maxOutputSize) {
@@ -2475,8 +2441,8 @@ private:
             }
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            uint64_t flagOffset =
-                combineDoneFlagOffset + (params.rank * 2 + get_subblockid()) * 32;
+            uint64_t flagOffset = combineDoneFlagOffset +
+                                  (params.rank * 2 + get_subblockid()) * DFC_STATE_COMBINE_DONE_STRIDE;
             for (int32_t r = 0; r < params.EP; r++) {
                 __gm__ int32_t *slotAddr = reinterpret_cast<__gm__ int32_t *>(
                     GetZbalStateAddr(&epZbalContext_, r, flagOffset));
@@ -2912,10 +2878,7 @@ private:
             reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrTokenPerExpert));
         tokenPerExpertLayout = Layout3D(AlignUp(params.EP * params.expertPerRank, ALIGN_128), params.expertPerRank);
 
-        // Per-rank metadata slot size for GVA publish/read.
-        // Slot layout (u32 words): [0..9] five GVAs (moe, w1, w2, scale1,
-        // scale2), [10] flag, [11..] zero pad - 64B.
-        metaSlotSize_ = AlignUp(11 * sizeof(uint32_t), 32);
+        metaSlotSize_ = static_cast<uint32_t>(DFC_STATE_META_SLOT_SIZE);
     }
 
     Arch::Resource<ArchTag> resource;
@@ -2943,14 +2906,13 @@ private:
     AscendC::GlobalTensor<int32_t> eprCumsum;
     Layout3D tokenPerExpertLayout;
     ZbalCommContext epZbalContext_;
-    uint64_t remoteMoeGva_[16];       // Remote rank moe workspace GVAs (EP <= 16)
-    uint64_t remoteCombineGva_[16];  // Per-core cache of remote combine workspace GVAs
-    // Remote w1/w2/scale1/scale2 GVAs (foreign weight slot prefetch source).
-    uint64_t remoteW1Gva_[16];
-    uint64_t remoteW2Gva_[16];
-    uint64_t remoteS1Gva_[16];
-    uint64_t remoteS2Gva_[16];
-    uint32_t metaSlotSize_{0};   // Per-rank metadata slot size (bytes)
+    uint64_t remoteMoeGva_[DFC_MAX_EP];
+    uint64_t remoteCombineGva_[DFC_MAX_EP];
+    uint64_t remoteW1Gva_[DFC_MAX_EP];
+    uint64_t remoteW2Gva_[DFC_MAX_EP];
+    uint64_t remoteS1Gva_[DFC_MAX_EP];
+    uint64_t remoteS2Gva_[DFC_MAX_EP];
+    uint32_t metaSlotSize_{0};              // Per-rank metadata slot size (bytes)
 };
 
 }  // namespace Catlass::Gemm::Kernel

@@ -78,16 +78,29 @@ constexpr uint64_t DFC_SCALE_WINDOW_SIZE = 1024 * 1024; // 1 MB reserved for per
 
 // State window layout (within zbal state window)
 constexpr uint64_t DFC_STATE_FLAGSTRIDE = 16;
-constexpr uint64_t DFC_STATE_TOKEN_COUNTS_OFFSET = 0;                         // EP*EP*expertPerRank int32
-constexpr uint64_t DFC_STATE_PUB_FLAG_OFFSET = 128 * 1024;                    // PubFlag (512B, before GVA slots)
-constexpr uint64_t DFC_STATE_DISPATCH_GVA_OFFSET = 128 * 1024 + 512;          // EP slots of GVA
-constexpr uint64_t DFC_STATE_COMBINE_GVA_OFFSET = 256 * 1024 + 512;           // EP slots of combine GVA
-constexpr uint64_t DFC_STATE_SOFT_SYNC_OFFSET = 900 * 1024 + 512;             // AIC/AIV soft sync flags
-constexpr uint64_t DFC_STATE_COMBINE_GVA_SLOTS_OFFSET = 256 * 1024 + 512;     // EP * 32B combine GVA slots
-constexpr uint64_t DFC_STATE_COMBINE_DONE_OFFSET = 256 * 1024 + 512 + 16 * 32; // combine done flags (after slots)
+constexpr uint64_t DFC_STATE_TOKEN_COUNTS_OFFSET = 0;                 // own counts row: EP*expertPerRank int32
+constexpr uint64_t DFC_STATE_PUB_FLAG_OFFSET = 128 * 1024;            // PubFlag (512B, before GVA slots)
+constexpr uint64_t DFC_STATE_DISPATCH_GVA_OFFSET = 128 * 1024 + 512;  // EP x 64B GVA metadata slots
+constexpr uint64_t DFC_STATE_COMBINE_DONE_OFFSET = 256 * 1024 + 512;  // (rank, subblock) done flags
+constexpr uint32_t DFC_STATE_COMBINE_DONE_STRIDE = 32;                // bytes per (rank, subblock) flag
+constexpr uint64_t DFC_STATE_SOFT_SYNC_OFFSET = 900 * 1024 + 512;     // AIC/AIV soft sync flags
 constexpr uint64_t DFC_STATE_CNT_DONE_OFFSET = 192 * 1024; // counts-done flags: one 32B slot per source rank
 constexpr uint32_t DFC_STATE_CNT_DONE_STRIDE = 32;         // bytes per source slot (one whole DataCopy block)
 constexpr uint64_t DFC_STATE_CNT_GEN_OFFSET = 64 * 1024;   // counts generation stamp: this launch's pub-flag value
+constexpr uint64_t DFC_STATE_META_SLOT_SIZE = 64;
+
+constexpr uint32_t DFC_MAX_EP = 128;
+
+// EP=128 dispatch needs flags in ids 0..8 (15 each); more collides with the C2V/V2C handshake and deadlocks.
+constexpr uint32_t DFC_MAX_DISPATCH_SETS = 9 * 15;
+
+// get the max bytes needed for the state window
+constexpr uint64_t DfcStateWindowNeed(uint64_t ep, uint32_t experts)
+{
+    const uint64_t countsEnd = static_cast<uint64_t>(experts) * sizeof(int32_t);
+    const uint64_t slotsEnd = DFC_STATE_COMBINE_DONE_OFFSET + ep * 2 * DFC_STATE_COMBINE_DONE_STRIDE;
+    return countsEnd > slotsEnd ? countsEnd : slotsEnd;
+}
 
 // EXEC flags for runtime specialization
 constexpr uint32_t EXEC_FLAG_TRANS_B = (1U << 0);
