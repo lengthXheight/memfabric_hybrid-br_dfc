@@ -41,6 +41,15 @@ using OffI8Block =
 static constexpr uint32_t OFFICIAL_INT8_TILE_M = 256;
 static constexpr uint32_t OFFICIAL_INT8_TILE_N = 256;
 
+// GMM2 tile: M128 x N256 x K512 (L0 K=128). Keeps the 128x256 scheduler grid
+// so the AIV catch-up partition is unchanged, while K=512 halves the L1->L0
+// steps. k2 not divisible by 512 just ends on a short K step.
+using OffI8Gmm2L1 = tla::Shape<Int<128>, Int<256>, Int<512>>;
+using OffI8Gmm2L0 = tla::Shape<Int<128>, Int<256>, Int<128>>;
+using OffI8Gmm2Block =
+    Catlass::Gemm::Block::BlockMmadTla<OffI8Dispatch, OffI8Gmm2L1, OffI8Gmm2L0, int8_t, int8_t, half, void,
+                                       OffI8TileCopy>;
+
 // Per-group tile loop shared by Gmm1OfficialInt8 / Gmm2OfficialInt8: builds the
 // A (RowMajor dense-K rows) / B (zN slab) / C (fp16) / quant (u64 per-column)
 // GM tensors and walks the BlockScheduler partition. catchUpIdx non-null adds
@@ -48,11 +57,12 @@ static constexpr uint32_t OFFICIAL_INT8_TILE_N = 256;
 // last tile - see Gmm2OfficialMx.  The scheduler tile is explicit: GMM2 must
 // hand the same partition the AIV CombineV2 waits on (L1TileShape), while GMM1
 // has no such consumer and keeps the 256-row shape.
-CATLASS_DEVICE
-void OfficialInt8TileLoop(OffI8Block &offBlock, GemmCoord problemShape, __gm__ int8_t *aRows, __gm__ int8_t *bSlab,
-                          __gm__ uint64_t *qScale, __gm__ half *cSlab, bool bypassL2, uint32_t coreIdx,
-                          uint32_t coreNum, uint32_t &startCoreIdx, int32_t *catchUpIdx, uint32_t catchUpGroup,
-                          uint32_t tileM, uint32_t tileN, int32_t expertPerRank = 0)
+template <class OffBlockT>
+CATLASS_DEVICE void OfficialInt8TileLoop(OffBlockT &offBlock, GemmCoord problemShape, __gm__ int8_t *aRows,
+                                         __gm__ int8_t *bSlab, __gm__ uint64_t *qScale, __gm__ half *cSlab,
+                                         bool bypassL2, uint32_t coreIdx, uint32_t coreNum, uint32_t &startCoreIdx,
+                                         int32_t *catchUpIdx, uint32_t catchUpGroup, uint32_t tileM, uint32_t tileN,
+                                         int32_t expertPerRank = 0)
 {
     const uint32_t mTotal = problemShape.m();
     const uint32_t nTotal = problemShape.n();
@@ -190,8 +200,7 @@ void Gmm2OfficialInt8(Params const &params)
     static_assert(std::is_same_v<ElementA, int8_t> && std::is_same_v<ElementB, int8_t>,
                   "Gmm2OfficialInt8 is the int8-TU-only official path");
     Arch::Resource<OffI8Arch> &offResource = reinterpret_cast<Arch::Resource<OffI8Arch> &>(resource);
-    OffI8Block offBlock(offResource);
-
+    OffI8Gmm2Block offBlock(offResource);
     const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
     const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
     const uint32_t groups2 = PlanGroupCount(params);
