@@ -391,15 +391,6 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
         return -1;
     }
 
-#ifdef ZBAL_ASCEND_NPU_A5
-    // The 3/4 core-count fold is a correctness constraint: the mixed AIC/AIV
-    // SyncAll group and the moe routing tiler (2*aicNum platform AIV) are only
-    // consistent at the folded count; full count cross-rank-spins on a range
-    // of shapes.
-    aicNum = aicNum * 3 / 4;
-    aivNum = aivNum * 3 / 4;
-#endif
-
     DispatchFFNCombineTilingData tilingData;
     (void)memset(&tilingData, 0, sizeof(tilingData));
 
