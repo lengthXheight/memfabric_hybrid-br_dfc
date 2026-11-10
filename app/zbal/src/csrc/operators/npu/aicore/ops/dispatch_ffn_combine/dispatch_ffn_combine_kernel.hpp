@@ -92,6 +92,8 @@ public:
     using BlockMmad = BlockMmad_;
     using ArchTag = Arch::AtlasA2;
     using L1TileShape = typename BlockMmad::L1TileShape;
+    // 3510: the alias is a no-op (both GEMMs share OffBlockTraits' tile).
+    using L1TileShape2 = typename BlockMmad::L1TileShape;
     using ElementA = typename BlockMmad_::ElementA::Element;
     using LayoutA = Catlass::layout::RowMajor;
     using ElementB = typename BlockMmad_::ElementB::Element;
@@ -103,6 +105,8 @@ public:
     using BlockMmad = BlockMmad_;
     using ArchTag = typename BlockMmad::ArchTag;
     using L1TileShape = typename BlockMmad::L1TileShape;
+    // GMM2's own tile.
+    using L1TileShape2 = typename BlockMmad2_::L1TileShape;
     using ElementA = typename BlockMmad::ElementA;
     using LayoutA = typename BlockMmad::LayoutA;
     using ElementB = typename BlockMmad::ElementB;
@@ -1239,7 +1243,7 @@ private:
                 gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 gmS2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
-            if (currentM <= L1TileShape::M) {
+            if (currentM <= L1TileShape2::M) {
                 gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
             GemmCoord inGroupProblemShape{currentM, n2, k2};  // M N K
@@ -1249,7 +1253,7 @@ private:
             LayoutScale layoutScale = params.layoutScale2;
             LayoutC layoutC = LayoutC(inGroupProblemShape.m(), inGroupProblemShape.n());
 
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
+            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
 
             // Determine the starting loopIdx of the current core under the current groupIdx
@@ -1266,14 +1270,14 @@ private:
                 GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
 
                 // Compute initial location in logical coordinates
-                MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
-                MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
-                MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
+                MatrixCoord offsetA{blockCoord.m() * L1TileShape2::M, blockCoord.k() * L1TileShape2::K};
+                MatrixCoord offsetB{blockCoord.k() * L1TileShape2::K, blockCoord.n() * L1TileShape2::N};
+                MatrixCoord offsetC{blockCoord.m() * L1TileShape2::M, blockCoord.n() * L1TileShape2::N};
 
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
                 int64_t gmOffsetB = layoutB2.GetOffset(offsetB);
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-                int64_t gmOffsetS = blockCoord.n() * L1TileShape::N;  // scale slab offset lives in the base
+                int64_t gmOffsetS = blockCoord.n() * L1TileShape2::N;  // scale slab offset lives in the base
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < actualBlockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (actualBlockShape.m() - mBase < MMAD_SAFE_M)
@@ -2531,12 +2535,12 @@ private:
                 currentExpertM = params.maxOutputSize - preSrcExpertSum;
             }
             GemmCoord inGroupProblemShape{currentExpertM, n2, k2};  // M N K
-            // Both GMM2 paths partition with L1TileShape, and the catch-up
+            // Both GMM2 paths partition with L1TileShape2, and the catch-up
             // rounds consumed below are owned per AIC block off that same
             // partition.  A producer on a coarser grid leaves blocks that own
             // an AIV tile here without an AIC counterpart, so their round is
             // never set (full-spin hang at M > 256).
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
+            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
             uint32_t startLoopIdx =
                 ((aicCoreIdx < startCoreIdx) ? (aicCoreIdx + aicCoreNum) : aicCoreIdx) - startCoreIdx;
@@ -2551,14 +2555,14 @@ private:
                 if (aivSubCoreIdx == 1 && aiv_m_rows * 2 < m_rows) {
                     aiv_m_rows += 1;
                 }
-                uint32_t m_offset = blockCoord.m() * L1TileShape::M;  // blockOffset
+                uint32_t m_offset = blockCoord.m() * L1TileShape2::M;  // blockOffset
                 if (aivSubCoreIdx == 1) {
                     m_offset += (m_rows / 2) * m0;
                 }
 
                 Combine2WaitGroup(params, groupIdx, syncLoopIdx);
-                for (int32_t cur_row = 0; cur_row < aiv_m_rows; cur_row++) {
-                    GemmCoord realTileCoord{m_offset, blockCoord.n() * L1TileShape::N, 1};
+                for (int32_t cur_row = 0; cur_row < aiv_m_rows; ++cur_row) {
+                    GemmCoord realTileCoord{m_offset, blockCoord.n() * L1TileShape2::N, 1};
                     uint32_t actualm = m0;
                     if (aivSubCoreIdx == 1 && cur_row == aiv_m_rows - 1) {
                         actualm = actualBlockShape.m() - (m_rows / 2) * m0 - cur_row * m0;

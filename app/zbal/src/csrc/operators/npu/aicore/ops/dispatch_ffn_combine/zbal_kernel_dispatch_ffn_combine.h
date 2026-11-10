@@ -329,7 +329,13 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     // GMM2: int8 requant rows (int8 TUs) vs the MX fp8 pair — same MX machinery
     // as the fp8 GEMM1 (fused LoadData + direct Mmad, single-buffer L0B, K=256
     // L1 tile). A = fp8 permuted-token rows, B = w2 fp8 zN.
-    using BlockMmad2Int8 = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape,
+    // GMM2 trades the M-headroom for a third B stage (M=64 tile, 3 L1 stages).
+    using Gmm2DispatchPolicy =
+        Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, 3, l0AStages, l0BStages, l0CStages,
+                                             enableUnitFlag, enableShuffleK>;
+    using Gmm2L1TileShape = GemmShape<64, 256, 512>;
+    using Gmm2L0TileShape = GemmShape<64, 256, 128>;
+    using BlockMmad2Int8 = Gemm::Block::BlockMmad<Gmm2DispatchPolicy, Gmm2L1TileShape, Gmm2L0TileShape,
                                                   Gemm::GemmType<int8_t, layout::RowMajor>,
                                                   Gemm::GemmType<int8_t, LayoutB>, CType>;
     using BlockMmad2Mx = BlockMmadMx;
