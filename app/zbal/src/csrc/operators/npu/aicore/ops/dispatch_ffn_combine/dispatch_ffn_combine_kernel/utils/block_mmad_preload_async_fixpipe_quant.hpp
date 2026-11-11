@@ -17,6 +17,7 @@
 #include "catlass/gemm_coord.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/helper.hpp"
+#include "zbal_dfc_layout.h"
 #include "dispatch_policy_custom.hpp"
 #include "const_args.hpp"
 #include "copy_l0c_to_gm_fixpipe_quant.hpp"
@@ -88,12 +89,18 @@ public:
     // by the fixed kb capacity of the L1 k-tile (L1TileShape::K / 32). Official
     // MX examples only exercise capacities <= 8 kb (L1 K <= 256); the fp8 GEMM1
     // therefore uses a dedicated L1TileShape with K = 256.
+    // A scale: M rows of even-padded kb bytes. B scale: N rows of 16B-padded kb
+    // bytes. The 16/2 row and 2/16 byte paddings are the fractal constraints that
+    // keep both tiles 32B aligned.
     static constexpr uint32_t IS_MX_FP8 = Gemm::Tile::IsMxFp8Payload<ElementA>::value ? 1 : 0;
     static constexpr uint32_t MX_CAP_KB = L1TileShape::K / 32;
-    static constexpr uint32_t L1_MX_SCALE_A_TILE_SIZE =
-        ((L1TileShape::M + 15) / 16) * (((MX_CAP_KB + 1) & ~1u) * 16);
-    static constexpr uint32_t L1_MX_SCALE_B_TILE_SIZE =
-        (((L1TileShape::N + 1) & ~1u) * (((MX_CAP_KB + 15) / 16) * 16));
+    static constexpr uint32_t MX_SCALE_A_ROWS = zbal::dfc::Align16(L1TileShape::M);
+    static constexpr uint32_t MX_SCALE_A_ROW_BYTES = zbal::dfc::Align2(MX_CAP_KB);
+    static constexpr uint32_t L1_MX_SCALE_A_TILE_SIZE = MX_SCALE_A_ROWS * MX_SCALE_A_ROW_BYTES;
+
+    static constexpr uint32_t MX_SCALE_B_ROWS = zbal::dfc::Align2(L1TileShape::N);
+    static constexpr uint32_t MX_SCALE_B_ROW_BYTES = zbal::dfc::Align16(MX_CAP_KB);
+    static constexpr uint32_t L1_MX_SCALE_B_TILE_SIZE = MX_SCALE_B_ROWS * MX_SCALE_B_ROW_BYTES;
     using MxL0ElementA = typename Gemm::Tile::MxL0Element<ElementA>::type;
     using MxL0ElementB = typename Gemm::Tile::MxL0Element<ElementB>::type;
     // L0 tile size
@@ -208,7 +215,7 @@ public:
             // one k-tile = MX_CAP_KB/2 pairs spanning nGroups*32B*pairs bytes.
             if constexpr (IS_MX_FP8) {
                 uint32_t colsT = (kActual + 31) / 32;
-                uint32_t scaleRowBytes = (((uint32_t)actualShape.k() + 31) / 32 + 31) & ~31u;
+                uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRow(actualShape.k()));
                 uint32_t bTileBytes = ((nRound + 15) / 16) * Gemm::Tile::MxScaleCapPairStride(MX_CAP_KB) * 32;
                 // The B-scale GM packing is k-tile outer ([kTile][nGroup][pair] per
                 // expert), so one k-tile step spans every n-group of the FULL N, not

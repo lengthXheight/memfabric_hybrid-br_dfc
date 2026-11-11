@@ -43,6 +43,7 @@ typedef enum {
     ZBAL_DATA_TYPE_UINT32 = 11,   /**< uint32 */
     ZBAL_DATA_TYPE_FP8_E4M3 = 12, /**< fp8 e4m3fn (A5 MXFP8) */
     ZBAL_DATA_TYPE_FP8_E5M2 = 13, /**< fp8 e5m2 (A5 MXFP8) */
+    ZBAL_DATA_TYPE_FP4_E2M1X2 = 14, /**< two packed fp4 e2m1 values per byte (A5 W4A8) */
     ZBAL_DATA_TYPE_E8M0 = 15,     /**< e8m0 MX block scale (A5 MXFP8) */
 
     ZBAL_DATA_TYPE_BUTT /* reserved */
@@ -157,6 +158,8 @@ typedef enum {
     QUANT_BF16_2_FP8_E4M3 = 3, /* from bf16 to mxfp8 e4m3 (block-wise, e8m0 scale) */
 
     QUANT_BF16_2_FP8_E5M2 = 4, /* from bf16 to mxfp8 e5m2 (block-wise, e8m0 scale) */
+
+    QUANT_MXFP4_W4A8 = 6, /* E2M1 W1/W2, E4M3 activations, E8M0 block scales */
 
     QUANT_BUTT
 } zbal_quant_mode_t;

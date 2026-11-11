@@ -28,14 +28,18 @@
 #include "catlass/layout/layout.hpp"
 #include "catlass/detail/callback.hpp"
 
+#include "zbal_dfc_layout.h"
 #include "quantize_functions.h"
 
 namespace Catlass::Epilogue {
 
-template <uint32_t UB_STAGES_>
+template <uint32_t UB_STAGES_, bool CLAMP_SWIGLU_>
 struct EpilogueAtlasA2SwigluQuantMx {
     using ArchTag = Arch::AtlasA2;
     static constexpr uint32_t UB_STAGES = UB_STAGES_;
+    
+    // The SwiGLU clamp is a deployment requirement, not a quant-mode property, so it is its own flag.
+    static constexpr bool CLAMP_SWIGLU = CLAMP_SWIGLU_;
 };
 
 }  // namespace Catlass::Epilogue
@@ -50,15 +54,16 @@ struct EpilogueAtlasA2SwigluQuantMx {
 
 namespace Catlass::Epilogue::Block {
 
-template <uint32_t UB_STAGES_, class CType_, class LayoutPerTokenScale_, class DType_, class TileElemWiseMuls_,
-          class TileCopy_>
-class BlockEpilogue<EpilogueAtlasA2SwigluQuantMx<UB_STAGES_>, CType_,
+template <uint32_t UB_STAGES_, bool CLAMP_SWIGLU_, class CType_, class LayoutPerTokenScale_, class DType_,
+          class TileElemWiseMuls_, class TileCopy_>
+class BlockEpilogue<EpilogueAtlasA2SwigluQuantMx<UB_STAGES_, CLAMP_SWIGLU_>, CType_,
                     Gemm::GemmType<float, LayoutPerTokenScale_>, DType_, TileElemWiseMuls_, TileCopy_>
 {
 public:
-    using DispatchPolicy = EpilogueAtlasA2SwigluQuantMx<UB_STAGES_>;
+    using DispatchPolicy = EpilogueAtlasA2SwigluQuantMx<UB_STAGES_, CLAMP_SWIGLU_>;
     using ArchTag = typename DispatchPolicy::ArchTag;
     static constexpr uint32_t UB_STAGES = UB_STAGES_;
+    static constexpr bool CLAMP_SWIGLU = CLAMP_SWIGLU_;
 
     // Data infos
     using ElementC = typename CType_::Element;
@@ -77,13 +82,10 @@ public:
                   "The layout template parameters of BlockEpilogue are wrong");
 
     struct Params {
-        __gm__ uint8_t *ptrXScale2{nullptr};
+        float swigluLimit;
 
         CATLASS_DEVICE
-        Params() {};
-
-        CATLASS_DEVICE
-        explicit Params(__gm__ uint8_t *ptrXScale2_) : ptrXScale2(ptrXScale2_) {}
+        explicit Params(float swigluLimit_ = 0.0f) : swigluLimit(swigluLimit_) {}
     };
 
     CATLASS_DEVICE
@@ -118,16 +120,16 @@ public:
             // moe aligns its scale area the same way (scaleUBOffset_ = Ceil(cols,256)*256)
             // and its packed bytes are proven correct, while ours sat at a 128B phase
             // (44416 = 0xAD80) and delivered {0,128,127} instead of the e8m0 values.
-            ubOffset = (ubOffset + 255u) & ~255u;
+            ubOffset = static_cast<uint32_t>(zbal::dfc::Align256(ubOffset));
             ubXScale2List[i] = resource.ubBuf.template GetBufferByByte<int8_t>(ubOffset);
             ubOffset += ((mxScaleNum + 15) / 16) * 32;  // uint16-writeable scale area (32B aligned)
             // The quant:: MicroAPI vector loads/stores on these scratch areas
             // need 32B-aligned UB addresses (the moe quantizer aligns its
             // halfScale buffer the same way) — round each region up to 32B.
             ubMaxExpList[i] = resource.ubBuf.template GetBufferByByte<uint16_t>(ubOffset);
-            ubOffset += (mxScaleNum * sizeof(uint16_t) + 31) & ~31u;
+            ubOffset += static_cast<uint32_t>(zbal::dfc::Align32(mxScaleNum * sizeof(uint16_t)));
             ubHalfScaleList[i] = resource.ubBuf.template GetBufferByByte<uint16_t>(ubOffset);
-            ubOffset += (mxScaleNum * sizeof(uint16_t) + 31) & ~31u;
+            ubOffset += static_cast<uint32_t>(zbal::dfc::Align32(mxScaleNum * sizeof(uint16_t)));
 
             eventUbCVMTE2List[i] = eventVMTE2++;
             eventUbCMTE2VList[i] = eventMTE2V++;
@@ -189,12 +191,12 @@ public:
 
         uint32_t ChunkTileLen = blockN / 2;
         uint32_t mxScaleNum = (ChunkTileLen + 31) / 32;
-        uint32_t scaleRowBytes = (mxScaleNum + 31) & ~31u;
+        uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRowBytes(mxScaleNum));
 
         // gmPermutedToken rows are 512B-padded: Gmm2OfficialMx reads its A rows
         // at (ChunkTileLen+511)&~511 stride and the host ws layout reserves that
         // much per row - a plain ChunkTileLen stride misplaces every row past 0.
-        uint32_t permRowStride = (ChunkTileLen + 511u) & ~511u;
+        uint32_t permRowStride = static_cast<uint32_t>(zbal::dfc::Align512(ChunkTileLen));
         for (uint32_t loopIdx = loopStartIdx; loopIdx < loopStartIdx + tasksForIdx; ++loopIdx) {
             SwigluQuantRowMx(gmC[loopIdx * blockN], gmD[loopIdx * permRowStride],
                              gmXScale2[loopIdx * scaleRowBytes], ChunkTileLen, mxScaleNum);
@@ -219,7 +221,7 @@ private:
         auto &ubMaxExp = ubMaxExpList[ubListId];
         auto &ubHalfScale = ubHalfScaleList[ubListId];
 
-        uint32_t scaleRowBytes = (mxScaleNum + 31u) & ~31u;
+        uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRowBytes(mxScaleNum));
 
         LayoutC layoutUbC{1, 2 * chunkLen};
 
@@ -243,6 +245,14 @@ private:
 
         AscendC::PipeBarrier<PIPE_V>();
 
+        if constexpr (CLAMP_SWIGLU) {
+            if (params.swigluLimit > 0.0f) {
+                AscendC::Mins(ubCFp32, ubCFp32, params.swigluLimit, 2 * chunkLen);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Maxs(ubCFp32[chunkLen], ubCFp32[chunkLen], -params.swigluLimit, chunkLen);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        }
         // Swiglu computation process
         AscendC::Muls(ubSwChunkFp32, ubCFp32, -1.0f, chunkLen);
         AscendC::PipeBarrier<PIPE_V>();

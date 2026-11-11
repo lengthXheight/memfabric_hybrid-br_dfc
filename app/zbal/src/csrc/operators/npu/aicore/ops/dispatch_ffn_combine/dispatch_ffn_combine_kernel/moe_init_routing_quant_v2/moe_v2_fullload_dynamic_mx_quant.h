@@ -268,8 +268,7 @@ __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::Compute(LocalTensor
 
     __ubuf__ T *srcAddr = (__ubuf__ T *)srcTensor.GetPhyAddr();
     __ubuf__ uint16_t *maxExpAddr = (__ubuf__ uint16_t *)tempLocal.GetPhyAddr();
-    __ubuf__ uint16_t *halfScaleLocalAddr =
-        (__ubuf__ uint16_t *)tempLocal[halfScaleOffsetElems_].GetPhyAddr();
+    __ubuf__ uint16_t *halfScaleLocalAddr = (__ubuf__ uint16_t *)tempLocal[halfScaleOffsetElems_].GetPhyAddr();
     __ubuf__ int8_t *outLocalAddr = (__ubuf__ int8_t *)outLocal.GetPhyAddr();
     __ubuf__ uint16_t *mxScaleLocalAddr = (__ubuf__ uint16_t *)outLocal[scaleUBOffset_].GetPhyAddr();
 

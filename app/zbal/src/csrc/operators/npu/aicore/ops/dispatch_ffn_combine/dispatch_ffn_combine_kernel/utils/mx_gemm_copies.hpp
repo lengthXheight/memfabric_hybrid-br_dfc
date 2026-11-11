@@ -102,8 +102,7 @@ namespace Catlass::Gemm::Tile {
 using namespace AscendC;
 template <class Element>
 struct IsMxFp8Payload {
-    static constexpr bool value =
-        std::is_same_v<Element, fp8_e4m3fn_t> || std::is_same_v<Element, fp8_e5m2_t>;
+    static constexpr bool value = std::is_same_v<Element, fp8_e4m3fn_t> || std::is_same_v<Element, fp8_e5m2_t>;
 };
 
 // L0 "mx" element type carrying the merged-scale format for LoadData/Mmad.

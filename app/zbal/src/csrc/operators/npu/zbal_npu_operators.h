@@ -93,7 +93,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
                                  const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes,
-                                 bool needTilingCopy = true, int64_t scenarioMode = 0);
+                                 bool needTilingCopy = true, int64_t scenarioMode = 0, float swigluLimit = 0.0f);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 // When an operator group is filtered out (see ZBAL_OP_BUILD_FILTER), its device launcher

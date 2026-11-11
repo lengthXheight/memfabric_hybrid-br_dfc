@@ -54,6 +54,12 @@
 |A5  |dfc   |2048 |256    |8 |7168  |4096   |8   |e4m3 |Y        |
 |A5  |dfc   |4096 |256    |8 |7168  |4096   |8   |e4m3 |Y        |
 |A5  |dfc   |512  |896    |8 |3072  |3072   |16  |e4m3 |Y        |
+|A5  |dfc   |1024 |256    |8 |7168  |4096   |8   |w4a8 |Y        |
+|A5  |dfc   |1024 |256    |8 |7168  |4096   |6   |w4a8 |Y        |
+|A5  |dfc   |2048 |256    |8 |7168  |4096   |8   |w4a8 |Y        |
+|A5  |dfc   |1024 |384    |8 |5120  |2304   |6   |w4a8 |Y        |
+|A5  |dfc   |2048 |384    |8 |5120  |2304   |6   |w4a8 |Y        |
+|A5  |dfc   |8192 |384    |8 |5120  |2304   |6   |w4a8 |Y        |
 
 ### DeepSeek v4.1 Flash
 
@@ -136,7 +142,11 @@
 |A5  |dfc   |1    |384    |8 |5120  |2304   |6   |e4m3 |Y        |Unsupported|Unsupported  |182.0  |-      |
 |A5  |dfc   |32   |384    |8 |5120  |2304   |6   |e4m3 |Y        |Unsupported|Unsupported  |703.3  |-      |
 |A5  |dfc   |32   |384    |8 |5120  |2304   |6   |e5m2 |Y        |Unsupported|Unsupported  |702.8  |-      |
+|A5  |dfc   |1    |256    |8 |7168  |4096   |8   |w4a8 |Y        |Unsupported|待测         |待测   |-      |
+|A5  |dfc   |1    |384    |8 |5120  |2304   |6   |w4a8 |待测     |Unsupported|待测         |待测   |-      |
+|A5  |dfc   |32   |384    |8 |5120  |2304   |6   |w4a8 |待测     |Unsupported|待测         |待测   |-      |
 
+- w4a8 = FP4(E2M1) 权重 + MX e4m3 激活，仅 A5；prefill 行已按 2026-11-11 实测刷入，decode 的 t=1/32 e384 两行待测
 - 判定口径、列配方、待测/(o) 与全部勘误说明沉淀于记忆文件：dfc-precision-notes.md
 - sgl-fused 在 A3 不支持 experts/rank<=aivNum/2(epr=32/48 均 Unsupported)；A5 无 aivNum/2 限制，但有 ffn%1024 整除限制
 - staged = deep_ep.dispatch + npu_grouped_matmul_swiglu_quant_v2 + npu_grouped_matmul + deep_ep.combine；int8 全平台；A5 的 e4m3 也实测可用

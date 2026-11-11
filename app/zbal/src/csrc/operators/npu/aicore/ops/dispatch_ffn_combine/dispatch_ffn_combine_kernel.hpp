@@ -12,22 +12,30 @@
 #define DISPATCH_FFN_COMBINE_KERNEL_HPP
 
 #include "kernel_operator.h"
+#include "zbal_def.h"
 
 #include "zbal_catlass_compat.h"
 #include "catlass/catlass.hpp"
+// After catlass: zbal_dfc_layout.h marks its helpers __aicore__ when CATLASS_DEVICE is available.
+#include "zbal_dfc_layout.h"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
 #include "catlass/detail/callback.hpp"
 #include "catlass/gemm_coord.hpp"
+#include "dispatch_ffn_combine_kernel/utils/gemm_configs.hpp"
 #include "catlass/matrix_coord.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
 #include "dispatch_ffn_combine_kernel/utils/dispatch_policy_custom.hpp"
 #if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
 #include "dispatch_ffn_combine_kernel/utils/block_mmad_preload_async_fixpipe_quant.hpp"
 #endif
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+// Official dav-3510 GEMM legs (W4A8 weight prologue, official int8 GMM1/GMM2): a normal component
+// header. The W4A8 half is gated one level further on the A5 build, like its call sites below.
+#include "dispatch_ffn_combine_kernel/utils/gemm_official_legs.hpp"
+#endif
 #include "dispatch_ffn_combine_kernel/utils/copy_gm_to_l1_custom.hpp"
-#include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_row.hpp"
 #include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_v2.hpp"
 #include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_swiglu.hpp"
 #include "zbal_kernel_dispatch_ffn_combine_comm.h"
@@ -54,8 +62,24 @@ namespace Catlass::Gemm::Kernel {
 
 using namespace ZbalCam;
 
-constexpr uint16_t SYNCFLAGC2V = 9;
-constexpr uint16_t SYNCFLAGV2C = 10;
+using zbal::dfc::Align2;
+using zbal::dfc::Align8;
+using zbal::dfc::Align32;
+using zbal::dfc::Align128;
+using zbal::dfc::Align256;
+using zbal::dfc::Align512;
+using zbal::dfc::MxScaleSlotRow;
+using zbal::dfc::MxScaleTensorRow;
+using zbal::dfc::S1SlabBytes;
+using zbal::dfc::S2SlabBytes;
+using zbal::dfc::W1SlabBytes;
+using zbal::dfc::W2SlabBytes;
+
+// Device byte arithmetic runs in int64; the shared helpers work on uint64.
+__aicore__ inline int64_t DfcAlign512(int64_t bytes)
+{
+    return static_cast<int64_t>(Align512(static_cast<uint64_t>(bytes)));
+}
 
 // Upper bound on the m extent of a single Mmad call. The historical 16-row
 // cap worked around an output-tile corruption that was root-caused to the
@@ -80,11 +104,12 @@ __aicore__ inline void SPIN_WAIT_CYCLES()
 }
 
 template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_ = BlockMmad_,
-          class ScenarioPolicy_ = ZbalCam::PrefillPolicy>
+          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 class DispatchFFNCombineKernel
 {
 public:
+    static constexpr bool kIsW4A8 = QuantMode_ == QUANT_MXFP4_W4A8;
+    static constexpr uint32_t kBWeightBits = kIsW4A8 ? 4u : 8u;
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
     // Under 3510 the legacy BlockMmad template is not instantiable; the fp8
     // TUs pass the official OffBlock wrapper as BlockMmad_ and derive the
@@ -97,7 +122,7 @@ public:
     using ElementA = typename BlockMmad_::ElementA::Element;
     using LayoutA = Catlass::layout::RowMajor;
     using ElementB = typename BlockMmad_::ElementB::Element;
-    using LayoutB = Catlass::layout::zN;  // fp8 TUs pass zN (Nz_ template param)
+    using LayoutB = std::conditional_t<kIsW4A8, Catlass::layout::ColumnMajor, Catlass::layout::zN>;
     using ElementC = typename BlockMmad_::ElementC::Element;
     using LayoutC = Catlass::layout::RowMajor;
     using ElementAccumulator = float;
@@ -162,6 +187,7 @@ public:
         int32_t ubMoveNum;
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
         uint32_t balanceToken = 0;
+        float swigluLimit = 0.0f;
         GM_ADDR epMetaGM;  // raw pointer, dereferenced only by AIV cores
         __gm__ uint64_t *profBuf = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
         uint64_t profTracePerCore = 0;       // ring capacity per core
@@ -290,6 +316,15 @@ public:
     }
 
 private:
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    // Official dav-3510 GEMM legs (utils/gemm_official_legs.hpp): the W4A8 weight prologue (A5 builds
+    // only) and the official int8 GMM1/GMM2 drive this instance's resource, workspace views, core
+    // identity and the plan/wait helpers, so the kernel befriends them instead of splicing their bodies
+    // into its class. A3's int8 route is the legacy BlockMmad chain in this class, not these legs.
+    template <class> friend struct official::Legs;
+    using OfficialLegs = official::Legs<DispatchFFNCombineKernel>;
+#endif
+
     CATLASS_DEVICE void initBuffer(Params const &params)
     {
         workspaceInfo = WorkspaceInfo(params);
@@ -316,7 +351,7 @@ private:
         constexpr bool kMxRequant = Gemm::Tile::IsMxFp8Payload<ElementD1>::value;
         const uint32_t k2 = static_cast<uint32_t>(params.problemShape.n()) / 2;
         if constexpr (kMxRequant) {
-            return static_cast<int64_t>(row) * ((k2 + 511u) & ~511u);
+            return static_cast<int64_t>(row) * DfcAlign512(k2);
         } else {
             return static_cast<int64_t>(row) * k2;
         }
@@ -563,8 +598,7 @@ private:
             return;
         }
         for (; syncLoopIdx <= static_cast<int32_t>(targetGroup); syncLoopIdx++) {
-            int32_t flag_id = static_cast<int32_t>(ZBAL_CATCHUP_ID_BASE) +
-                              syncLoopIdx / CROSS_CORE_FLAG_MAX_SET_COUNT;
+            int32_t flag_id = static_cast<int32_t>(ZBAL_CATCHUP_ID_BASE) + syncLoopIdx / CROSS_CORE_FLAG_MAX_SET_COUNT;
             AscendC::CrossCoreWaitFlag<0x2>(flag_id);
         }
     }
@@ -592,17 +626,20 @@ private:
         // e4m3 made the e5m2 TU decode e5m2-encoded A/B bytes as e4m3 -
         // near-zero garbage gmC with fully live inputs (python quantizes both
         // the moe A and the w1/w2 B payloads by the TU's fmt).
-        using OffElem = ElementA;
+        using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
         using OffC = half;  // gmC region is fp16: the AIV epilogues decode it via the kernel-level CType
                             // (hardcoded float16_t), NOT the TU's CType_ - bf16 bytes read as fp16 = garbage
-        using TagA = Catlass::layout::RowMajor;
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
         const uint32_t nTotal = params.problemShape.n();
         const uint32_t kTotal = params.problemShape.k();
         const uint32_t kb = (kTotal + 31) / 32;
-        const uint32_t kbRow = (kb + 31) & ~31u;  // python pads each scale row to 32B
+        // Scale row strides, grouped per zbal_dfc_layout.h: 4-bit weights keep a 32B-padded row, 8-bit
+        // scales pack 2 per group and 4-bit scales 8 per group.
+        const uint32_t kbRow = static_cast<uint32_t>(Align32(kb));
+        const uint32_t kbPairRow = static_cast<uint32_t>(Align2(kb));
+        const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
         // Hand-rolled equivalents of MakeMxScaleLayout (its 3510 section is
         // unreachable here: tla/layout.hpp latched its include guard while
         // CATLASS_ARCH was still the native 2201). Formulas copied verbatim
@@ -611,28 +648,31 @@ private:
         //   B: shape ((2, kb/2), cols), stride ((1, 2), RoundUp(kb,2))
         auto layoutScaleA = tla::MakeLayout(
             tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-            tla::MakeStride((kb + 1) / 2 * 2, tla::MakeStride(Int<1>{}, Int<2>{})),
+            tla::MakeStride(kIsW4A8 ? kbRow : kbPairRow, tla::MakeStride(Int<1>{}, Int<2>{})),
             tla::MakeShape(static_cast<uint32_t>(1), kb));
         auto layoutScaleB = tla::MakeLayout(
             tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
-            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), (kb + 1) / 2 * 2),
+            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kIsW4A8 ? kbGroupRow : kbPairRow),
             tla::MakeShape(kb, nTotal));
-        using TileCopyT = Gemm::Tile::PackedMxTileCopyTla<
-            OffArch, OffElem, TagA, OffElem, TagB, OffScale, decltype(layoutScaleA), OffScale,
-            decltype(layoutScaleB), OffC, TagC, uint8_t>;
-        using OffDispatch = Gemm::MmadMx<OffArch, true, 16>;
-        using OffL1 = tla::Shape<Int<256>, Int<256>, Int<256>>;
-        using OffL0 = tla::Shape<Int<256>, Int<256>, Int<128>>;
-        using OffBlock =
-            Catlass::Gemm::Block::BlockMmadTla<OffDispatch, OffL1, OffL0, OffElem, OffElem, OffC, uint8_t, TileCopyT>;
+        using ScaleLA = decltype(layoutScaleA);
+        using ScaleLB = decltype(layoutScaleB);
+        using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
+        using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
+        using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
-        // Every Arch::Resource carves A1/A2/B2/CO1 buffers off the same
-        // per-core global TPipe, so per-function constructions would multiply
-        // the queue allocations. Reuse the kernel-entry member: the AtlasA2 and
-        // Ascend950 resource layouts are identical and its reservations cover
-        // the official block.s needs.
+        // Tile shapes are compile-time choices, so prove they fit the on-chip buffers before the block is built.
+        // Limits come from OffArch (950: L0C 256K), the arch the block is instantiated on; the kernel-level
+        // ArchTag stays AtlasA2 (L0C 128K) for the legacy paths and would false-fail the 256x256 fp32 tile.
+        static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC L0C tile exceeds L0C");
+        static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC L1 usage exceeds L1");
+        static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE, "DFC L0A tile exceeds L0A");
+        static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE, "DFC L0B tile exceeds L0B");
         Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
         OffBlock offBlock(offResource);
+        if constexpr (kIsW4A8) {
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(8);
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(24);
+        }
 
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -652,24 +692,26 @@ private:
             Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
 
             // local slab for home experts, prefetch slot for foreign experts
-            int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
-            uint32_t kbRowB = ((kTotal + 255) / 256) * 8;
+            uint32_t kbRowB = static_cast<uint32_t>(MxScaleSlotRow(kTotal));
             int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * kbRowB;
             const uint32_t eid1 = PlanExpert(params, groupIdx);
             const int32_t slot1 = PlanSlot(params, groupIdx);
-            const uint64_t w1Base1 = PlanWeightBase(params, slot1, 0);
             const uint64_t s1Base1 = PlanWeightBase(params, slot1, 1);
             const int64_t slab1 = PlanSlabIdx(params, eid1, slot1);
             AscendC::GlobalTensor<OffElem> ogmB;
-            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w1Base1) + slab1 * perExpertB);
+            if constexpr (!kIsW4A8) {
+                int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
+                const uint64_t w1Base1 = PlanWeightBase(params, slot1, 0);
+                ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w1Base1) + slab1 * perExpertB);
+                if (currentM <= L1TileShape::M) {
+                    ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                }
+            }
             AscendC::GlobalTensor<OffScale> ogmScaleB;
             ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(s1Base1) + slab1 * perExpertScaleB);
-            if (currentM <= L1TileShape::M) {
-                ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            if (kIsW4A8 || currentM <= L1TileShape::M) {
                 ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
-            auto tB =
-                tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
             auto tScaleB = tla::MakeTensor(
                 ogmScaleB,
                 tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (kbRowB + 1) / 2), nTotal),
@@ -692,7 +734,7 @@ private:
                                         tla::MakeStride(kTotal, Int<1>{}));
             auto layScaleA = tla::MakeLayout(
                 tla::MakeShape(currentM, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-                tla::MakeStride((kb + 1) / 2 * 2, tla::MakeStride(Int<1>{}, Int<2>{})),
+                tla::MakeStride(kIsW4A8 ? kbRow : kbPairRow, tla::MakeStride(Int<1>{}, Int<2>{})),
                 tla::MakeShape(currentM, kb));
             auto layC = tla::MakeLayout<OffC, TagC>(currentM, nTotal);
             auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
@@ -708,19 +750,23 @@ private:
             blockScheduler1.Update(GemmCoord{currentM, nTotal, kTotal},
                                    MakeCoord(L1TileShape::M, L1TileShape::N));
             uint32_t coreLoops = blockScheduler1.GetCoreLoops();
-            uint32_t startLoopIdx =
-                ((coreIdx < startCoreIdx1) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx1;
+            uint32_t startLoopIdx = ((coreIdx < startCoreIdx1) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx1;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
                 GemmCoord blockCoord = blockScheduler1.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler1.GetActualBlockShape(blockCoord);
+                GemmCoord blockShape = blockScheduler1.GetActualBlockShape(blockCoord);
                 uint32_t mOff = blockCoord.m() * L1TileShape::M;
                 uint32_t nOff = blockCoord.n() * L1TileShape::N;
-                auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(actualBlockShape.m(), kTotal));
-                auto tbB = tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, actualBlockShape.n()));
-                auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(actualBlockShape.m(), kb));
-                auto tbScB = tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, actualBlockShape.n()));
-                auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(actualBlockShape.m(), actualBlockShape.n()));
-                offBlock(tbA, tbB, tbC, GemmCoord{actualBlockShape.m(), actualBlockShape.n(), kTotal}, tbScA, tbScB);
+                auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
+                auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
+                auto tbScB = tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, blockShape.n()));
+                auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(blockShape.m(), blockShape.n()));
+                if constexpr (kIsW4A8) {
+                    offBlock(tbA, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+                } else {
+                    auto tB = tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
+                    auto tbB = tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, blockShape.n()));
+                    offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+                }
             }
             startCoreIdx1 = (startCoreIdx1 + coreLoops) % coreNum;
             AscendC::PipeBarrier<PIPE_ALL>();
@@ -754,18 +800,17 @@ private:
         // Same TU-tracking element as Gmm1OfficialMx: the SwiGLU requant
         // encodes gmPermutedToken by the TU's fmt, so the e5m2 TU must decode
         // it as e5m2 here too (w2 B payloads likewise).
-        using OffElem = ElementA;
+        using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
         using OffC = half;  // same fp16 gmC2 contract: the combine epilogue reads gmC2 via the fp16 CType
-        using TagA = Catlass::layout::RowMajor;
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
         const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
         const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
         const uint32_t kb = (kTotal + 31) / 32;
-        const uint32_t permStride = (kTotal + 511) & ~511u;   // gmPermutedToken row stride
-        const uint32_t kbRowA = (kb + 31) & ~31u;             // gmXScale2 row stride
-        const uint32_t pairsB = (kb + 7) / 8 * 8;             // python pads B pairs to 4-pair tiles
+        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal));  // gmPermutedToken row stride
+        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));   // gmXScale2 row stride
+        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));    // python pads B pairs to 4-pair tiles
         struct MkScaleA {
             uint32_t kb;
             uint32_t kbRow;
@@ -793,23 +838,27 @@ private:
         MkScaleB mkScaleB{kb, pairsB, nTotal};
         auto layoutScaleA = mkScaleA(1);
         auto layoutScaleB = mkScaleB();
-        using TileCopyT = Gemm::Tile::PackedMxTileCopyTla<
-            OffArch, OffElem, TagA, OffElem, TagB, OffScale, decltype(layoutScaleA), OffScale,
-            decltype(layoutScaleB), OffC, TagC, uint8_t>;
-        using OffDispatch = Gemm::MmadMx<OffArch, true, 16>;
-        using OffL1 = tla::Shape<Int<256>, Int<256>, Int<256>>;
-        using OffL0 = tla::Shape<Int<256>, Int<256>, Int<128>>;
-        using OffBlock =
-            Catlass::Gemm::Block::BlockMmadTla<OffDispatch, OffL1, OffL0, OffElem, OffElem, OffC, uint8_t, TileCopyT>;
+        using ScaleLA = decltype(layoutScaleA);
+        using ScaleLB = decltype(layoutScaleB);
+        using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
+        using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
+        using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
-        // Same resource reuse as Gmm1OfficialMx: no second/third allocation off
-        // the per-core global TPipe - the kernel-entry legacy member is the
-        // single resource for the whole AIC half (see Gmm1OfficialMx).
+        // Tile shapes are compile-time choices, so prove they fit the on-chip buffers before the block is built.
+        // Limits come from OffArch (950: L0C 256K), the arch the block is instantiated on; the kernel-level
+        // ArchTag stays AtlasA2 (L0C 128K) for the legacy paths and would false-fail the 256x256 fp32 tile.
+        static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC L0C tile exceeds L0C");
+        static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC L1 usage exceeds L1");
+        static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE, "DFC L0A tile exceeds L0A");
+        static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE, "DFC L0B tile exceeds L0B");
         Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
         OffBlock offBlock(offResource);
+        if constexpr (kIsW4A8) {
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(8);
+            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(24);
+        }
 
         // Per-expert w2 payload slab [k2,n2] + scale rows [n2,pairsB].
-        int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
         int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * pairsB;
 
         const uint32_t groups2 = PlanGroupCount(params);
@@ -842,22 +891,26 @@ private:
             }
 
             AscendC::GlobalTensor<OffElem> ogmA;
-            ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrPermutedToken) +
-                                 gmGroupOffsetA);
+            ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrPermutedToken) + gmGroupOffsetA);
             AscendC::GlobalTensor<OffScale> ogmScaleA;
             ogmScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(workspaceInfo.ptrXScale2) +
                                       (gmGroupOffsetA / permStride) * kbRowA);
             const uint32_t eid2 = PlanExpert(params, groupIdx);
             const int32_t slot2 = PlanSlot(params, groupIdx);
-            const uint64_t w2Base2 = PlanWeightBase(params, slot2, 2);
             const uint64_t s2Base2 = PlanWeightBase(params, slot2, 3);
             const int64_t slab2 = PlanSlabIdx(params, eid2, slot2);
             AscendC::GlobalTensor<OffElem> ogmB;
-            ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w2Base2) + slab2 * perExpertB);
+            if constexpr (!kIsW4A8) {
+                int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
+                const uint64_t w2Base2 = PlanWeightBase(params, slot2, 2);
+                ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w2Base2) + slab2 * perExpertB);
+                if (currentM <= L1TileShape::M) {
+                    ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                }
+            }
             AscendC::GlobalTensor<OffScale> ogmScaleB;
             ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(s2Base2) + slab2 * perExpertScaleB);
-            if (currentM <= L1TileShape::M) {
-                ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            if (kIsW4A8 || currentM <= L1TileShape::M) {
                 ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
             AscendC::GlobalTensor<OffC> ogmC;
@@ -873,8 +926,6 @@ private:
                                         tla::MakeStride(permStride, Int<1>{}));
             auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
             auto tScaleA = tla::MakeTensor(ogmScaleA, mkScaleA(currentM), Arch::PositionGM{});
-            auto tB =
-                tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
             auto tScaleB = tla::MakeTensor(ogmScaleB, mkScaleB(), Arch::PositionGM{});
             auto tC = tla::MakeTensor(ogmC, tla::MakeLayout<OffC, TagC>(currentM, nTotal), Arch::PositionGM{});
 
@@ -884,21 +935,20 @@ private:
             bool participated = startLoopIdx < coreLoops;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+                GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
                 uint32_t mOff = blockCoord.m() * L1TileShape::M;
                 uint32_t nOff = blockCoord.n() * L1TileShape::N;
-                auto tbA =
-                    tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(actualBlockShape.m(), kTotal));
-                auto tbB =
-                    tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, actualBlockShape.n()));
-                auto tbScA =
-                    tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(actualBlockShape.m(), kb));
-                auto tbScB =
-                    tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, actualBlockShape.n()));
-                auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff),
-                                        tla::MakeShape(actualBlockShape.m(), actualBlockShape.n()));
-                offBlock(tbA, tbB, tbC,
-                         GemmCoord{actualBlockShape.m(), actualBlockShape.n(), kTotal}, tbScA, tbScB);
+                auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
+                auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
+                auto tbScB = tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, blockShape.n()));
+                auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(blockShape.m(), blockShape.n()));
+                if constexpr (kIsW4A8) {
+                    offBlock(tbA, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+                } else {
+                    auto tB = tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
+                    auto tbB = tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, blockShape.n()));
+                    offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+                }
             }
             // Catch-up release must be round-ordered: one flag id carries
             // CROSS_CORE_FLAG_MAX_SET_COUNT rounds, so a fast core's set for a
@@ -924,13 +974,6 @@ private:
         }
     }
 #endif  // CATLASS_ARCH 3510
-
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-// A5 int8 official dav-3510 GEMM route - fully decoupled from the A3/2201
-// world (see the fragment header). Only the int8 TUs instantiate these
-// members, via the if-constexpr flavor dispatch in GMM1/GMM2 below.
-#include "dispatch_ffn_combine_kernel/utils/gemm_official_int8.hpp"
-#endif
 
     // Prefetch the leading groups' B1 weights into the shared L2. 
     CATLASS_DEVICE
@@ -967,7 +1010,7 @@ private:
             if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
                 Gmm1OfficialMx(params, coreIdx, coreNum, syncgmmIdx, syncGroupIdx);
             } else {
-                Gmm1OfficialInt8(params, coreIdx, coreNum, syncgmmIdx, syncGroupIdx);
+                OfficialLegs::Gmm1OfficialInt8(*this, params, coreIdx, coreNum, syncgmmIdx, syncGroupIdx);
             }
         }
 #else
@@ -1069,7 +1112,7 @@ private:
 
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+                GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
                 // Compute initial location in logical coordinates
                 MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
                 MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
@@ -1080,10 +1123,8 @@ private:
                 int64_t gmOffsetS =
                     blockCoord.n() * L1TileShape::N;  // scale slab offset lives in the base
                 if (currentM > 0) {
-                    for (uint32_t mBase = 0; mBase < actualBlockShape.m(); mBase += MMAD_SAFE_M) {
-                        uint32_t mRows = (actualBlockShape.m() - mBase < MMAD_SAFE_M)
-                                             ? actualBlockShape.m() - mBase
-                                             : MMAD_SAFE_M;
+                    for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
+                        uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
                         // MX fp8: A scale rows mirror gmA rows (gmXScale8, row stride
                         // Align32(Ceil(K/32))); B scale = w1 e8m0 scale packed k-tile
                         // outer per expert ([kTile][nGroup][pair][16n][2], one k-tile
@@ -1095,7 +1136,7 @@ private:
                         uint32_t bScaleKBRowTotal = 0;
                         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
                             uint32_t fullKb = (params.problemShape.k() + 31) / 32;
-                            uint32_t scaleRowBytes = (fullKb + 31) & ~31u;
+                            uint32_t scaleRowBytes = static_cast<uint32_t>(Align32(fullKb));
                             int64_t rowAbs =
                                 (gmGroupOffsetA + gmOffsetA) / params.problemShape.k() + static_cast<int64_t>(mBase);
                             gmMxScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(workspaceInfo.ptrMoeXScale8) +
@@ -1111,15 +1152,13 @@ private:
                             uint32_t tileKb = BlockMmad::L1TileShape::K / 32;
                             uint32_t kbRowTotal = kTilesTotal * tileKb;
                             int64_t perExpert = static_cast<int64_t>(params.problemShape.n()) * kbRowTotal;
-                            int64_t nTileOff =
-                                static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal;
+                            int64_t nTileOff = static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal;
                             gmMxScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(s1BaseG1) +
                                                        bSlabG1 * perExpert + nTileOff);
                             bScaleKTilteStride = tileKb;
                             bScaleKBRowTotal = kbRowTotal;
                         }
-                        LayoutA layoutAChunk =
-                            params.layoutA.GetTileLayout(MakeCoord(mRows, params.problemShape.k()));
+                        LayoutA layoutAChunk = params.layoutA.GetTileLayout(MakeCoord(mRows, params.problemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
 
                         // A rows are written by the AIV dispatch without invalidating this core's L2: bypass it.
@@ -1137,7 +1176,7 @@ private:
                         gmChunkC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                         blockMmad(gmChunkA, layoutAChunk, gmB1[gmOffsetB], layoutB1, gmChunkC, layoutCChunk,
                                   gmS[gmOffsetS], layoutScale,
-                                  GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, -1, 0, gmMxScaleA,
+                                  GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA,
                                   gmMxScaleB, bScaleKTilteStride, bScaleKBRowTotal);
                     }
                 }
@@ -1179,7 +1218,7 @@ private:
         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
             Gmm2OfficialMx(params);
         } else {
-            Gmm2OfficialInt8(params);
+            OfficialLegs::Gmm2OfficialInt8(*this, params);
         }
 #else
         // Total span was opened in operator()<AIC> before the entry V2C wait;
@@ -1267,7 +1306,7 @@ private:
 
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
+                GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
 
                 // Compute initial location in logical coordinates
                 MatrixCoord offsetA{blockCoord.m() * L1TileShape2::M, blockCoord.k() * L1TileShape2::K};
@@ -1279,12 +1318,9 @@ private:
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
                 int64_t gmOffsetS = blockCoord.n() * L1TileShape2::N;  // scale slab offset lives in the base
                 if (currentM > 0) {
-                    for (uint32_t mBase = 0; mBase < actualBlockShape.m(); mBase += MMAD_SAFE_M) {
-                        uint32_t mRows = (actualBlockShape.m() - mBase < MMAD_SAFE_M)
-                                             ? actualBlockShape.m() - mBase
-                                             : MMAD_SAFE_M;
-                        LayoutA layoutAChunk = params.layoutA2.GetTileLayout(
-                            MakeCoord(mRows, inGroupProblemShape.k()));
+                    for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
+                        uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
+                        LayoutA layoutAChunk = params.layoutA2.GetTileLayout(MakeCoord(mRows, inGroupProblemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
                         // MX fp8 GMM2: A scale rows mirror the permuted-token rows
                         // (gmXScale2, row stride Align32(Ceil(k2/32))); B scale = w2 e8m0
@@ -1295,19 +1331,17 @@ private:
                         uint32_t bScaleKBRowTotal2 = 0;
                         if constexpr (kGmm2Mx) {
                             uint32_t fullKb2 = (k2 + 31) / 32;
-                            uint32_t scaleRowBytes2 = (fullKb2 + 31) & ~31u;
+                            uint32_t scaleRowBytes2 = static_cast<uint32_t>(Align32(fullKb2));
                             int64_t rowAbs = (gmGroupOffsetA + gmOffsetA) / inGroupProblemShape.k() +
                                              static_cast<int64_t>(mBase);
                             gmMxScaleA2.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(workspaceInfo.ptrXScale2) +
                                                         rowAbs * scaleRowBytes2);
                             // Same official ColumnMajor-isB [N, kbRow] layout as GEMM1.
-                            uint32_t kTiles2 =
-                                (k2 + BlockMmad2::L1TileShape::K - 1) / BlockMmad2::L1TileShape::K;
+                            uint32_t kTiles2 = (k2 + BlockMmad2::L1TileShape::K - 1) / BlockMmad2::L1TileShape::K;
                             uint32_t tileKb2 = BlockMmad2::L1TileShape::K / 32;
                             uint32_t kbRowTotal2 = kTiles2 * tileKb2;
                             int64_t perExpert2 = static_cast<int64_t>(n2) * kbRowTotal2;
-                            int64_t nTileOff2 =
-                                static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal2;
+                            int64_t nTileOff2 = static_cast<int64_t>(blockCoord.n()) * L1TileShape::N * kbRowTotal2;
                             gmMxScaleB2.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(s2BaseG2) +
                                                         bSlabG2 * perExpert2 + nTileOff2);
                             bScaleKTilteStride2 = tileKb2;
@@ -1329,7 +1363,7 @@ private:
                         gmChunkA2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                         blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk,
                                   gmS2[gmOffsetS], layoutScale,
-                                  GemmCoord{mRows, actualBlockShape.n(), actualBlockShape.k()}, -1, 0, gmMxScaleA2,
+                                  GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA2,
                                   gmMxScaleB2, bScaleKTilteStride2, bScaleKBRowTotal2);
                     }
                 }
@@ -1407,8 +1441,7 @@ private:
                 AscendC::GlobalTensor<int32_t> slotGm;
                 slotGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(slotBase));
                 do {
-                    AscendC::LocalTensor<int32_t> vecUb(
-                        AscendC::TPosition::VECIN, vBuf, slotDwords);
+                    AscendC::LocalTensor<int32_t> vecUb(AscendC::TPosition::VECIN, vBuf, slotDwords);
                     AscendC::DataCopy(vecUb, slotGm, slotDwords);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
@@ -1495,8 +1528,7 @@ private:
             uint32_t totalSlotsBytes = params.EP * metaSlotSize_;
             uint32_t totalSlotsDwords = totalSlotsBytes / sizeof(int32_t);
 
-            GM_ADDR slotsBase = GetZbalStateAddr(&epZbalContext_, params.rank,
-                DFC_STATE_DISPATCH_GVA_OFFSET);
+            GM_ADDR slotsBase = GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_DISPATCH_GVA_OFFSET);
             AscendC::GlobalTensor<int32_t> slotsGm;
             slotsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(slotsBase));
 
@@ -1846,12 +1878,11 @@ private:
     {
         const int64_t kBytes = params.problemShape.k();
         const int64_t nBytes = params.problemShape.n();
-        per[0] = kBytes * nBytes;
-        per[2] = (nBytes / 2) * kBytes;
+        per[0] = static_cast<int64_t>(W1SlabBytes(kBytes, nBytes, kBWeightBits));
+        per[2] = static_cast<int64_t>(W2SlabBytes(kBytes, nBytes, kBWeightBits));
         if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            per[1] = nBytes * ((kBytes + 255) / 256 * 8);
-            const int64_t kb2 = (nBytes / 2 + 31) / 32;
-            per[3] = kBytes * ((kb2 + 7) / 8 * 8);
+            per[1] = static_cast<int64_t>(S1SlabBytes(kBytes, nBytes));
+            per[3] = static_cast<int64_t>(S2SlabBytes(kBytes, nBytes));
         } else {
             per[1] = nBytes * static_cast<int64_t>(sizeof(ElementScale));
             per[3] = kBytes * static_cast<int64_t>(sizeof(ElementScale));
@@ -1940,7 +1971,7 @@ private:
         if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
             // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
             int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
-            int64_t scaleRow = (scaleBytes + 31) & ~31;
+            int64_t scaleRow = static_cast<int64_t>(Align32(scaleBytes));
             CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow], gmRemoteA[gmOffsetPeer],
                                  static_cast<int32_t>(rows), params.problemShape.k());
         } else {
@@ -1981,7 +2012,7 @@ private:
         __gm__ int32_t *srcOff = reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcOff);
         int64_t scaleRow = 0;
         if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            scaleRow = ((static_cast<int64_t>(params.problemShape.k()) + 31) / 32 + 31) & ~31;
+            scaleRow = static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()));
         }
 
         // Same pull partition as the identity path: lane c serves source c % R at slice c / R of pullQ
@@ -1990,6 +2021,9 @@ private:
         const uint32_t pullQ = ResolvePullSlices(params);
         const bool pullSliced = ScenarioPolicy::kMultiCorePull && coreNum >= R && pullQ > 1;
 
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        [[maybe_unused]] uint32_t prologueStartCore = 0;
+#endif
         for (uint32_t listIdx = 0; listIdx < groups; listIdx++) {
             const uint32_t currentM = PlanGroupM(params, listIdx);
             const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * 4 + 1]);
@@ -2036,6 +2070,11 @@ private:
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
             syncgmm1Idx++;
 
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+            if constexpr (kIsW4A8) {
+                OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+            }
+#endif
             AccumDequantSums(listIdx, currentM, gran, params.maxOutputSize, dequantSum1, dequantSum2);
         }
     }
@@ -2132,13 +2171,11 @@ private:
         // offset is derived from the published moe GVA. All copies must stay in
         // lockstep.
         {
-            uint64_t alignedMoe = ((static_cast<uint64_t>(params.maxOutputSize) *
-                (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512) + 511) & ~511ULL);
-            uint64_t mxScaleRow = ((static_cast<uint64_t>(params.problemShape.k()) + 31) / 32 + 31) & ~31ULL;
-            uint64_t alignedXScale8 =
-                ((static_cast<uint64_t>(params.maxOutputSize) * mxScaleRow + 511) & ~511ULL);
-            uint64_t alignedScale = ((static_cast<uint64_t>(params.maxOutputSize) *
-                sizeof(float) + 511) & ~511ULL);
+            uint64_t alignedMoe = Align512(static_cast<uint64_t>(params.maxOutputSize) *
+                                           (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512));
+            uint64_t mxScaleRow = MxScaleTensorRow(params.problemShape.k());
+            uint64_t alignedXScale8 = Align512(static_cast<uint64_t>(params.maxOutputSize) * mxScaleRow);
+            uint64_t alignedScale = Align512(static_cast<uint64_t>(params.maxOutputSize) * sizeof(float));
             uint64_t combOff = alignedMoe + alignedXScale8 + alignedScale;
             for (int32_t r = 0; r < params.EP; r++) {
                 remoteCombineGva_[r] = remoteMoeGva_[r] + combOff;
@@ -2242,6 +2279,9 @@ private:
         syncgmm1Idx++;
 
         uint32_t prevGroupSum1 = 0, dequantSum1 = 0, dequantSum2 = 0;
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        [[maybe_unused]] uint32_t prologueStartCore = 0;
+#endif
 
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
         if (BalanceEnabled(params)) {
@@ -2252,8 +2292,7 @@ private:
                 if (pullSliced) {
                     // Rows split evenly, remainder over the low slices
                     if (pullSlice < pullQ) {
-                        const int32_t srcBaseRow =
-                            static_cast<int32_t>(pullSrc - 1) * params.expertPerRank + groupIdx;
+                        const int32_t srcBaseRow = static_cast<int32_t>(pullSrc - 1) * params.expertPerRank + groupIdx;
                         uint32_t rowStart = prevGroupSum1 + (pullSrc == 0 ? 0 : cumsumMM(srcBaseRow));
                         if (rowStart < params.maxOutputSize) {
                             uint32_t rows = tokenPerExpert(tokenPerExpertLayout(pullSrc, params.rank, groupIdx));
@@ -2297,6 +2336,11 @@ private:
                 AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
                 syncgmm1Idx++;
 
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+                if constexpr (kIsW4A8) {
+                    OfficialLegs::ProduceW4A8Weight(*this, params, groupIdx, false, prevGroupSum1, prologueStartCore);
+                }
+#endif
                 prevGroupSum1 += currentM;
 
                 AccumDequantSums(static_cast<uint32_t>(groupIdx), currentM, params.epilogueGranularity,
@@ -2304,6 +2348,13 @@ private:
             }
         }  // identity pull (else of the balanced pull)
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+
+        if constexpr (kIsW4A8) {
+            // Retire GMM1's last returned credit before GMM2 initializes the same id.
+            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
+        }
+#endif
 
         // Copy expert token counts to output (core 0 only).  Moved here from
         // before CrossCoreSetFlag to avoid delaying AIC GMM1 start.
@@ -2326,7 +2377,7 @@ private:
         uint32_t xScale2Row = 0;
         if constexpr (kMxRequant) {
             uint32_t fullKb2 = (static_cast<uint32_t>(params.problemShape.n()) / 2 + 31) / 32;
-            xScale2Row = (fullKb2 + 31) & ~31u;
+            xScale2Row = static_cast<uint32_t>(Align32(fullKb2));
         }
 
         typename BlockEpilogue2::Params epilogueParams{
@@ -2345,6 +2396,11 @@ private:
         uint32_t n = params.problemShape.n();
         BlockEpilogue2 blockEpilogue2(resource, epilogueParams);
         BlockEpilogue1 blockEpilogue1(resource, n);
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        if constexpr (kIsW4A8) {
+            blockEpilogue1.UpdateParams(typename BlockEpilogue1::Params{params.swigluLimit});
+        }
+#endif
 
         // Synchronous wait: SwiGLU waits for GMM1 [1].
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
@@ -2400,6 +2456,18 @@ private:
 
         blockEpilogue1.Finalize();
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+
+        if constexpr (kIsW4A8) {
+            uint32_t startCore = 0;
+            uint32_t rowBase = 0;
+            for (uint32_t group = 0; group < PlanGroupCount(params); ++group) {
+                OfficialLegs::ProduceW4A8Weight(*this, params, group, true, rowBase, startCore);
+                rowBase += PlanGroupM(params, group);
+            }
+            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
+        }
+#endif
 
         CombineSetFlag();
 
@@ -2444,8 +2512,7 @@ private:
         // required: CombineV2 splits every m-tile across the two AIV subblocks.
         if (get_block_idx() == 0) {
             constexpr uint32_t kFlagSlot = 192 * 1024 - 32;
-            AscendC::LocalTensor<int32_t> flagUb =
-                resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
+            AscendC::LocalTensor<int32_t> flagUb = resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
             flagUb.SetValue(0, static_cast<int32_t>(crossRankFlagValue_));
             for (int32_t i = 1; i < 8; i++) {
                 flagUb.SetValue(i, 0);
@@ -2629,57 +2696,57 @@ private:
             expandedRowIdx = params.ptrWorkspace;
 
             {
-                int64_t sz = AlignUp(params.problemShape.m(), 256) * params.topK
+                int64_t sz = static_cast<int64_t>(Align256(params.problemShape.m())) * params.topK
                            * static_cast<int64_t>(sizeof(int32_t));
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrcumsumMM = params.ptrWorkspace + workspaceOffset;
 
             {
                 int64_t sz = static_cast<int64_t>(params.EP * params.EP * params.expertPerRank) * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // tokenPerExpert must come before perTokenScale to match the host
             // CalcDispatchFFNCombineWorkspaceSize layout (cumsumMM2→tokenPerExpert→perTokenScale1).
             ptrTokenPerExpert = params.ptrWorkspace + workspaceOffset;
             {
-                uint32_t numPerCoreWs = AlignUp(params.EP * params.expertPerRank, 128);
+                uint32_t numPerCoreWs = static_cast<uint32_t>(Align128(params.EP * params.expertPerRank));
                 int64_t sz = static_cast<int64_t>(params.EP * numPerCoreWs) * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             ptrPerTokenScale = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPerTokenScale2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * sizeof(ElementPerTokenScale);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             ptrC = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrC2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * n2 * sizeof(ElementC);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrA = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPermutedToken = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t permutedStride = (static_cast<int64_t>(k2) + 511) & ~511LL;
+                int64_t permutedStride = DfcAlign512(k2);
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * permutedStride;
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))] e8m0,
@@ -2690,9 +2757,9 @@ private:
             ptrXScale2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(k2) + 31) / 32;
-                int64_t scaleRow = (scaleBytes + 31) & ~31LL;
+                int64_t scaleRow = static_cast<int64_t>(Align32(scaleBytes));
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * scaleRow;
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrEprCumsum = params.ptrWorkspace + workspaceOffset;
 
@@ -2702,7 +2769,7 @@ private:
                 // spills the tail rows into softFlag/moeExpandedX row 0.
                 int64_t sz = static_cast<int64_t>(params.EP) * params.expertPerRank *
                              static_cast<int32_t>(sizeof(int32_t));
-                int64_t aligned = (sz + 511) & ~511;
+                int64_t aligned = DfcAlign512(sz);
                 workspaceOffset += aligned;
             }
 
@@ -2714,7 +2781,7 @@ private:
             ptrSoftFlagBase = reinterpret_cast<__gm__ float *>(params.ptrWorkspace + workspaceOffset);
             {
                 int64_t sz = static_cast<int64_t>(params.EP + 1) * sizeof(int32_t) * FLAGSTRIDE;
-                int64_t aligned = (sz + 511) & ~511;
+                int64_t aligned = DfcAlign512(sz);
                 workspaceOffset += aligned;
             }
 
@@ -2729,7 +2796,7 @@ private:
             ptrMoeExpandedX = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = moeSrcRows * (params.problemShape.k() + ALIGN_512);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // MXFP8 block-scale pull buffer: [moeSrcRows, Align32(Ceil(K/32))] int8 rows.
@@ -2738,22 +2805,22 @@ private:
             ptrMoeXScale8 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
-                int64_t scaleRow = (scaleBytes + 31) & ~31;
+                int64_t scaleRow = static_cast<int64_t>(Align32(scaleBytes));
                 int64_t sz = moeSrcRows * scaleRow;
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             ptrMoePerTokenScale = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = moeSrcRows * sizeof(float);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // Combine local workspace: dequantized output (replaces offsetD in exchange window).
             ptrCombineOutput = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.maxOutputSize) * n2 * static_cast<int64_t>(sizeof(ElementD2));
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // Prefill expert-balance plan tables: listCap = epr + S, slotCnt = S.
@@ -2764,56 +2831,58 @@ private:
             ptrPlanExpertList = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * 4 * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPlanListCumsum = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPlanEntrySrcCnt = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * params.EP * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPlanEntrySrcOff = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * params.EP * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPlanKeepRows = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(params.expertPerRank) * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrPlanMeta = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = 8 * sizeof(int32_t);
-                workspaceOffset += (sz + 511) & ~511;
+                workspaceOffset += DfcAlign512(sz);
             }
 
             const int64_t slotCnt = params.balanceToken != 0 ? static_cast<int64_t>(slots) : 0;
             ptrSlotW1 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = slotCnt * params.problemShape.k() * params.problemShape.n();
-                workspaceOffset += (sz + 511) & ~511;
+                int64_t sz = slotCnt * static_cast<int64_t>(W1SlabBytes(params.problemShape.k(),
+                                                                       params.problemShape.n(), kBWeightBits));
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrSlotS1 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = slotCnt * params.problemShape.n() *
-                             ((params.problemShape.k() + 255) / 256 * 8);
-                workspaceOffset += (sz + 511) & ~511;
+                int64_t sz =
+                    slotCnt * static_cast<int64_t>(S1SlabBytes(params.problemShape.k(), params.problemShape.n()));
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrSlotW2 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = slotCnt * (params.problemShape.n() / 2) * params.problemShape.k();
-                workspaceOffset += (sz + 511) & ~511;
+                int64_t sz = slotCnt * static_cast<int64_t>(W2SlabBytes(params.problemShape.k(),
+                                                                       params.problemShape.n(), kBWeightBits));
+                workspaceOffset += DfcAlign512(sz);
             }
             ptrSlotS2 = params.ptrWorkspace + workspaceOffset;
             {
-                const int64_t kb2 = (params.problemShape.n() / 2 + 31) / 32;
-                int64_t sz = slotCnt * params.problemShape.k() * ((kb2 + 7) / 8 * 8);
-                workspaceOffset += (sz + 511) & ~511;
+                int64_t sz =
+                    slotCnt * static_cast<int64_t>(S2SlabBytes(params.problemShape.k(), params.problemShape.n()));
+                workspaceOffset += DfcAlign512(sz);
             }
 
             // GM planner scratch (cnt/srcPrefix rows + alloc + allocMe): the
@@ -2826,17 +2895,17 @@ private:
                 ptrPlanGmSrcPrefix = params.ptrWorkspace + workspaceOffset;
                 if (balance) {
                     int64_t sz = ep * BalanceWindowInts(static_cast<uint32_t>(e) + 1) * sizeof(int32_t);
-                    workspaceOffset += (sz + 511) & ~511;
+                    workspaceOffset += DfcAlign512(sz);
                 }
                 ptrPlanGmAlloc = params.ptrWorkspace + workspaceOffset;
                 if (balance) {
                     int64_t sz = ep * BalanceWindowInts(static_cast<uint32_t>(e)) * sizeof(int32_t);
-                    workspaceOffset += (sz + 511) & ~511;
+                    workspaceOffset += DfcAlign512(sz);
                 }
                 ptrPlanGmAllocMe = params.ptrWorkspace + workspaceOffset;
                 if (balance) {
                     int64_t sz = e * sizeof(int32_t);
-                    workspaceOffset += (sz + 511) & ~511;
+                    workspaceOffset += DfcAlign512(sz);
                 }
             }
         }
@@ -2885,8 +2954,7 @@ private:
         // Set up peermem layout now that we know the window size.
         peermemInfo = PeermemInfo(params, epZbalContext_);
         // tokenPerExpert uses workspace buffer for combined cross-rank layout.
-        tokenPerExpert.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrTokenPerExpert));
+        tokenPerExpert.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrTokenPerExpert));
         tokenPerExpertLayout = Layout3D(AlignUp(params.EP * params.expertPerRank, ALIGN_128), params.expertPerRank);
 
         metaSlotSize_ = static_cast<uint32_t>(DFC_STATE_META_SLOT_SIZE);

@@ -166,10 +166,11 @@ public:
                                const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                bool isWeightNz, aclrtStream stream, int64_t flags,
-                               int64_t workspaceBytes, int64_t scenarioMode) noexcept override
+                               int64_t workspaceBytes, float swigluLimit, int64_t scenarioMode) noexcept override
     {
         (void)workspaceBytes;
         (void)scenarioMode;
+        (void)swigluLimit;
         (void)x;
         (void)weight1;
         (void)weight2;

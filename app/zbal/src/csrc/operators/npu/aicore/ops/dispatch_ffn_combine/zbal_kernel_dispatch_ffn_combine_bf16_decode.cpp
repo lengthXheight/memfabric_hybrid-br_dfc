@@ -75,7 +75,7 @@ extern "C" __global__ __aicore__ void dispatch_ffn_combine_bf16_decode(GM_ADDR x
     (void)srcDataType; // dtype selection moved to the host-side launcher dispatch
 
     {
-        DispatchFFNCombine<int8_t, int8_t, bfloat16_t, false, true, ZbalCam::DecodePolicy<false>> op;
+        DispatchFFNCombine<int8_t, int8_t, bfloat16_t, false, true, QUANT_BF16_2_INT8, ZbalCam::DecodePolicy<false>> op;
         op.Init(x, weight1, weight2, expertId, scale1, scale2, probs, c, expertTokenNums, workspaceGM, tilingGM,
                 epMetaGM, execFlag);
         op.Process();

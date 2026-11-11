@@ -24,6 +24,7 @@ import argparse
 import inspect
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -36,6 +37,7 @@ import torch.distributed as dist
 import torch_npu
 
 from utils import bench_kineto, hash_tensor, init_dist
+from fp4_reference import fp4_roundtrip, prepare_w1_fp4, self_check_fp4
 
 torch_npu.npu.config.allow_internal_format = True
 
@@ -109,6 +111,8 @@ def scale_from_float_to_int64(scale):
 # payload = clamp(x/scale, ±fp8_max) rounded to fp8 (catlass ex53 semantics).
 # ---------------------------------------------------------------------------
 W1_FP8_FMT = None  # None = int8 W8A8; "e4m3"/"e5m2" = MXFP8 weight1 (zbal-dfc only)
+W4A8 = False
+SWIGLU_LIMIT = 0.0
 # x dtype for the whole chain; --x-fp16 switches generate_data AND the
 # closed-form check to fp16 (zbal-dfc only; the contract covers both dtypes).
 X_DTYPE = torch.bfloat16
@@ -254,7 +258,10 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     s2_f = torch.rand((nle, hidden), dtype=torch.float32, device="npu") * 0.003 + 0.0015
     s1 = scale_from_float_to_int64(s1_f).contiguous()
     s2 = scale_from_float_to_int64(s2_f).contiguous()
-    if W1_FP8_FMT is not None:
+    if W4A8:
+        w1_nz, s1 = prepare_w1_fp4(w1, s1_f)
+        w2_nz, s2 = prepare_w1_fp4(w2, s2_f)
+    elif W1_FP8_FMT is not None:
         # The 3510 official Gmm1/Gmm2OfficialMx LayoutTagB=ColumnMajor expects
         # ND [n, k] storage; ZBAL_FP8_ND_B=0 falls back to the zN packing (A/B check).
         nd_b = os.environ.get("ZBAL_FP8_ND_B", "1") not in ("", "0")
@@ -388,10 +395,10 @@ def _ref_weight_batch(ls, bank_q, fp8_fmt, fp8_w1_q, fp8_w2_q):
         return w1_e, w2_e
     w1_raw, s1_q = fp8_w1_q
     w1s = w1_raw[ls_t].float() * s1_q[ls_t].unsqueeze(1)
-    w1_e = mx_quant_along(w1s, fp8_fmt, axis=1)[2]
+    w1_e = fp4_roundtrip(w1s, axis=1) if W4A8 else mx_quant_along(w1s, fp8_fmt, axis=1)[2]
     w2_raw, s2_q = fp8_w2_q
     w2s = w2_raw[ls_t].float() * s2_q[ls_t].unsqueeze(1)
-    w2_e = mx_quant_along(w2s, fp8_fmt, axis=1)[2]
+    w2_e = fp4_roundtrip(w2s, axis=1) if W4A8 else mx_quant_along(w2s, fp8_fmt, axis=1)[2]
     return w1_e, w2_e
 
 
@@ -412,8 +419,52 @@ def reference_on_cpu():
     return "950" not in name
 
 
+def reference_cast_check(rank, device):
+    """Installed cast parity; this does not inspect DFC's internal vector instructions."""
+    values = torch.tensor([0., 2. ** -25, 3 * 2. ** -25, 0.2506, 1.00048828125,
+                           1.00146484375, 1.00390625, 1.01171875, 65504.], dtype=torch.float32, device="cpu")
+    values = torch.cat((values, -values))
+    for dtype in (torch.float16, torch.bfloat16):
+        expected = values.to(dtype).view(torch.int16)
+        actual = values.to(device).to(dtype).cpu().view(torch.int16)
+        bad = int((actual != expected).sum())
+        print(f"REF_CAST rank={rank} dtype={dtype} bad={bad}/{values.numel()} scope=installed_cast_bits", flush=True)
+        if bad:
+            raise AssertionError("NPU cast differs from CPU RNE")
+    probes = torch.tensor([0., -0., 0.001953125, 0.0029296875, 0.0146484375, 0.5, 1., 1.0625,
+                           1.1875, 224., 448., -448., 4., -4., 2., -2.] * 4,
+                          dtype=torch.float32, device="cpu").view(2, 32)
+    cpu_payload, cpu_exp, _ = mx_quant_along(probes, "e4m3", 1)
+    dev_payload, dev_exp, _ = mx_quant_along(probes.to(device), "e4m3", 1)
+    bad_payload = int((cpu_payload.view(torch.uint8) != dev_payload.cpu().view(torch.uint8)).sum())
+    bad_scale = int((cpu_exp != dev_exp.cpu()).sum())
+    print(f"REF_CAST rank={rank} dtype=e4m3 payload_bad={bad_payload} scale_bad={bad_scale} "
+          "scope=installed_mx_cast_bits", flush=True)
+    if bad_payload or bad_scale:
+        raise AssertionError("NPU E4M3 payload/E8M0 exponent differs from CPU probes")
+
+
+def dtype_reference_report(rank, out, baseline, aligned):
+    for label, lhs, rhs in (("kernel_vs_aligned", out, aligned), ("aligned_vs_math", aligned, baseline)):
+        error = (lhs.float() - rhs.float()).abs()
+        amplitude = rhs.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-3)
+        nonfinite = int((~torch.isfinite(lhs)).sum() + (~torch.isfinite(rhs)).sum())
+        print(f"DTYPE_REF rank={rank} mode={MODE} x={X_DTYPE} comparison={label} diagnostic_only=1 "
+              f"max_row_rel={float((error / amplitude).max()):.6f} nonfinite={nonfinite}", flush=True)
+        if nonfinite:
+            raise AssertionError("W4A8 dtype reference contains nonfinite values")
+
+
+def reference_swiglu(y):
+    gate, up = y.chunk(2, dim=-1)
+    if W4A8 and SWIGLU_LIMIT > 0:
+        gate = gate.clamp(max=SWIGLU_LIMIT)
+        up = up.clamp(min=-SWIGLU_LIMIT, max=SWIGLU_LIMIT)
+    return torch.nn.functional.silu(gate) * up
+
+
 def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_w1_bank=None, x_mx=None,
-                           fp8_w2_bank=None, return_pairs=False, rank=None):
+                           fp8_w2_bank=None, return_pairs=False, rank=None, dtype_aligned=False):
     """Pure-torch fp32 reference of the dispatch_ffn_combine math chain.
 
     bank: rank_q -> (w1 int8 [nle,h,ffn], s1_f [nle,ffn], w2 [nle,ffn//2,h],
@@ -424,11 +475,8 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     MXFP8 mode: pass fp8_fmt + fp8_w1_bank / fp8_w2_bank (rank_q -> the raw
     int8 w1/w2) and x_mx (MX-quantize-dequant emulated x). The GMM2 leg
     mirrors the kernel's full fp8 chain: the SwiGLU output is MX-emulated
-    before @ dequant-w2.  Experts are bucketed by (token count, owner rank)
-    and computed in batched bmm chunks (weight transforms stay lazy - a
-    prebuilt fp32 bank for all ranks OOMs the device - and chunked to bound
-    the transient fp32 working set)."""
-    F = torch.nn.functional
+    before @ dequant-w2.  Experts run one owner and one expert at a time, keeping weight transforms
+    lazy to bound the transient fp32 working set."""
     # A3's device-side fp32 reference faults (507057) after the exact DFC op - run on host there.
     use_cpu = reference_on_cpu()
     out_dev = x.device
@@ -453,6 +501,7 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     # dead-pair attribution probe: the kernel's combine output equals this sum
     # minus whichever pairs landed in GMM1's dead tail.
     contribs = torch.zeros((bs * tk, h), dtype=torch.float32, device=x.device) if return_pairs else None
+    aligned_pairs = torch.zeros((bs * tk, h), dtype=torch.float32, device=x.device) if dtype_aligned else None
     # One owner at a time, one expert at a time, straight off the bank views. Grouping
     # experts into a batched GEMM cost three full passes over each weight (gather, fp32
     # cast, scale multiply = ~300 GiB per process at t2048xh7168) and made the reference
@@ -486,14 +535,25 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
                 w1_buf.copy_(bank_q[0][le])
                 w2_buf.copy_(bank_q[2][le])
                 y1 = (rows @ w1_buf) * bank_q[1][le]
-                hid = F.silu(y1[..., :g2]) * y1[..., g2:]
+                hid = reference_swiglu(y1)
                 y2 = (hid @ w2_buf) * bank_q[3][le]
             else:
                 # MXFP8: the weight round-trip is part of the chain, so it cannot be
                 # folded onto the output; keep the dequant+quant path per expert.
                 w1_e, w2_e = _ref_weight_batch([le], bank_q, fp8_fmt, fp8w1_q, fp8w2_q)
                 y1 = rows @ w1_e[0]
-                hid = F.silu(y1[..., :g2]) * y1[..., g2:]
+                if dtype_aligned:
+                    stored_y1 = y1.half().float()
+                    stored_hid = (reference_swiglu(stored_y1)).half().float()
+                    if not torch.isfinite(stored_y1).all() or not torch.isfinite(stored_hid).all():
+                        raise AssertionError("W4A8 FP16 GMM1/SwiGLU reference overflow")
+                    aligned_hid = mx_quant_along(stored_hid, "e4m3", axis=1)[2]
+                    stored_y2 = (aligned_hid @ w2_e[0]).half().to(X_DTYPE).float()
+                    if not torch.isfinite(stored_y2).all():
+                        raise AssertionError("W4A8 FP16 GMM2 reference overflow")
+                    aligned_yw = stored_y2 * wts_all.index_select(0, flat_t).unsqueeze(1)
+                    aligned_pairs.index_copy_(0, flat_t, aligned_yw)
+                hid = reference_swiglu(y1)
                 hid = mx_quant_along(hid, fp8_fmt, axis=1)[2]
                 y2 = hid @ w2_e[0]
             yw = y2 * wts_all.index_select(0, flat_t).unsqueeze(1)
@@ -517,6 +577,11 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
         out = out.to(out_dev)
         if contribs is not None:
             contribs = contribs.to(out_dev)
+    if dtype_aligned:
+        aligned = aligned_pairs.view(bs, tk, h)[:, 0].clone()
+        for slot in range(1, tk):
+            aligned += aligned_pairs.view(bs, tk, h)[:, slot]
+        return out, contribs, aligned.to(X_DTYPE).to(out_dev)
     if return_pairs:
         return out, contribs
     return out
@@ -533,6 +598,8 @@ def precision_report(rank, out, ref, rtol, eid=None, nle=0):
     # NaN compares False against any threshold - zero it so it counts as bad.
     nan_mask = ~torch.isfinite(out_f)
     bad_nonfinite = int(nan_mask.sum().item())
+    if W4A8:
+        bad_nonfinite += int((~torch.isfinite(ref)).sum().item())
     out_f = torch.where(nan_mask, torch.zeros_like(out_f), out_f)
     abs_err = (out_f - ref).abs()
     row_amp = ref.abs().amax(dim=1, keepdim=True).clamp_min(1e-3)
@@ -605,6 +672,7 @@ def precision_report(rank, out, ref, rtol, eid=None, nle=0):
                 br = float((m & bad_mask).sum().item()) / max(ntok, 1)
                 parts.append(f"e{e}:cnt{int(cnt_all[e].item())}:tok{ntok}:bad{br:.2f}")
             print(f"EXPLOAD rank={rank} bad={nbad} " + " ".join(parts), file=sys.stdout, flush=True)
+    return bad == 0 and bad_nonfinite == 0
 
 
 def dead_pair_attribution(rank, out_t, ref, contribs, eid, rtol):
@@ -693,8 +761,9 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
     elif got.numel() == nle:
         expected = expected_all[rank * nle:(rank + 1) * nle]
     else:
-        print(f"COUNTS rank={rank} SKIP unexpected_shape={tuple(got.shape)}", file=sys.stdout, flush=True)
-        return
+        verdict = "FAIL" if W4A8 else "SKIP"
+        print(f"COUNTS rank={rank} {verdict} unexpected_shape={tuple(got.shape)}", file=sys.stdout, flush=True)
+        return False
     diff = (got - expected).abs()
     bad = int((diff != 0).sum().item())
     detail = ""
@@ -710,6 +779,7 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
         print(f"COUNTSGT rank={rank} block_sum={int(blk.sum().item())} block_max={int(blk.max().item())} "
               f"got_sum={int(got.sum().item())} gt_all={int(expected_all.sum().item())}",
               file=sys.stdout, flush=True)
+    return bad == 0
 
 
 # ids 1 (uniform), 2 (random), 3 (singlehot), 4 (zipf) and 7 (dsv41 mix)
@@ -829,6 +899,12 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
 # ---------------------------------------------------------------------------
 
 def _exact_params():
+    if W4A8:
+        # L=10: gate=32/up=16 -> silu(10)*10 -> FP16 100 -> MXFP8 96 -> W2*2=192.
+        # Both gate and up exceed the bound, so missing either clamp fails exactly.
+        if SWIGLU_LIMIT == 10.0:
+            return dict(gate=32.0, amp=1.0, diag=2.0, unit=192.0, up=16.0)
+        return dict(gate=32.0, amp=1.0, diag=2.0, unit=64.0)
     if W1_FP8_FMT is None:
         return dict(gate=20.0, amp=1.0, diag=1.0, unit=20.0)
     return dict(gate=224.0, amp=2.0, diag=56.0, unit=50176.0)
@@ -862,7 +938,10 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     rows = torch.arange(bs)
     x[rows, cols] = (par["amp"] * amp).to(X_DTYPE)
     if family == "sat":
-        x[rows, cols - 1] = par["amp"] / 2
+        # utils.py sets the default dtype to bf16 for the workers, so a python scalar becomes a bf16
+        # tensor here; aclnn's index_put rejects a tensor value whose dtype differs from self, while
+        # plain scalar assignment is exempt. Cast every non-scalar write to the destination dtype.
+        x[rows, cols - 1] = torch.as_tensor(par["amp"] / 2, dtype=x.dtype, device=x.device)
     x = x.to("npu")
     cols = cols.to("npu")
     amp = amp.to("npu")
@@ -872,20 +951,29 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
         w1[:, torch.arange(0, h, 32, device="npu"), :g2] = 0.0
     pp = torch.arange(h, device="npu").unsqueeze(0).expand(nle, h)
     gg = torch.arange(nle, device="npu").view(nle, 1).expand(nle, h)
-    w1[gg, pp, g2 + (pp * nle + gg) % g2] = 1.0
+    up = par.get("up", 1.0)
+    if W4A8 and SWIGLU_LIMIT == 10.0:
+        # bf16 default dtype again: keep the value in w1's dtype so the index_put passes aclnn.
+        up = torch.where(gg % 2 == 0, up, -up).to(w1.dtype)
+    w1[gg, pp, g2 + (pp * nle + gg) % g2] = up
     w2 = torch.zeros((nle, g2, h), dtype=torch.float32, device="npu")
     d = torch.arange(g2, device="npu")
     w2[:, d, d] = par["diag"]
     if family == "mixed":
         # Elementwise sign flip: a tensor-valued diagonal assignment would route
         # through aclnnIndexPutImpl again (see the x construction note).
-        w2 = w2 * torch.where(d % 2 == 0, 1.0, -1.0)
+        signs = torch.where(torch.arange(h, device="npu") % 2 == 0, 1.0, -1.0)
+        w2 = w2 * signs
     return par, cols, eid, esc, x, w1, w2, amp
 
 
 def _exact_pack(w1, w2, nle, h, ffn):
     """Pack per op convention (int8 zN / fp8 ND+e8m0) and self-check that the
     value table survives the packer's quantization bit-exactly."""
+    if W4A8:
+        w1p, s1 = prepare_w1_fp4(w1, torch.ones((nle, ffn), device=w1.device), check_exact=True)
+        w2p, s2 = prepare_w1_fp4(w2, torch.ones((nle, h), device=w2.device), check_exact=True)
+        return w1p, s1, w2p, s2
     if W1_FP8_FMT is None:
         w1p = torch_npu.npu_format_cast(w1.to(torch.int8), 29)
         w2p = torch_npu.npu_format_cast(w2.to(torch.int8), 29)
@@ -920,6 +1008,8 @@ def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, c
         pairs.append((qq2, wt2))
     exp = torch.zeros((bs, h), dtype=torch.float32, device="npu")
     for q_, w_ in pairs:
+        if W4A8 and SWIGLU_LIMIT == 10.0:
+            w_ = w_ * torch.where(gl % 2 == 0, 1.0, -1.0)
         flat = (torch.arange(bs, device="npu").unsqueeze(1) * h + q_).flatten()
         exp.view(-1).index_add_(0, flat, w_.flatten())
     return exp.to(X_DTYPE)
@@ -969,10 +1059,59 @@ def _exact_report_bad(rank, got, exp, cols, nle, g2, limit=4):
 
 
 
-def run_exact_check(rank, num_ranks, args, group):
+def run_state_check(buf, rank, num_ranks, args):
+    """Reuse one communicator across formats, dtypes, scenarios, shapes, and a rejected call."""
+    global W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT
+    original = W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT
+    ne, tk = args.num_experts, args.num_topk
+    step = ne // math.gcd(ne, tk)
+    variants = [(True, "e4m3", torch.bfloat16, "prefill", 0),
+                (False, "e4m3", torch.bfloat16, "prefill", 0),
+                (True, "e4m3", torch.bfloat16, "decode", 0),
+                (True, "e4m3", torch.float16, "prefill", 0),
+                (True, "e4m3", torch.float16, "decode", 0),
+                (True, "e4m3", torch.float16, "prefill", 1),
+                (True, "e4m3", torch.bfloat16, "prefill", 0)]
+    variants = [(*v, 0.0) for v in variants]
+    variants.extend([(True, "e4m3", torch.bfloat16, "prefill", 0, limit) for limit in (10.0, 0.0, 10.0)])
+    try:
+        for index, (W4A8, W1_FP8_FMT, X_DTYPE, MODE, resize, SWIGLU_LIMIT) in enumerate(variants):
+            bs = args.num_tokens + resize * step
+            h, ffn = args.hidden + resize * 64, args.ffn_dim + resize * 128
+            nle = ne // num_ranks
+            par, cols, eid, esc, x, w1, w2, amp = _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk)
+            w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn)
+            expected = _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle)
+            counts = _exact_expected_counts(bs, tk, ne, nle, num_ranks)
+            counts = counts[rank * nle:(rank + 1) * nle].to(x.device)
+            call = dict(x=x, topk_idx=eid, weight1=w1p, scale1=s1, weight2=w2p, scale2=s2,
+                        topk_weights=esc, max_output_size=bs * tk * num_ranks, num_experts=ne,
+                        quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT)
+            if index == 0:
+                try:
+                    buf.dispatch_ffn_combine(**dict(call, scale2=s2[..., :-1].contiguous()))
+                except (ValueError, RuntimeError):
+                    print(f"STATE rank={rank} rejected_bad_scale=1", flush=True)
+                else:
+                    raise AssertionError("W4A8 accepted a short S2 buffer")
+            for capacity in (bs * tk * num_ranks, bs * tk * num_ranks + 128):
+                call["max_output_size"] = capacity
+                for repeat in range(3):
+                    dist.barrier()
+                    got = buf.dispatch_ffn_combine(**call)
+                    torch.npu.synchronize()
+                    if not torch.equal(got[0], expected) or not torch.equal(got[1].long(), counts):
+                        raise AssertionError(f"state check failed: variant={index} repeat={repeat} capacity={capacity}")
+            print(f"STATE rank={rank} variant={index} w4a8={W4A8} fp8={W1_FP8_FMT} x={X_DTYPE} "
+                  f"mode={MODE} M={bs} K={h} N={ffn} swiglu_limit={SWIGLU_LIMIT} PASS", flush=True)
+    finally:
+        W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT = original
+
+
+def run_exact_check(rank, num_ranks, args, buf):
     """--check-exact flow: build special tensors, run the op, compare against
     the closed-form expectation with zero tolerance.  Fails with a nonzero
-    exit code (unlike --check-precision, which only prints PASS/FAIL)."""
+    exit code. W4A8 --check-precision also enforces its verdict."""
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     nle, g2 = ne // num_ranks, ffn // 2
     # g2%nle is the position-encoding geometry; expert counts are bincount-
@@ -1006,14 +1145,15 @@ def run_exact_check(rank, num_ranks, args, group):
     maxout = int(os.environ.get("ZBAL_EXACT_MAXOUT", str(bs * tk * num_ranks)))
     print(f"EXACTMAXOUT rank={rank} default={bs * tk * num_ranks} tight={tight} using={maxout}",
           file=sys.stdout, flush=True)
-    from zbal import Buffer
-    buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
+    if args.check_state:
+        run_state_check(buf, rank, num_ranks, args)
 
-    def fn():
-        dist.barrier()
+    def fn(synchronize_ranks=True):
+        if synchronize_ranks:
+            dist.barrier()
         return buf.dispatch_ffn_combine(x=x, topk_idx=eid, weight1=w1p, scale1=s1, weight2=w2p, scale2=s2,
                                         topk_weights=esc, max_output_size=maxout, num_experts=ne,
-                                        quant_mode=1, mode=MODE)
+                                        quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT)
 
     fn()  # warmup call discarded (first-call workspace state is a known bug class)
     torch.npu.synchronize()
@@ -1034,7 +1174,21 @@ def run_exact_check(rank, num_ranks, args, group):
     bad = int((got != exp).sum())
     exp_counts = full_counts[rank * nle:(rank + 1) * nle]
     counts_bad = int((tok_nums != exp_counts.to(tok_nums.device)).sum())
-    flavor = ((W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
+    if args.check_graph:
+        capture_stream = torch.npu.Stream()
+        capture_stream.wait_stream(torch.npu.current_stream())
+        graph = torch.npu.NPUGraph()
+        dist.barrier()
+        with torch.npu.graph(graph, stream=capture_stream):
+            captured = fn(False)
+        for replay in range(5):
+            dist.barrier()
+            graph.replay()
+            torch.npu.synchronize()
+            if not torch.equal(captured[0], exp) or not torch.equal(captured[1].long(), exp_counts.to(x.device)):
+                raise AssertionError(f"graph replay {replay} failed exact/counts checks")
+        print(f"GRAPH rank={rank} PASS replays=5 mode={MODE} x={X_DTYPE}", flush=True)
+    flavor = (("w4a8" if W4A8 else W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
               + (f"+bal{BALANCE_TK}" if BALANCE_TK > 0 else "")
               + (f"+{args.exact_family}" if args.exact_family != "base" else "")
               + (f"+{pattern}" if pattern is not None else ""))
@@ -1399,9 +1553,12 @@ def run_deep_ep_staged(local_rank, num_local_ranks, args):
 # ---------------------------------------------------------------------------
 def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     """Benchmark a single zbal backend in its own spawn process."""
-    global W1_FP8_FMT, X_DTYPE, MODE
+    global W1_FP8_FMT, X_DTYPE, MODE, W4A8, SWIGLU_LIMIT
     rank, num_ranks = _dist_ids(local_rank, num_local_ranks)
-    W1_FP8_FMT = args.w1_fp8
+    W4A8 = args.w4a8
+    SWIGLU_LIMIT = args.swiglu_limit
+    print(f"DFC_CONFIG rank={rank} w4a8={W4A8} swiglu_limit={SWIGLU_LIMIT}", flush=True)
+    W1_FP8_FMT = "e4m3" if W4A8 else args.w1_fp8
     X_DTYPE = torch.float16 if args.x_fp16 else torch.bfloat16
     MODE = args.mode
     if W1_FP8_FMT is not None and backend_name != "zbal-dfc":
@@ -1413,11 +1570,16 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     install_hang_watchdog()
     _t0 = time.time()
     _, _, group = init_dist(local_rank, num_local_ranks, "zbal")
+    from zbal import Buffer
+    # Finish communicator initialization before per-rank CPU packing can delay bootstrap peers.
+    buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
+    dist.barrier()
+    torch.npu.synchronize()
     _phase(rank, "init", _t0)
     if args.check_exact:
         if backend_name != "zbal-dfc":
             raise SystemExit(f"--check-exact only supports zbal-dfc, got {backend_name}")
-        return run_exact_check(rank, num_ranks, args, group)
+        return run_exact_check(rank, num_ranks, args, buf)
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     max_out = bs * tk * num_ranks
     # Diagnostic override: the balance arm rewrites maxOutputSize to W(TK) in the
@@ -1429,6 +1591,10 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
 
     _t0 = time.time()
     x, eid, esc, w1_nz, s1, _, w2_nz, s2, _, _ = generate_data(rank, bs, h, ffn, ne, tk, num_ranks)
+    if args.tail_expert:
+        eid.fill_(ne - 1)
+    if args.zero_input:
+        x.zero_()
     _phase(rank, "gendata", _t0)
     if args.perf_routing is not None:
         # Same generators (and seeds) across runs: the on/off arms of a
@@ -1440,10 +1606,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         _routing_stat_line(f"perf-{args.perf_routing}", rank, eid, ne)
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
-    from zbal import Buffer
-
     if backend_name == "zbal-dfc":
-        buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
         if BALANCE_TK > 0:
             logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK}")
         n_calls = 0
@@ -1454,7 +1617,8 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
                 logging.info(f"[rank {rank}] {backend_name} call {n_calls}: barrier ok")
             out = buf.dispatch_ffn_combine(
                 x=x, topk_idx=eid, weight1=w1_nz, scale1=s1, weight2=w2_nz, scale2=s2,
-                topk_weights=esc, max_output_size=max_out, num_experts=ne, quant_mode=1, mode=MODE)
+                topk_weights=esc, max_output_size=max_out, num_experts=ne, quant_mode=6 if W4A8 else 1,
+                mode=MODE, swiglu_limit=SWIGLU_LIMIT)
             if CMP_DEBUG and n_calls < 2:
                 logging.info(f"[rank {rank}] {backend_name} call {n_calls}: host call returned")
                 torch.npu.synchronize()
@@ -1474,6 +1638,8 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         return
 
     if args.check_precision:
+        if args.check_device_reference:
+            reference_cast_check(rank, x.device)
         # All num_ranks spawned processes run the reference at once; the A3 host
         # reference under torch's default all-core intraop team oversubscribes
         # the host ~num_ranks-fold and the ranks serialize each other. Split
@@ -1516,16 +1682,21 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             fp8_w1_bank = {q: (bank[q][0], bank[q][1]) for q in range(num_ranks)}
             fp8_w2_bank = {q: (bank[q][2], bank[q][3]) for q in range(num_ranks)}
             x_mx = mx_quant_along(x, W1_FP8_FMT, axis=1)[2]
-        want_pairs = W1_FP8_FMT is not None or os.environ.get("ZBAL_CMP_PAIRS") is not None
+        # Legacy FP8 attribution needs every pair; W4A8 only consumes them for an explicit pair dump.
+        want_pairs = (W1_FP8_FMT is not None and not W4A8) or os.environ.get("ZBAL_CMP_PAIRS") is not None
         _t0 = time.time()
         ref = reference_dispatch_ffn(x, eid, esc, bank, num_ranks, ne // num_ranks,
                                      fp8_fmt=W1_FP8_FMT, fp8_w1_bank=fp8_w1_bank, x_mx=x_mx,
-                                     fp8_w2_bank=fp8_w2_bank, return_pairs=want_pairs, rank=rank)
+                                     fp8_w2_bank=fp8_w2_bank, return_pairs=want_pairs, rank=rank,
+                                     dtype_aligned=args.check_device_reference)
         _phase(rank, "ref", _t0)
-        if want_pairs:
+        if args.check_device_reference:
+            ref, contribs, aligned = ref
+            dtype_reference_report(rank, out_t, ref, aligned)
+        elif want_pairs:
             ref, contribs = ref
         _t0 = time.time()
-        precision_report(rank, out_t, ref, args.precision_rtol, eid=eid, nle=ne // num_ranks)
+        precision_ok = precision_report(rank, out_t, ref, args.precision_rtol, eid=eid, nle=ne // num_ranks)
         _phase(rank, "report", _t0)
         if os.environ.get("ZBAL_CMP_PAIRS") is not None and contribs is not None:
             # Split the reference into "own-expert contributions only" vs the rest.
@@ -1549,13 +1720,18 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             print(f"LOCALONLY rank={rank} bad_localonly={bad_local} bad_full={bad_full} of={out_f.numel()} "
                   f"own_pairs={int(own.sum().item())}/{int(own.numel())} rows={nrow}",
                   file=sys.stdout, flush=True)
-        try:
-            if W1_FP8_FMT is not None:
-                dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
-            precision_counts_check(rank, out[1], eid, ne, num_ranks)
-        except Exception as exc:  # diagnostics must never crash an already-printed verdict
-            print(f"POSTDIAG_SKIP rank={rank} {type(exc).__name__}: {_one_line(exc)}",
-                  file=sys.stdout, flush=True)
+        if W4A8:
+            counts_ok = precision_counts_check(rank, out[1], eid, ne, num_ranks)
+            if not precision_ok or not counts_ok:
+                raise AssertionError(f"W4A8 precision/counts failed on rank {rank}")
+        else:
+            try:
+                if W1_FP8_FMT is not None:
+                    dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
+                precision_counts_check(rank, out[1], eid, ne, num_ranks)
+            except Exception as exc:  # diagnostics must never crash an already-printed verdict
+                print(f"POSTDIAG_SKIP rank={rank} {type(exc).__name__}: {_one_line(exc)}",
+                      file=sys.stdout, flush=True)
         dist.barrier()
         return
 
@@ -1564,7 +1740,8 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
 
     if args.single_backend:
         if rank == 0:
-            out_backend = backend_name if W1_FP8_FMT is None else f"{backend_name}-fp8{W1_FP8_FMT}"
+            out_backend = (f"{backend_name}-w4a8" if W4A8 else
+                           backend_name if W1_FP8_FMT is None else f"{backend_name}-fp8{W1_FP8_FMT}")
             routing = args.perf_routing or "rand"
             bal = f"on(tk={BALANCE_TK})" if BALANCE_TK > 0 else "off"
             print(f"RESULT backend={out_backend} avg_us={result['avg']:.1f} min_us={result['min']:.1f} "
@@ -1748,6 +1925,17 @@ if __name__ == "__main__":
                         help="fp8 weights (zbal-dfc MXFP8): w1 and w2 are quantized to the chosen "
                              "flavor (e4m3/e5m2) with per-32-block e8m0 scales; GMM1 and GMM2 both "
                              "run the native fp8 path")
+    parser.add_argument("--w4a8", action="store_true", help="native E2M1 W1/W2 with E4M3 activations (A5 only)")
+    parser.add_argument("--swiglu-limit", type=float, default=0.0,
+                        help="W4A8 gate upper/up symmetric clamp; 0 disables")
+    parser.add_argument("--self-check-fp4", action="store_true", help="run the CPU FP4 format checks and exit")
+    parser.add_argument("--check-device-reference", action="store_true",
+                        help="W4A8 precision diagnostics: installed cast bits and FP16 intermediate reference")
+    parser.add_argument("--check-state", action="store_true",
+                        help="with --w4a8 --check-exact: same Buffer format/dtype/mode/shape/capacity switching")
+    parser.add_argument("--check-graph", action="store_true", help="capture and replay the W4A8 exact case five times")
+    parser.add_argument("--tail-expert", action="store_true", help="precision case with only the last expert active")
+    parser.add_argument("--zero-input", action="store_true", help="precision case with zero activation blocks")
     parser.add_argument("--x-fp16", action="store_true",
                         help="run the whole chain with fp16 x (zbal-dfc): dispatch quant "
                              "reads fp16, combine output is fp16 — the contract's other input dtype besides bf16")
@@ -1784,13 +1972,41 @@ if __name__ == "__main__":
                         help="round-robin expert ids so every expert gets exactly bs*topk/num_experts rows; "
                              "pins per-expert M on the 16-row fractal boundary for tail-bug hunting")
     args = parser.parse_args()
+    if args.self_check_fp4:
+        self_check_fp4()
+        sys.exit(0)
+    if (not math.isfinite(args.swiglu_limit) or args.swiglu_limit < 0
+            or (args.swiglu_limit != 0 and not args.w4a8)):
+        parser.error("--swiglu-limit must be finite, nonnegative, and requires --w4a8 when positive")
+    if args.check_exact and args.swiglu_limit not in (0.0, 10.0):
+        parser.error("--check-exact supports --swiglu-limit 0 or 10; use precision checks for other limits")
+    if args.w4a8 and (args.backend != "zbal-dfc" or args.w1_fp8 is not None):
+        parser.error("--w4a8 requires --backend zbal-dfc and excludes --w1-fp8")
+    if args.check_device_reference and (not args.w4a8 or not args.check_precision or args.check_hash):
+        parser.error("--check-device-reference requires --w4a8 --check-precision and excludes --check-hash")
+    if args.check_state and (not args.w4a8 or not args.check_exact or BALANCE_TK > 0):
+        parser.error("--check-state requires --w4a8 --check-exact with balance disabled")
+    if args.check_graph and (not args.w4a8 or not args.check_exact):
+        parser.error("--check-graph requires --w4a8 --check-exact")
+    if (args.tail_expert or args.zero_input) and (not args.w4a8 or not args.check_precision):
+        parser.error("--tail-expert/--zero-input require --w4a8 --check-precision")
+    if args.tail_expert and (args.perf_routing or args.uniform_routing):
+        parser.error("--tail-expert excludes the other routing overrides")
     if args.check_exact and args.check_precision:
         parser.error("--check-exact and --check-precision are separate modes; pick one")
     if args.exact_family != "base" and not args.check_exact:
         parser.error("--exact-family applies to --check-exact only")
-    if args.exact_family == "sat" and args.w1_fp8 is None:
-        parser.error("--exact-family sat needs --w1-fp8: the int8 per-token 127 scale makes a "
+    if args.exact_family == "sat" and args.w1_fp8 is None and not args.w4a8:
+        # W4A8 activations are MX e4m3, so a half-amplitude payload stays exact there; only the
+        # int8 per-token 127 scale cannot represent it.
+        parser.error("--exact-family sat needs --w1-fp8 or --w4a8: the int8 per-token 127 scale makes a "
                      "half-amplitude payload inexact")
+    if args.exact_family == "sat" and args.swiglu_limit > 0:
+        # The family's expected value halves the final contribution (0.25*unit*0.5). With the SwiGLU
+        # clamp the chain is no longer linear in the amplitude: at amp/2 both gate and up stay above the
+        # clamp (32*0.5=16 > 10, 16*0.5=8), so the true output is silu(10)*8*2*esc = 40, not 24.
+        parser.error("--exact-family sat needs --swiglu-limit 0: the clamp breaks the linear amplitude "
+                     "scaling that the half-amplitude expectation relies on")
     if BALANCE_TK > 0 and args.mode != "prefill":
         # Balance is prefill-only: the runtime ignores it on decode, so the harness
         # mirrors that instead of refusing to start.

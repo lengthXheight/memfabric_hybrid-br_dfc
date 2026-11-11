@@ -152,8 +152,7 @@ CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr,
     return L;
 }
 
-CATLASS_DEVICE void BalanceScratchLoadRow(AscendC::LocalTensor<int32_t> &ub, uint32_t ubOff, GM_ADDR gm,
-                                          uint32_t ints)
+CATLASS_DEVICE void BalanceScratchLoadRow(AscendC::LocalTensor<int32_t> &ub, uint32_t ubOff, GM_ADDR gm, uint32_t ints)
 {
     AscendC::GlobalTensor<int32_t> g;
     g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(gm));
@@ -164,8 +163,7 @@ CATLASS_DEVICE void BalanceScratchLoadRow(AscendC::LocalTensor<int32_t> &ub, uin
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
 }
 
-CATLASS_DEVICE void BalanceScratchStoreRow(GM_ADDR gm, AscendC::LocalTensor<int32_t> &ub, uint32_t ubOff,
-                                            uint32_t ints)
+CATLASS_DEVICE void BalanceScratchStoreRow(GM_ADDR gm, AscendC::LocalTensor<int32_t> &ub, uint32_t ubOff, uint32_t ints)
 {
     AscendC::GlobalTensor<int32_t> g;
     g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(gm));
@@ -457,8 +455,7 @@ CATLASS_DEVICE bool BalanceMigrationPaysOff(AscendC::LocalTensor<int32_t> &ub, c
     }
     int32_t billedMax = 0;
     for (uint32_t d = 0; d < R; d++) {
-        const int64_t billed = ub(L.loadAcc + d) +
-                               static_cast<int64_t>(ub(L.foreignAcc + d)) * BALANCE_MIN_GAIN_ROWS;
+        const int64_t billed = ub(L.loadAcc + d) + static_cast<int64_t>(ub(L.foreignAcc + d)) * BALANCE_MIN_GAIN_ROWS;
         if (billed > billedMax) {
             billedMax = static_cast<int32_t>(billed);
         }

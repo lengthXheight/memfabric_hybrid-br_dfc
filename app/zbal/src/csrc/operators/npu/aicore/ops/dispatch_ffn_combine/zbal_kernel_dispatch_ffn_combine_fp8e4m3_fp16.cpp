@@ -73,7 +73,7 @@ extern "C" __global__ __aicore__ void dispatch_ffn_combine_fp8e4m3_fp16(
     (void)srcDataType;  // dtype selection lives on the host-side launcher
 
     {
-        DispatchFFNCombine<fp8_e4m3fn_t, fp8_e4m3fn_t, float16_t, false, true> op;
+        DispatchFFNCombine<fp8_e4m3fn_t, fp8_e4m3fn_t, float16_t, false, true, QUANT_BF16_2_FP8_E4M3> op;
         op.Init(x, weight1, weight2, expertId, scale1, scale2, probs, c, expertTokenNums, workspaceGM, tilingGM,
                 epMetaGM, execFlag);
         op.Process();

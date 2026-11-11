@@ -89,7 +89,8 @@ public:
                                const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                bool isWeightNz, aclrtStream stream, int64_t flags,
-                               int64_t workspaceBytes, int64_t scenarioMode = 0) noexcept;
+                               int64_t workspaceBytes, float swigluLimit = 0.0f,
+                               int64_t scenarioMode = 0) noexcept;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 protected:
@@ -114,14 +115,7 @@ protected:
     uint32_t maxAivCores_ = 0;
     static uint64_t opRunTimes_;
 
-    /*
-     * Generic store for per-operator device-side state (e.g. tiling buffers)
-     * whose lifetime equals this Communicator.
-     *
-     * Each operator defines its own state struct inheriting OpStateBase,
-     * and retrieves it via opTilings_.GetOrCreate<T>("key").
-     * See zbal_comm_op_state.h for rationale and usage.
-     */
+    // Generic store for per-operator device-side state
     OpTilingStore opTilings_;
 };
 

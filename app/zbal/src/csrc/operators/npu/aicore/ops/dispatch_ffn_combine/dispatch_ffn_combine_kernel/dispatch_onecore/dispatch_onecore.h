@@ -98,8 +98,7 @@ struct DispatchOneCore {
         LocalTensor<half> rowHalf = ub[offHalf].template ReinterpretCast<half>();
         LocalTensor<int8_t> rowI8 = ub[offI8].template ReinterpretCast<int8_t>();
         LocalTensor<int32_t> expertFirst = ub[offExperts].template ReinterpretCast<int32_t>();
-        LocalTensor<int32_t> expertCount =
-            ub[offExperts + expertNum * 4u].template ReinterpretCast<int32_t>();
+        LocalTensor<int32_t> expertCount = ub[offExperts + expertNum * 4u].template ReinterpretCast<int32_t>();
 
         for (uint32_t e = 0; e < expertNum; e++) {
             expertCount.SetValue(e, 0);

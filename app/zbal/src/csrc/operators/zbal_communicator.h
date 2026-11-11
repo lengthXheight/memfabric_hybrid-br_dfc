@@ -279,7 +279,8 @@ public:
                                        const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                        int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
                                        bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags,
-                                       int64_t workspaceBytes, int64_t scenarioMode = 0) noexcept = 0;
+                                       int64_t workspaceBytes, float swigluLimit = 0.0f,
+                                       int64_t scenarioMode = 0) noexcept = 0;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
     /**

@@ -26,8 +26,8 @@ endif()
 if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     file(GLOB ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS
             ${ZBAL_AICORE_DIR}/ops/dispatch_ffn_combine/*.cpp)
-    # The fp8 TUs compile ONLY into the FKL side build (app/zbal/fkl, bisheng -xasc dav-3510)
-    list(FILTER ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS EXCLUDE REGEX "fp8e4m3|fp8e5m2")
+    # MX TUs compile only into the A5 FKL side build, including both faces of W4A8.
+    list(FILTER ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS EXCLUDE REGEX "fp8e4m3|fp8e5m2|fp4e2m1_w4a8")
     source_group(TREE ${ZBAL_AICORE_DIR} PREFIX "ops/dispatch_ffn_combine" FILES ${ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS})
 endif()
 

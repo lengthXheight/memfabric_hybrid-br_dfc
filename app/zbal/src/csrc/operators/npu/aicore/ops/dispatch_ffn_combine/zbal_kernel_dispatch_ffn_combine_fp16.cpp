@@ -69,7 +69,7 @@ extern "C" __global__ __aicore__ void dispatch_ffn_combine_fp16(GM_ADDR x, GM_AD
     (void)srcDataType; // dtype selection moved to the host-side launcher dispatch
 
     {
-        DispatchFFNCombine<int8_t, int8_t, float16_t, false, true> op;
+        DispatchFFNCombine<int8_t, int8_t, float16_t, false, true, QUANT_BF16_2_INT8> op;
         op.Init(x, weight1, weight2, expertId, scale1, scale2, probs, c, expertTokenNums, workspaceGM, tilingGM,
                 epMetaGM, execFlag);
         op.Process();

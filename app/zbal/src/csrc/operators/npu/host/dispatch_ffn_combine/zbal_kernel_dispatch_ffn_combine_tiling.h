@@ -35,6 +35,7 @@ struct DispatchFFNCombineInfo {
     uint32_t epRankId;
     uint32_t listLen;
     uint32_t balanceToken;
+    float swigluLimit;            // W4A8 only; 0 preserves standard SwiGLU
     // offset to moe scratch within workspace - uint64: the coc region alone
     // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)
     uint64_t moeWorkspaceOffset;

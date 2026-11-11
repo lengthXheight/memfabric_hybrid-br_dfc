@@ -16,6 +16,8 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Event.h>
 #include "zbal_common_includes.h"
+#include "zbal_dfc_layout.h"
+#include "zbal_quant_route.h"
 #include "zbal_operations.h"
 #include "dl_cann_api.h"
 #include "zbal_deepep.h"
@@ -45,58 +47,72 @@ static inline size_t DfcBalanceWindowInts(size_t ints)
     return (ints + 7) & ~static_cast<size_t>(7);
 }
 
+// Torch dtype -> route weight kind; the single torch-side mapping the route table needs.
+static zbal::quant::WeightKind WeightKindOfTorch(at::ScalarType scalarType)
+{
+    switch (scalarType) {
+        case at::kFloat8_e4m3fn:
+            return zbal::quant::WeightKind::Fp8E4M3;
+        case at::kFloat8_e5m2:
+            return zbal::quant::WeightKind::Fp8E5M2;
+        case at::ScalarType::Char:
+            return zbal::quant::WeightKind::Int8;
+        default:
+            return zbal::quant::WeightKind::Other;
+    }
+}
+
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
-                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken)
+                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken,
+                                                     const zbal::quant::Route &route)
 {
+    using zbal::dfc::Align128;
+    using zbal::dfc::Align256;
+    using zbal::dfc::Align512;
+    using zbal::dfc::PayloadBytes;
+
     uint32_t M = static_cast<uint32_t>(bs);
     uint32_t K = static_cast<uint32_t>(h);
     uint32_t N = static_cast<uint32_t>(ffnDim);
     uint32_t EP = static_cast<uint32_t>(epRankSize);
     uint32_t expertPerRank = static_cast<uint32_t>(numLocalExperts);
-    uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
+    size_t maxOutputSizeU = static_cast<size_t>(maxOutputSize);
     uint32_t topKU = static_cast<uint32_t>(topK);
     uint32_t n2 = K;
     uint32_t k2 = N / 2;
 
-    auto ceilUp = [](size_t x, size_t y) { return (x + y - 1) / y * y; };
-    size_t expandedRowIdxSize = ceilUp(static_cast<size_t>((M + 255) / 256 * 256) * topKU * sizeof(int32_t), 512);
-    size_t moeExpertTokenCountSize = ceilUp(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t), 512);
-    size_t cumsumMMSize = ceilUp(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t), 512);
-    uint32_t numPerCore = ((EP * expertPerRank + 127) / 128) * 128;
-    size_t tokenPerExpertSize = ceilUp(static_cast<size_t>(EP) * numPerCore * sizeof(int32_t), 512);
-    size_t perTokenScale1Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
-    size_t perTokenScale2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * sizeof(float), 512);
-    size_t ptrCSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * N * sizeof(int16_t), 512);
-    size_t ptrC2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * n2 * sizeof(int16_t), 512);
-    size_t ptrASize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int8_t), 512);
-    size_t permutedStride = ceilUp(static_cast<size_t>(k2) * sizeof(int8_t), 512);
-    size_t ptrPermutedTokenSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * permutedStride, 512);
-    // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))] — mirrors the
-    // host-side CalcDispatchFFNCombineWorkspaceSize slot placed right after
-    // ptrPermutedToken (all copies of this layout must stay in lockstep).
-    size_t xScale2Row = ((static_cast<size_t>(k2) + 31) / 32 + 31) & ~static_cast<size_t>(31);
-    size_t xScale2Size = ceilUp(static_cast<size_t>(maxOutputSizeU) * xScale2Row, 512);
-    size_t eprCumsumSize = ceilUp(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t), 512);
-    size_t softFlagBaseSize = ceilUp(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16, 512);
+    size_t expandedRowIdxSize = Align512(static_cast<size_t>(Align256(M)) * topKU * sizeof(int32_t));
+    size_t moeExpertTokenCountSize = Align512(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t));
+    size_t cumsumMMSize = Align512(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t));
+    uint32_t numPerCore = static_cast<uint32_t>(Align128(EP * expertPerRank));
+    size_t tokenPerExpertSize = Align512(static_cast<size_t>(EP) * numPerCore * sizeof(int32_t));
+    size_t perTokenScale1Size = Align512(maxOutputSizeU * sizeof(float));
+    size_t perTokenScale2Size = Align512(maxOutputSizeU * sizeof(float));
+    size_t ptrCSize = Align512(maxOutputSizeU * N * sizeof(int16_t));
+    size_t ptrC2Size = Align512(maxOutputSizeU * n2 * sizeof(int16_t));
+    size_t ptrASize = Align512(PayloadBytes(maxOutputSizeU * K, route.aPayloadBits));
+    size_t permutedStride = Align512(PayloadBytes(k2, route.aPayloadBits));
+    size_t ptrPermutedTokenSize = Align512(maxOutputSizeU * permutedStride);
 
-    // Moe local workspace: quantized tokens + per-token dynamic quant scales.
-    // Rows = max(maxOutputSize, M*topK): the moe gather writes every M*topK
-    // pair at its global sorted slot (mirrors CalcDispatchFFNCombineWorkspaceSize).
+    // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))]
+    size_t xScale2Row = zbal::dfc::MxScaleTensorRow(k2);
+    size_t xScale2Size = Align512(maxOutputSizeU * xScale2Row);
+    size_t eprCumsumSize = Align512(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t));
+    size_t softFlagBaseSize = Align512(static_cast<size_t>(EP + 1) * sizeof(int32_t) * 16);
+
     size_t moeSrcRows = static_cast<size_t>(M) * topKU;
-    if (moeSrcRows < static_cast<size_t>(maxOutputSizeU)) {
-        moeSrcRows = static_cast<size_t>(maxOutputSizeU);
+    if (moeSrcRows < maxOutputSizeU) {
+        moeSrcRows = maxOutputSizeU;
     }
-    size_t moeExpandedXSize = ceilUp(moeSrcRows * (K + 512), 512);
-    // MXFP8 e8m0 rows: [moeSrcRows, Align32(Ceil(K/32))] — mirrors the host-side
-    // CalcDispatchFFNCombineWorkspaceSize slot placed right after moeExpandedX (all three
-    // copies of this layout must stay in lockstep).
-    size_t mxScaleRow = ((static_cast<size_t>(K) + 31) / 32 + 31) & ~static_cast<size_t>(31);
-    size_t moeXScale8Size = ceilUp(moeSrcRows * mxScaleRow, 512);
-    size_t moePerTokenScaleSizeW = ceilUp(moeSrcRows * sizeof(float), 512);
-    // Combine local workspace: dequantized output (replaces offsetD in exchange window).
-    size_t ptrCombineOutputSize = ceilUp(static_cast<size_t>(maxOutputSizeU) * K * sizeof(int16_t), 512);
-    
+    size_t moeExpandedXSize = Align512(moeSrcRows * (PayloadBytes(K, route.aPayloadBits) + 512));
+
+    // MXFP8 e8m0 rows: [moeSrcRows, Align32(Ceil(K/32))] — row stride from the shared DFC layout header.
+    size_t mxScaleRow = zbal::dfc::MxScaleTensorRow(K);
+    size_t moeXScale8Size = Align512(moeSrcRows * mxScaleRow);
+    size_t moePerTokenScaleSizeW = Align512(moeSrcRows * sizeof(float));
+    size_t ptrCombineOutputSize = Align512(maxOutputSizeU * K * sizeof(int16_t));
+
     /* Prefill expert-balance plan tables + weight prefetch slots */
     // remain infos and migrate In infos of current rank experts
     size_t planListCap = static_cast<size_t>(expertPerRank) + DfcBalanceSlotCnt(EP, expertPerRank);
@@ -104,32 +120,31 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     //// plan table size
     // 4-num tuple. (1)expertId (2)rowBase:expert gmm output write to local offset
     // (3)rows:expert calc token num in current rank (4)slot:expert weights slot id, -1=local
-    size_t planExpertListSize = ceilUp(planListCap * 4 * sizeof(int32_t), 512);
+    size_t planExpertListSize = Align512(planListCap * 4 * sizeof(int32_t));
     // receive token cumsum offset, same with rowBase
-    size_t planListCumsumSize = ceilUp(planListCap * sizeof(int32_t), 512);
+    size_t planListCumsumSize = Align512(planListCap * sizeof(int32_t));
     // cnt[planListCap][EP], pull token size from other ranks
-    size_t planEntrySrcCntSize = ceilUp(planListCap * EP * sizeof(int32_t), 512);
+    size_t planEntrySrcCntSize = Align512(planListCap * EP * sizeof(int32_t));
     // off[planListCap][EP], pull token offset from other ranks
-    size_t planEntrySrcOffSize = ceilUp(planListCap * EP * sizeof(int32_t), 512);
+    size_t planEntrySrcOffSize = Align512(planListCap * EP * sizeof(int32_t));
     // every expert remain rows in current rank
-    size_t planKeepRowsSize = ceilUp(static_cast<size_t>(expertPerRank) * sizeof(int32_t), 512);
+    size_t planKeepRowsSize = Align512(static_cast<size_t>(expertPerRank) * sizeof(int32_t));
     // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
     // 32B block, and the 512B-rounded slot is unchanged either way
-    size_t planMetaSize = ceilUp(8 * sizeof(int32_t), 512);
+    size_t planMetaSize = Align512(8 * sizeof(int32_t));
     size_t slotsU = balanceToken > 0 ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0;  // slot count
-    size_t slotW1Size = ceilUp(slotsU * K * N, 512);                        // w1 weights size
-    size_t slotS1Size = ceilUp(slotsU * N * (((K + 255) / 256) * 8), 512);  // w1 scale slot size
-    size_t slotW2Size = ceilUp(slotsU * (N / 2) * K, 512);  // w2 weights size
-    size_t slotS2KB = ((N / 2 + 31) / 32 + 7) / 8 * 8;      // w2 scale bytes per row
-    size_t slotS2Size = ceilUp(slotsU * K * slotS2KB, 512); // w2 scale slot size
+    size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
+    size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));  // w1 scale slot size
+    size_t slotW2Size = zbal::dfc::Align512(slotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
+    size_t slotS2Size = zbal::dfc::Align512(slotsU * zbal::dfc::S2SlabBytes(K, N));  // w2 scale slot size
 
     // GM planner scratch (cnt/srcPrefix row store + alloc + allocMe)
     size_t planGmScratchSize = 0;
     if (balanceToken > 0) {
         const size_t eU = static_cast<size_t>(EP) * expertPerRank;
-        planGmScratchSize = ceilUp(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU + 1) * sizeof(int32_t), 512) +
-                            ceilUp(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU) * sizeof(int32_t), 512) +
-                            ceilUp(eU * sizeof(int32_t), 512);
+        planGmScratchSize = Align512(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU + 1) * sizeof(int32_t)) +
+                            Align512(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU) * sizeof(int32_t)) +
+                            Align512(eU * sizeof(int32_t));
     }
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
@@ -200,6 +215,9 @@ const zbal_tensor_info_t transfer_tensor_info(const torch::Tensor &ori_tensor, c
             result.dataType = ZBAL_DATA_TYPE_FP8_E5M2;
             break;
 #ifdef ZBAL_ASCEND_NPU_A5
+        case at::ScalarType::Float4_e2m1fn_x2:
+            result.dataType = ZBAL_DATA_TYPE_FP4_E2M1X2;
+            break;
         case at::ScalarType::Float8_e8m0fnu:
             result.dataType = ZBAL_DATA_TYPE_E8M0;
             break;
@@ -810,10 +828,10 @@ Buffer::low_latency_combine(const at::Tensor &x, const at::Tensor &topk_idx, con
 std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
-    int64_t num_experts, int64_t quant_mode, int64_t scenario_mode) const
+    int64_t num_experts, int64_t quant_mode, float swiglu_limit, int64_t scenario_mode) const
 {
+    const zbal::quant::Route route = zbal::quant::RouteOf(quant_mode, WeightKindOfTorch(weight1.scalar_type()));
     int64_t balance_tk = EnvHelper::EffectiveDfcBalanceToken(scenario_mode);
-    TORCH_CHECK(balance_tk >= 0, "unexpected token=", balance_tk);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
 
@@ -847,27 +865,15 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
 
     uint32_t aic_num = 0;
     auto aic_ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aic_num);
-    ZBAL_CHECK_S(aic_ret == 0 && aic_num > 0,
-                 "dispatch_ffn_combine: Get AIC count failed, ret=", aic_ret, ", aicNum=", aic_num);
-    // MXFP8 ND payload weights are [nle, N, K] (transposed bytes); the int8 zN
-    // weights stay [nle, K, N] - N rides in dim 1 for fp8.
-    const bool w1Fp8Nd = weight1.scalar_type() == at::kFloat8_e4m3fn ||
-                         weight1.scalar_type() == at::kFloat8_e5m2;
-    int64_t ffn_dim = w1Fp8Nd ? weight1.size(1) : weight1.size(2);
-    int64_t ws_bytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
-        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance_tk));
-    // Print only when the size changes: bench loops enter here 100+ times per config
-    // and the size depends solely on the shape params, so one line per distinct size.
-    static int64_t lastPrintedWsBytes = -1;
-    if (ws_bytes != lastPrintedWsBytes) {
-        lastPrintedWsBytes = ws_bytes;
-        printf("[dispatch_ffn_combine] workspace size=%.2f GB (%lld bytes), bs=%lld h=%lld ffn=%lld ep=%lld topk=%lld "
-               "maxOut=%lld\n",
-               (double)ws_bytes / (1024.0 * 1024.0 * 1024.0), (long long)ws_bytes, (long long)bs, (long long)h,
-               (long long)ffn_dim, (long long)ep_rank_size, (long long)topk, (long long)max_output_size);
-    }
-    at::Tensor workspace = at::empty({ws_bytes}, at::dtype(at::kChar).device(x.device()));
+    ZBAL_CHECK_S(aic_ret == 0 && aic_num > 0, "AclrtGetAICCountInCurrentThread failed, rank=", rank, ", ret=", aic_ret);
 
+    // Transposed ND payload weights are [nle, N, K]; int8 zN weights stay [nle, K, N],
+    // so N rides in dim 1 only on the ND routes.
+    int64_t ffn_dim = route.bWeightsNInDim1 ? weight1.size(1) : weight1.size(2);
+    int64_t workspaceBytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
+        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance_tk, route));
+
+    at::Tensor workspace = at::empty({workspaceBytes}, at::dtype(at::kChar).device(x.device()));
     auto x_info = transfer_tensor_info(x);
     auto weight1_info = transfer_tensor_info(weight1);
     auto weight2_info = transfer_tensor_info(weight2);
@@ -879,23 +885,26 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     auto expert_token_nums_info = transfer_tensor_info(expert_token_nums);
     auto workspace_info = transfer_tensor_info(workspace);
 
-    bool is_weight_nz = true;
-    bool is_transpose_b = false;
+    const bool is_weight_nz = route.launchWeightNz;
+    const bool is_transpose_b = route.launchTransposeB;
 
+    int32_t ret = 0;
     std::function<int()> acl_call_dispatch_ffn_combine;
-    acl_call_dispatch_ffn_combine = [this, x_info, weight1_info, weight2_info, expert_ids_info, scale1_info, scale2_info,
-                                     expert_scales_info, output_info, expert_token_nums_info, workspace_info,
-                                     max_output_size, num_experts, quant_mode, is_transpose_b, is_weight_nz,
-                                     acl_stream, flags, ws_bytes, scenario_mode]() mutable -> int {
-        return zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
+    acl_call_dispatch_ffn_combine = [this, x_info, weight1_info, weight2_info, expert_ids_info, scale1_info,
+                                     scale2_info, expert_scales_info, output_info, expert_token_nums_info,
+                                     workspace_info, max_output_size, num_experts, quant_mode, is_transpose_b,
+                                     is_weight_nz, acl_stream, flags, workspaceBytes, scenario_mode, swiglu_limit,
+                                     &ret]() mutable -> int {
+        ret = zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
                                          &scale2_info, &expert_scales_info, &output_info, &expert_token_nums_info,
                                          &workspace_info, max_output_size, num_experts, quant_mode,
                                          static_cast<int64_t>(is_transpose_b), static_cast<int64_t>(is_weight_nz),
-                                         this->comm_, acl_stream, flags, ws_bytes, scenario_mode);
+                                         this->comm_, acl_stream, flags, workspaceBytes, scenario_mode, swiglu_limit);
+        return ret;
     };
 
     at_npu::native::OpCommand::RunOpApiV2("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine);
-
+    ZBAL_CHECK_S(ret == 0, "DFC zbal_dispatch_ffn_combine failed, ret=", ret, ", bs=", bs);
     return {output, expert_token_nums};
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED

@@ -9,9 +9,11 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include <cmath>
 #include "zbal_common_includes.h"
 #include "zbal_communicator.h"
 #include "zbal_init_state.h"
+#include "zbal_quant_route.h"
 
 using namespace zbal;
 using namespace zbal::operators;
@@ -428,30 +430,31 @@ ZBAL_API int32_t zbal_dispatch_ffn_combine(
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     int64_t isTransposeB, int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
-    int64_t workspaceBytes, int64_t scenarioMode)
+    int64_t workspaceBytes, int64_t scenarioMode, float swigluLimit)
 {
-    ZBAL_VALIDATE_RETURN(x != nullptr, "DispatchFFNCombine failed as x is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(weight1 != nullptr, "DispatchFFNCombine failed as weight1 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(weight2 != nullptr, "DispatchFFNCombine failed as weight2 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(expertIds != nullptr, "DispatchFFNCombine failed as expertIds is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(scale1 != nullptr, "DispatchFFNCombine failed as scale1 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(scale2 != nullptr, "DispatchFFNCombine failed as scale2 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(probs != nullptr, "DispatchFFNCombine failed as probs is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(output != nullptr, "DispatchFFNCombine failed as output is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(expertTokenNums != nullptr, "DispatchFFNCombine failed as expertTokenNums is null",
-                         Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(workspace != nullptr, "DispatchFFNCombine failed as workspace is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(maxOutputSize > 0, "DispatchFFNCombine failed as maxOutputSize " << maxOutputSize
-                                                                                           << " is invalid",
-                         Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(numExperts > 0, "DispatchFFNCombine failed as numExperts " << numExperts << " is invalid",
-                         Z_INVALID_PARAM);
+    // swigluLimit is a W4A8-only clamp: finite, non-negative, and zero on every other route.
+    ZBAL_VALIDATE_RETURN(std::isfinite(swigluLimit), "DFC swigluLimit non-finite=" << swigluLimit, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(swigluLimit >= 0.0f, "DFC swigluLimit negative=" << swigluLimit, Z_INVALID_PARAM);
+    const bool clampOk = swigluLimit == 0.0f || zbal::quant::AllowsSwigluClamp(quantMode);
+    ZBAL_VALIDATE_RETURN(clampOk, "DFC clamp needs W4A8, quantMode=" << quantMode, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(x != nullptr, "DFC x is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(weight1 != nullptr, "DFC weight1 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(weight2 != nullptr, "DFC weight2 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(expertIds != nullptr, "DFC expertIds is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(scale1 != nullptr, "DFC scale1 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(scale2 != nullptr, "DFC scale2 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(probs != nullptr, "DFC probs is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(output != nullptr, "DFC output is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(expertTokenNums != nullptr, "DFC expertTokenNums is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(workspace != nullptr, "DFC workspace is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(maxOutputSize > 0, "DFC maxOutputSize is invalid=" << maxOutputSize, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(numExperts > 0, "DFC numExperts is invalid=" << numExperts, Z_INVALID_PARAM);
 
     auto innerComm = reinterpret_cast<Communicator *>(comm);
     return innerComm->DispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                          workspace, maxOutputSize, numExperts, quantMode,
                                          static_cast<bool>(isTransposeB), static_cast<bool>(isWeightNz), stream, flags,
-                                         workspaceBytes, scenarioMode);
+                                         workspaceBytes, swigluLimit, scenarioMode);
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 

@@ -707,44 +707,31 @@ class Buffer:
             max_output_size: int,
             num_experts: int,
             quant_mode: int = 1,
+            swiglu_limit: float = 0.0,
             mode: str = "prefill",
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
 
-        Performs: x -> device quant (INT8 per-token, or MXFP8 when the weights are
-                  fp8) -> dispatch metadata exchange -> GMM1 -> SwiGLU -> requant ->
-                  GMM2 -> combine -> output
-
         Arguments:
-            x: input tokens, shape [bs, h], dtype bfloat16 or float16.
-            topk_idx: top-K expert IDs, shape [bs, topK], dtype int64.
-            weight1: GMM1 weight, shape [numLocalExperts, h, ffn_dim] (INT8, or MXFP8
-                payload in the same zN storage with uint8 e8m0 scale1).
-            scale1: GMM1 weight scale, shape [numLocalExperts, ffn_dim].
-                Accepts float32 (auto bit-cast to int64) or int64 (kernel native);
-                uint8 passes through verbatim (MXFP8 e8m0 packing).
-            weight2: GMM2 weight, shape [numLocalExperts, ffn_dim // 2, h] (INT8, or
-                MXFP8 like weight1 — must match weight1's format).
-            scale2: GMM2 weight scale, shape [numLocalExperts, h].
-                Accepts float32 (auto bit-cast to int64) or int64 (kernel native);
-                uint8 passes through verbatim (MXFP8 e8m0 packing).
-            topk_weights: per-token expert weights, shape [bs, topK], dtype float.
+            x: input tokens.
+            topk_idx: top-K expert IDs.
+            weight1: GMM1 expert weight (INT8 zN, MXFP8 ND, or packed E2M1 for W4A8).
+            scale1: GMM1 weight scale (float32, int64-packed, or e8m0 bytes).
+            weight2: GMM2 expert weight, same flavor as weight1.
+            scale2: GMM2 weight scale, same flavors as scale1.
+            topk_weights: per-token expert weights.
             max_output_size: reserved max number of output tokens per rank.
             num_experts: total number of MoE experts.
-            quant_mode: quantization mode (default 1 = INT8).
-            mode: scenario selection, "prefill" (default) or "decode". The mode
-                is caller-declared (never inferred from token counts) and picks
-                the scenario policy at launch; decode currently keeps prefill
-                behavior and rejects fp8 weights (P1 lifts both).
+            quant_mode: 1 = INT8 (default), 6 = W4A8; FP8 is selected by weight dtype.
+            swiglu_limit: W4A8-only SwiGLU clamp, 0 disables it.
+            mode: scenario selection, "prefill" (default) or "decode".
 
         Returns:
-            output: combined output tokens, shape [bs, h], same dtype as x.
-            expert_token_nums: token count per local expert, shape [num_experts // group_size], dtype int32.
-
-        The op workspace stays internal; its size is printed to the log by the op
-        (one line per distinct size) for slice budgeting.
+            output: combined output tokens, same shape and dtype as x.
+            expert_token_nums: token count per local expert, dtype int32.
         """
+        # W4A8 weight/scale dtype checks live in the C++ route validation (ValidateW4A8).
         topk_idx = topk_idx.int()
 
         # The NPU kernel expects int64-packed scales (bit-cast from float32).
@@ -756,7 +743,7 @@ class Buffer:
                 # byte layout the MX GEMMs read. The runtime dtype map has no
                 # uint8, so alias through int8 (same bytes).
                 return scale.view(torch.int8)
-            if scale.dtype == torch.int64:
+            if scale.dtype in (torch.int64, torch.int8):
                 return scale
             if scale.dtype != torch.float32:
                 scale = scale.float()
@@ -774,6 +761,7 @@ class Buffer:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"dispatch_ffn_combine: mode must be 'prefill' or 'decode', got {mode!r}")
         scenario_mode = 1 if mode == "decode" else 0
+
         if scenario_mode == 1 and scale1.dtype == torch.int8 and weight1.dtype == torch.uint8:
             raise ValueError("dispatch_ffn_combine: decode mode with fp8 weights is not available until P1")
 
@@ -788,6 +776,8 @@ class Buffer:
             max_output_size,
             num_experts,
             quant_mode,
+            swiglu_limit,
             scenario_mode,
         )
+
         return output, expert_token_nums

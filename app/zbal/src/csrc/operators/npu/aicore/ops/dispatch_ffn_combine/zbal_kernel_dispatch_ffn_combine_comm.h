@@ -40,14 +40,11 @@ struct ZbalCommContext {
 // GetZbalDataAddr / GetZbalStateAddr calls.
 __aicore__ inline void ZbalContextCommitAddrs(ZbalCommContext *ctx)
 {
-    int32_t myWorldRank = static_cast<int32_t>(
-        ctx->comm->peerGroupRank2WorldRank[ctx->myRankId]);
+    int32_t myWorldRank = static_cast<int32_t>(ctx->comm->peerGroupRank2WorldRank[ctx->myRankId]);
     uint64_t myWorldRankU64 = static_cast<uint64_t>(myWorldRank);
     uint64_t offsetAMyRank = myWorldRankU64 * ctx->localDeviceMemSize;
-    ctx->adjustedDataBase =
-        reinterpret_cast<uint64_t>(ctx->dataWindowBase) - offsetAMyRank;
-    ctx->adjustedStateBase =
-        reinterpret_cast<uint64_t>(ctx->stateWindowBase) - offsetAMyRank;
+    ctx->adjustedDataBase = reinterpret_cast<uint64_t>(ctx->dataWindowBase) - offsetAMyRank;
+    ctx->adjustedStateBase = reinterpret_cast<uint64_t>(ctx->stateWindowBase) - offsetAMyRank;
 }
 
 // Get data window address for a specific rank.
@@ -57,10 +54,8 @@ __aicore__ inline GM_ADDR GetZbalDataAddr(ZbalCommContext *ctx, int32_t rankId, 
     if (ctx->myRankId == static_cast<uint32_t>(rankId)) {
         return (GM_ADDR)(ctx->dataWindowBase + offset);
     }
-    uint64_t worldDstPe = static_cast<uint64_t>(
-        ctx->comm->peerGroupRank2WorldRank[rankId]);
-    uint64_t dstPtr = ctx->adjustedDataBase +
-                      worldDstPe * ctx->localDeviceMemSize;
+    uint64_t worldDstPe = static_cast<uint64_t>(ctx->comm->peerGroupRank2WorldRank[rankId]);
+    uint64_t dstPtr = ctx->adjustedDataBase + worldDstPe * ctx->localDeviceMemSize;
     return (GM_ADDR)(dstPtr + offset);
 }
 
@@ -71,10 +66,8 @@ __aicore__ inline GM_ADDR GetZbalStateAddr(ZbalCommContext *ctx, int32_t rankId,
     if (ctx->myRankId == static_cast<uint32_t>(rankId)) {
         return (GM_ADDR)(ctx->stateWindowBase + offset);
     }
-    uint64_t worldDstPe = static_cast<uint64_t>(
-        ctx->comm->peerGroupRank2WorldRank[rankId]);
-    uint64_t dstPtr = ctx->adjustedStateBase +
-                      worldDstPe * ctx->localDeviceMemSize;
+    uint64_t worldDstPe = static_cast<uint64_t>(ctx->comm->peerGroupRank2WorldRank[rankId]);
+    uint64_t dstPtr = ctx->adjustedStateBase + worldDstPe * ctx->localDeviceMemSize;
     return (GM_ADDR)(dstPtr + offset);
 }
 

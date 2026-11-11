@@ -13,7 +13,6 @@
 
 #include <cerrno>
 #include <cstring>
-#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -23,15 +22,16 @@
 #include <dlfcn.h>
 #include <acl/acl_rt.h>
 #include "dl_cann_api.h"
+#include "zbal_dfc_layout.h"
 #include "zbal_env_helper.h"
 #include "zbal_def.h"
+#include "zbal_quant_route.h"
 #include "zbal_functions.h"
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
 #include "moe_init_routing_quant_v2_tiling.h"
 #include "zbal_comm_host_device_struct.h"
 
-// Per-dtype merged-image launch TUs (one dtype per TU so the heavy template
-// instantiations compile in parallel).
+// Per-dtype merged-image launch TUs, one dtype per TU so the heavy template instantiations compile in parallel.
 int32_t ZBALOpDispatchFFNCombineLaunchBf16(uint8_t *xAddr, uint8_t *weight1Addr, uint8_t *weight2Addr,
                                            uint8_t *expertIdAddr, uint8_t *scale1Addr, uint8_t *scale2Addr,
                                            uint8_t *probsAddr, uint8_t *outputAddr, uint8_t *expertTokenNumsAddr,
@@ -57,16 +57,14 @@ int32_t ZBALOpDispatchFFNCombineLaunchFp16Decode(uint8_t *xAddr, uint8_t *weight
                                                  uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
                                                  uint32_t execFlag, uint32_t srcDataType, uint32_t aicNum,
                                                  aclrtStream stream);
-// fp8 TUs (fp8e4m3/e5m2[_fp16].cpp) run only from libzbal_dfc_fp8.so; the
-// merged image has no valid MX codegen on A5.
+// fp8 TUs run only from libzbal_dfc_fp8.so: the merged image has no valid MX codegen on A5.
 
 using namespace ZbalCam;
 using namespace zbal;
 
 namespace {
-// A5 FKL kernels: libzbal_dfc_fp8.so (bisheng -xasc side build, shipped in
-// the wheel as zbal/kernels/) exports extern "C" launch wrappers; resolved
-// here once per process via dlopen/dlsym. ZBAL_DFC_FKL_SO overrides the path.
+// A5 FKL kernels: libzbal_dfc_fp8.so (bisheng -xasc side build, shipped as zbal/kernels/ next to this
+// module) exports the launch wrappers, resolved here once per process via dlopen/dlsym.
 using ZbalDfcFklLaunchFn = int32_t (*)(uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *,
                                        uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint8_t *, uint32_t,
                                        uint32_t, uint32_t, aclrtStream);
@@ -77,13 +75,16 @@ struct FklLaunchers {
     ZbalDfcFklLaunchFn e5m2bf16;
     ZbalDfcFklLaunchFn e4m3fp16;
     ZbalDfcFklLaunchFn e5m2fp16;
-    // A5 decode scenario TUs (mx decode keeps the prefill MX stage until the
-    // block-quant collector lands; the TU/scenario wiring is already distinct).
+    // A5 decode TUs; mx decode keeps the prefill MX stage until the block-quant collector lands.
     ZbalDfcFklLaunchFn e4m3bf16Decode;
     ZbalDfcFklLaunchFn e5m2bf16Decode;
     ZbalDfcFklLaunchFn e4m3fp16Decode;
     ZbalDfcFklLaunchFn e5m2fp16Decode;
-    // A3
+    ZbalDfcFklLaunchFn w4a8bf16;
+    ZbalDfcFklLaunchFn w4a8fp16;
+    ZbalDfcFklLaunchFn w4a8bf16Decode;
+    ZbalDfcFklLaunchFn w4a8fp16Decode;
+    // int8 launch symbols, used only behind the ZBAL_DFC_INT8_FKL gate.
     ZbalDfcFklLaunchFn bf16;
     ZbalDfcFklLaunchFn fp16;
 };
@@ -109,10 +110,13 @@ const FklLaunchers *GetFklLaunchers()
 {
     static const FklLaunchers launchers = []() {
         FklLaunchers resolved{};
-        const char *envSo = std::getenv("ZBAL_DFC_FKL_SO");
-        const std::string soPath = (envSo != nullptr && envSo[0] != '\0')
-                                       ? std::string(envSo)
-                                       : GetZbalModuleDir() + "/kernels/libzbal_dfc_fp8.so";
+        const std::string coreDir = GetZbalModuleDir();
+        if (coreDir.empty()) {
+            // Never fall back to a relative path: "/kernels/..." at the FS root hides the real failure.
+            ZBAL_LOG_ERROR("GetFklLaunchers: cannot resolve the zbal module dir, fp8/W4A8 routes unavailable");
+            return resolved;
+        }
+        const std::string soPath = coreDir + "/kernels/libzbal_dfc_fp8.so";
         void *handle = dlopen(soPath.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (handle == nullptr) {
             ZBAL_LOG_ERROR("GetFklLaunchers: dlopen failed, soPath=" << soPath << ", dlerror=" << dlerror());
@@ -139,6 +143,12 @@ const FklLaunchers *GetFklLaunchers()
             reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E4m3Fp16Decode"));
         resolved.e5m2fp16Decode =
             reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp8E5M2Fp16Decode"));
+        resolved.w4a8bf16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp4E2m1W4A8"));
+        resolved.w4a8fp16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp4E2m1W4A8Fp16"));
+        resolved.w4a8bf16Decode =
+            reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp4E2m1W4A8Decode"));
+        resolved.w4a8fp16Decode =
+            reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp4E2m1W4A8Fp16Decode"));
         // int8 symbols: optional; the ZBAL_DFC_INT8_FKL call sites fall back to the merged image.
         resolved.bf16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchBf16"));
         resolved.fp16 = reinterpret_cast<ZbalDfcFklLaunchFn>(dlsym(handle, "ZbalDfcFklLaunchFp16"));
@@ -147,8 +157,7 @@ const FklLaunchers *GetFklLaunchers()
     return &launchers;
 }
 
-// ZBAL_DFC_INT8_FKL=1: int8 launches go through the FKL .so (dav-3510 official
-// GEMM); default 0 keeps the merged-image path (A3 + A5 fallback).
+// ZBAL_DFC_INT8_FKL=1: int8 launches ride the FKL .so (dav-3510 official GEMM); default 0 keeps the merged image.
 ZbalDfcFklLaunchFn Int8FklLaunch(ZbalDfcFklLaunchFn candidate)
 {
     static const bool gateOn = Func::GetEnv<uint32_t>("ZBAL_DFC_INT8_FKL", 0) != 0;
@@ -165,20 +174,38 @@ ZbalDfcFklLaunchFn Int8FklLaunch(ZbalDfcFklLaunchFn candidate)
     }
     return candidate;
 }
+
+// int8 launch entry per (x dtype, scenario); only prefill may ride the FKL build, decode always runs the
+// merged image. nullptr means the x dtype is unsupported.
+ZbalDfcFklLaunchFn SelectInt8Launch(uint32_t srcDataType, uint32_t scenarioMode)
+{
+    if (srcDataType == ZBAL_DATA_TYPE_BFP16) {
+        if (scenarioMode == 1) {
+            return ZBALOpDispatchFFNCombineLaunchBf16Decode;
+        }
+        const ZbalDfcFklLaunchFn gated = Int8FklLaunch(GetFklLaunchers()->bf16);
+        return gated != nullptr ? gated : ZBALOpDispatchFFNCombineLaunchBf16;
+    }
+    if (srcDataType == ZBAL_DATA_TYPE_FP16) {
+        if (scenarioMode == 1) {
+            return ZBALOpDispatchFFNCombineLaunchFp16Decode;
+        }
+        const ZbalDfcFklLaunchFn gated = Int8FklLaunch(GetFklLaunchers()->fp16);
+        return gated != nullptr ? gated : ZBALOpDispatchFFNCombineLaunchFp16;
+    }
+    return nullptr;
+}
 }  // namespace
 
 namespace {
 
 constexpr uint32_t SYSTEM_NEED_WORKSPACE = 16 * 1024 * 1024;
-constexpr uint32_t GM_ALIGN_SIZE = 512;
 constexpr uint32_t TOKEN_DTYPE_BYTE_SIZE = 2;
 constexpr uint32_t FLAGSTRIDE = 16;
 constexpr float MB_SIZE = 1024.0 * 1024.0;
-// A5 (Ascend950) UB size; host TUs cannot include the device-side header
-// (zbal_kernel_utils.h UB_MAX_SIZE, 192KB for A3).
+// A5 UB size; host TUs cannot include the device-side header (A3's UB_MAX_SIZE is 192KB).
 constexpr uint32_t UB_MAX_SIZE = 256 * 1024;
-// Balance decision-kernel UB budget: A5 256KB minus the 8KB VF stack, A3 192KB.
-// Must stay in lockstep with BALANCE_UB_LIMIT in policy/prefill_planner.hpp.
+// Decision-kernel UB budget: A5 248KB (256KB minus the 8KB VF stack), A3 192KB; lockstep with prefill_planner.hpp.
 #if defined(ZBAL_ASCEND_NPU_A5)
 constexpr uint64_t BALANCE_UB_LIMIT = 248 * 1024;
 #else
@@ -219,16 +246,131 @@ static inline uint64_t BalanceResidentPlanInts(uint64_t r, uint64_t epr)
     return offset;
 }
 
-static inline uint32_t AlignUp(uint32_t x, uint32_t y)
+// Call view shared by the validators: shape facts plus the balance token and exchange meta window.
+struct DfcDims {
+    uint32_t m;
+    uint32_t k;
+    uint32_t n;
+    uint32_t topK;
+    uint32_t epr;    // experts of this rank, from weight1->shape[0]
+    uint32_t ranks;  // EP group size
+    int64_t experts; // global expert count
+    int64_t balanceToken;
+    uint64_t metaWindowBytes;
+};
+
+DfcDims MakeDfcDims(const zbal::quant::Route &route, const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1,
+                    const zbal_tensor_info_t &expertIds, uint32_t ranks, int64_t experts)
 {
-    return (x + y - 1) / y * y;
+    DfcDims dims{};
+    dims.m = x.shape[0];
+    dims.k = x.shape[1];
+    // ND routes carry weights as [nle, N, K]; int8 zN stays [nle, K, N], so N rides in dim 1 only there.
+    dims.n = route.bWeightsNInDim1 ? w1.shape[1] : w1.shape[2];
+    dims.topK = expertIds.shape[1];
+    dims.epr = w1.shape[0];
+    dims.ranks = ranks;
+    dims.experts = experts;
+    return dims;
 }
 
-static size_t CeilUpTiling(size_t x, size_t y)
+// Contracts every quant route shares; runs before tiling, so a bad descriptor never reaches workspace sizing.
+int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1, const zbal_tensor_info_t &ids,
+                       const zbal_tensor_info_t &probs, const zbal_tensor_info_t &output,
+                       const zbal_tensor_info_t &counts, const DfcDims &d)
 {
-    return (x + y - 1) / y * y;
+    ZBAL_VALIDATE_RETURN(x.dim == 2 && d.m > 0 && d.k > 0,
+                         "DFC invalid x, M=" << d.m << ", K=" << d.k << ", dim=" << x.dim, -1);
+    ZBAL_VALIDATE_RETURN(x.dataType == ZBAL_DATA_TYPE_BFP16 || x.dataType == ZBAL_DATA_TYPE_FP16,
+                         "DFC requires bf16/fp16 x, dtype=" << x.dataType, -1);
+    ZBAL_VALIDATE_RETURN(w1.dim == 3 && d.epr > 0 && d.n > 0,
+                         "DFC invalid weight1, epr=" << d.epr << ", N=" << d.n << ", dim=" << w1.dim, -1);
+    ZBAL_VALIDATE_RETURN(ids.dim == 2 && d.topK > 0 && ids.shape[0] == d.m && ids.shape[1] == d.topK,
+                         "DFC invalid expertIds, M=" << d.m << ", topK=" << d.topK << ", dim=" << ids.dim, -1);
+    ZBAL_VALIDATE_RETURN(ids.dataType == ZBAL_DATA_TYPE_INT32 && probs.dataType == ZBAL_DATA_TYPE_FP32 &&
+                             probs.dim == 2 && probs.shape[0] == d.m && probs.shape[1] == d.topK,
+                         "DFC invalid routing metadata, ids dtype=" << ids.dataType << ", probs dtype="
+                             << probs.dataType << ", M=" << d.m << ", topK=" << d.topK, -1);
+    ZBAL_VALIDATE_RETURN(output.dataType == x.dataType && output.dim == 2 && output.shape[0] == d.m &&
+                             output.shape[1] == d.k,
+                         "DFC invalid output, dtype=" << output.dataType << ", x dtype=" << x.dataType
+                             << ", M=" << d.m << ", K=" << d.k, -1);
+    ZBAL_VALIDATE_RETURN(counts.dataType == ZBAL_DATA_TYPE_INT32,
+                         "DFC invalid expertTokenNums dtype=" << counts.dataType, -1);
+    ZBAL_VALIDATE_RETURN(d.ranks > 0 && d.experts > 0 && d.experts % d.ranks == 0,
+                         "DFC invalid experts/ranks, experts=" << d.experts << ", ranks=" << d.ranks, -1);
+    // Capacity contracts: every plan / flag / state table must fit its budget before tiling sizes it.
+    ZBAL_VALIDATE_RETURN(d.balanceToken >= 0 && d.balanceToken <= 0xFFFF,
+                         "DFC invalid balanceToken=" << d.balanceToken << " (0 or 1..65535)", -1);
+    ZBAL_VALIDATE_RETURN(d.balanceToken == 0 || d.experts <= 2048,
+                         "DFC numExperts=" << d.experts << " exceeds 2048, tk=" << d.balanceToken, -1);
+    if (d.balanceToken > 0) {
+        // Mirrors BalanceMakePlanLayout in policy/prefill_planner.hpp
+        const uint64_t balanceEpr = static_cast<uint64_t>(d.experts) / d.ranks;
+        const uint64_t ints = BalanceResidentPlanInts(d.ranks, balanceEpr);
+        ZBAL_VALIDATE_RETURN(ints * sizeof(int32_t) <= BALANCE_UB_LIMIT,
+                             "DFC balance plan does not fit the decision kernel UB, ints="
+                                 << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << d.experts
+                                 << " epRankSize=" << d.ranks << ", set ZBAL_DFC_BALANCE_TOKEN=0 for identity", -1);
+    }
+    const uint32_t totalExperts = d.epr * d.ranks;
+    ZBAL_VALIDATE_RETURN(d.ranks <= DFC_MAX_EP && totalExperts * sizeof(int32_t) <= DFC_STATE_CNT_GEN_OFFSET,
+                         "DFC EP/epr exceed, EP=" << d.ranks << ", epr=" << d.epr, -1);
+    ZBAL_VALIDATE_RETURN(DfcStateWindowNeed(d.ranks, totalExperts) <= d.metaWindowBytes,
+                         "DFC EP/E make meta exceed, EP=" << d.ranks << ", E=" << totalExperts, -1);
+    // ids 0..8 hold 135 dispatch sets (9/10 are the C2V/V2C handshake); overflow deadlocks the grid
+    const uint32_t groups = d.balanceToken > 0 ? d.epr + BalanceSlotCnt(d.ranks, d.epr) : d.epr;
+    ZBAL_VALIDATE_RETURN(groups + 1U <= DFC_MAX_DISPATCH_SETS, "DFC groups make flags exceed, groups=" << groups, -1);
+    return 0;
 }
-static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &tilingData)
+
+#if defined(ZBAL_ASCEND_NPU_A5)
+// A5 fp8 scale rows are (2, kb/2) chunks with kb = K/32, so kb must be even (K%64==0; GMM2 over N/2: N%128==0);
+// K%1024 keeps the 32B-padded e8m0 row stride equal to kb.
+int32_t ValidateMx(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2, const DfcDims &d)
+{
+    ZBAL_VALIDATE_RETURN(d.k % 64 == 0 && d.n % 128 == 0,
+                         "DFC fp8 weights require K%64==0 and N%128==0, K=" << d.k << ", N=" << d.n
+                             << ", w1 dtype=" << w1.dataType, -1);
+    ZBAL_VALIDATE_RETURN(d.k % 1024 == 0,
+                         "DFC A5 fp8 weights require K%1024==0, K=" << d.k << ", N=" << d.n
+                             << ", pick a hidden dim that is a multiple of 1024", -1);
+    ZBAL_VALIDATE_RETURN(w2.dataType == w1.dataType,
+                         "DFC fp8 weight2 must match the weight1 flavor, w1=" << w1.dataType
+                             << ", w2=" << w2.dataType, -1);
+    return 0;
+}
+
+// Packed FP4: GMM1 weights [nle, K/2, N], GMM2 [nle, K, N/4]; both e8m0 scale tensors ride in as INT8 bytes.
+int32_t ValidateW4A8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2, const zbal_tensor_info_t &s1,
+                     const zbal_tensor_info_t &s2, const DfcDims &d)
+{
+    ZBAL_VALIDATE_RETURN(w1.dataType == ZBAL_DATA_TYPE_FP4_E2M1X2 && w2.dataType == w1.dataType,
+                         "DFC W4A8 requires FP4 W1/W2, W1=" << w1.dataType << ", W2=" << w2.dataType, -1);
+    ZBAL_VALIDATE_RETURN(d.k % 64 == 0 && d.n % 128 == 0 && static_cast<uint64_t>(d.k) * d.n <= INT32_MAX &&
+                             w1.shape[0] == d.epr && w1.shape[2] == d.k / 2 && w2.dim == 3 &&
+                             w2.shape[0] == d.epr && w2.shape[1] == d.k && w2.shape[2] == d.n / 4,
+                         "DFC W4A8 invalid packed dimensions, M=" << d.m << ", K=" << d.k << ", N=" << d.n
+                             << ", epr=" << d.epr << ", ranks=" << d.ranks, -1);
+    ZBAL_VALIDATE_RETURN(zbal::dfc::Align256(d.k) + zbal::dfc::Align32(d.k / 32) <= d.k + 512,
+                         "DFC W4A8 routing scale tail exceeds the 512-byte reserve, K=" << d.k, -1);
+    ZBAL_VALIDATE_RETURN(s1.dataType == ZBAL_DATA_TYPE_INT8 && s2.dataType == ZBAL_DATA_TYPE_INT8,
+                         "DFC W4A8 invalid E8M0 scales, K=" << d.k << ", N=" << d.n << ", epr=" << d.epr
+                             << ", S1 dtype=" << s1.dataType << ", S2 dtype=" << s2.dataType, -1);
+    return 0;
+}
+#endif  // ZBAL_ASCEND_NPU_A5
+
+// Nothing else proves the fallback route's payload is int8: a bf16/fp16 weight would otherwise run the int8 kernel.
+int32_t ValidateInt8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2)
+{
+    ZBAL_VALIDATE_RETURN(w1.dataType == ZBAL_DATA_TYPE_INT8 && w2.dataType == ZBAL_DATA_TYPE_INT8,
+                         "DFC int8 route requires INT8 W1/W2, W1=" << w1.dataType << ", W2=" << w2.dataType, -1);
+    return 0;
+}
+
+static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &tilingData,
+                                                  const zbal::quant::Route &route)
 {
     const auto &info = tilingData.dispatchFFNCombineInfo;
     uint32_t M = info.M;
@@ -243,74 +385,66 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     uint32_t k2 = N / 2;
 
     size_t expandedRowIdxSize =
-        CeilUpTiling(static_cast<size_t>(AlignUp(M, 256)) * topK * sizeof(int32_t), GM_ALIGN_SIZE);
+        zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::Align256(M)) * topK * sizeof(int32_t));
     // Token counts live in the zbal exchange window, not in this workspace.
-    size_t cumsumMMSize =
-        CeilUpTiling(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t), GM_ALIGN_SIZE);
-    uint32_t numPerCoreHost = AlignUp(EP * expertPerRank, 128U);
-    size_t tokenPerExpertSize =
-        CeilUpTiling(static_cast<size_t>(EP) * numPerCoreHost * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t perTokenScale1Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * sizeof(float), GM_ALIGN_SIZE);
-    size_t perTokenScale2Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * sizeof(float), GM_ALIGN_SIZE);
-    size_t ptrCSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * N * TOKEN_DTYPE_BYTE_SIZE, GM_ALIGN_SIZE);
-    size_t ptrC2Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * n2 * TOKEN_DTYPE_BYTE_SIZE, GM_ALIGN_SIZE);
-    size_t ptrASize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int8_t), GM_ALIGN_SIZE);
-    size_t permutedStride = AlignUp(static_cast<size_t>(k2) * sizeof(int8_t), GM_ALIGN_SIZE);
-    size_t ptrPermutedTokenSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * permutedStride, GM_ALIGN_SIZE);
-    // MXFP8 GMM2 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
-    size_t xScale2Bytes = (static_cast<size_t>(k2) + 31) / 32;
-    size_t xScale2Row = (xScale2Bytes + 31) & ~static_cast<size_t>(31);
-    size_t xScale2Size = CeilUpTiling(static_cast<size_t>(maxOutputSize) * xScale2Row, GM_ALIGN_SIZE);
-    // CrossRankSync writes EP rows of expertPerRank prefix sums (dst indexed by
-    // dstEpIdx * expertPerRank), so this slot must hold EP*expertPerRank int32;
-    // sizing it by FLAGSTRIDE caps it at 512B and the tail rows spill into the
-    // softFlag/moeExpandedX sections (row-0 payload corruption on e512 shapes).
-    size_t eprCumsumSize = CeilUpTiling(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t),
-                                        GM_ALIGN_SIZE);
-    size_t softFlagBaseSize = CeilUpTiling(static_cast<size_t>(EP + 1) * sizeof(int32_t) * FLAGSTRIDE, GM_ALIGN_SIZE);
-    // Source-side rows = max(maxOutputSize, M*topK): the moe gather writes
-    // every M*topK pair at its global sorted slot, while maxOutputSize only
-    // caps the received rows (gmA/gmC).
+    size_t cumsumMMSize = zbal::dfc::Align512(static_cast<size_t>(EP) * EP * expertPerRank * sizeof(int32_t));
+    uint32_t numPerCoreHost = static_cast<uint32_t>(zbal::dfc::Align128(EP * expertPerRank));
+    size_t tokenPerExpertSize = zbal::dfc::Align512(static_cast<size_t>(EP) * numPerCoreHost * sizeof(int32_t));
+    size_t perTokenScale1Size = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * sizeof(float));
+    size_t perTokenScale2Size = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * sizeof(float));
+    size_t ptrCSize = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * N * TOKEN_DTYPE_BYTE_SIZE);
+    size_t ptrC2Size = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * n2 * TOKEN_DTYPE_BYTE_SIZE);
+    size_t ptrASize = zbal::dfc::Align512(
+        static_cast<size_t>(zbal::dfc::PayloadBytes(static_cast<uint64_t>(maxOutputSize) * K, route.aPayloadBits)));
+    size_t permutedStride = zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::PayloadBytes(k2, route.aPayloadBits)));
+    size_t ptrPermutedTokenSize = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * permutedStride);
+    // MXFP8 GMM2 e8m0 rows; row stride comes from the shared DFC layout header. Unused by int8.
+    size_t xScale2Row = zbal::dfc::MxScaleTensorRow(k2);
+    size_t xScale2Size = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * xScale2Row);
+    // CrossRankSync writes EP rows of expertPerRank prefix sums: sizing this slot by FLAGSTRIDE caps it
+    // at 512B and the tail rows corrupt the softFlag/moeExpandedX sections.
+    size_t eprCumsumSize = zbal::dfc::Align512(static_cast<size_t>(EP) * expertPerRank * sizeof(int32_t));
+    size_t softFlagBaseSize = zbal::dfc::Align512(static_cast<size_t>(EP + 1) * sizeof(int32_t) * FLAGSTRIDE);
+    // Source rows = max(maxOutputSize, M*topK): the gather writes every pair at its sorted slot, while
+    // maxOutputSize only caps the received rows (gmA/gmC).
     size_t moeSrcRows = static_cast<size_t>(M) * topK;
     if (moeSrcRows < static_cast<size_t>(maxOutputSize)) {
         moeSrcRows = static_cast<size_t>(maxOutputSize);
     }
     // Moe local workspace: quantized tokens + per-token quant scales.
-    size_t moeExpandedXSize = CeilUpTiling(moeSrcRows * (K + 512), GM_ALIGN_SIZE);
+    const uint64_t aRowBytes = zbal::dfc::PayloadBytes(K, route.aPayloadBits);
+    size_t moeExpandedXSize = zbal::dfc::Align512(moeSrcRows * (aRowBytes + 512));
     // MXFP8 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
-    size_t mxScaleBytes = (static_cast<size_t>(K) + 31) / 32;
-    size_t mxScaleRow = (mxScaleBytes + 31) & ~static_cast<size_t>(31);
-    size_t moeXScale8Size = CeilUpTiling(moeSrcRows * mxScaleRow, GM_ALIGN_SIZE);
-    size_t moePerTokenScaleSizeW = CeilUpTiling(moeSrcRows * sizeof(float), GM_ALIGN_SIZE);
+    size_t mxScaleRow = zbal::dfc::MxScaleTensorRow(K);
+    size_t moeXScale8Size = zbal::dfc::Align512(moeSrcRows * mxScaleRow);
+    size_t moePerTokenScaleSizeW = zbal::dfc::Align512(moeSrcRows * sizeof(float));
     // Combine local workspace: dequantized output.
-    size_t ptrCombineOutputSize = CeilUpTiling(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t), GM_ALIGN_SIZE);
-    // Prefill expert-balance plan tables + weight prefetch slots. Must mirror the device WorkspaceInfo plan slots and
-    // the adaptor Compute copy (zbal_deepep.cpp:ComputeDispatchFFNCombineWorkspaceSize).
+    size_t ptrCombineOutputSize = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t));
+    // Balance plan tables + prefetch slots; must mirror the device WorkspaceInfo and the adaptor Compute copy.
     const uint32_t balanceSlots = BalanceSlotCnt(EP, expertPerRank);
     uint32_t planListCap = expertPerRank + balanceSlots;
-    size_t planExpertListSize = CeilUpTiling(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t planListCumsumSize = CeilUpTiling(static_cast<size_t>(planListCap) * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t planEntrySrcCntSize = CeilUpTiling(static_cast<size_t>(planListCap) * EP * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t planEntrySrcOffSize = CeilUpTiling(static_cast<size_t>(planListCap) * EP * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t planKeepRowsSize = CeilUpTiling(static_cast<size_t>(expertPerRank) * sizeof(int32_t), GM_ALIGN_SIZE);
-    size_t planMetaSize = CeilUpTiling(8 * sizeof(int32_t), GM_ALIGN_SIZE);
+    size_t planExpertListSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t));
+    size_t planListCumsumSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * sizeof(int32_t));
+    size_t planEntrySrcCntSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * EP * sizeof(int32_t));
+    size_t planEntrySrcOffSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * EP * sizeof(int32_t));
+    size_t planKeepRowsSize = zbal::dfc::Align512(static_cast<size_t>(expertPerRank) * sizeof(int32_t));
+    size_t planMetaSize = zbal::dfc::Align512(8 * sizeof(int32_t));
 
     const uint32_t slotCnt = info.balanceToken > 0 ? balanceSlots : 0;
-    size_t slotW1Size = CeilUpTiling(static_cast<size_t>(slotCnt) * K * N, GM_ALIGN_SIZE);
-    size_t slotS1Size =
-        CeilUpTiling(static_cast<size_t>(slotCnt) * N * (((K + 255) / 256) * 8), GM_ALIGN_SIZE);
-    size_t slotW2Size = CeilUpTiling(static_cast<size_t>(slotCnt) * (N / 2) * K, GM_ALIGN_SIZE);
-    size_t slotS2KB = ((N / 2 + 31) / 32 + 7) / 8 * 8;
-    size_t slotS2Size = CeilUpTiling(static_cast<size_t>(slotCnt) * K * slotS2KB, GM_ALIGN_SIZE);
+    const size_t slotsU = slotCnt;
+    size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
+    size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));
+    size_t slotW2Size = zbal::dfc::Align512(slotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
+    size_t slotS2Size = zbal::dfc::Align512(slotsU * zbal::dfc::S2SlabBytes(K, N));
 
     // GM planner scratch (srcPrefix rows + alloc + allocMe), rows/blocks padded to 32B
     size_t planGmScratchSize = 0;
     if (info.balanceToken > 0) {
         const uint64_t eW = static_cast<uint64_t>(EP) * expertPerRank;
         const size_t epS = static_cast<size_t>(EP);
-        const size_t srcPrefixSize = CeilUpTiling(epS * BalanceWindowInts(eW + 1) * sizeof(int32_t), GM_ALIGN_SIZE);
-        const size_t allocSize = CeilUpTiling(epS * BalanceWindowInts(eW) * sizeof(int32_t), GM_ALIGN_SIZE);
-        const size_t allocMeSize = CeilUpTiling(static_cast<size_t>(eW) * sizeof(int32_t), GM_ALIGN_SIZE);
+        const size_t srcPrefixSize = zbal::dfc::Align512(epS * BalanceWindowInts(eW + 1) * sizeof(int32_t));
+        const size_t allocSize = zbal::dfc::Align512(epS * BalanceWindowInts(eW) * sizeof(int32_t));
+        const size_t allocMeSize = zbal::dfc::Align512(static_cast<size_t>(eW) * sizeof(int32_t));
         planGmScratchSize = srcPrefixSize + allocSize + allocMeSize;
     }
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
@@ -326,8 +460,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
         static_cast<size_t>(M) * topK * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topK * sizeof(int32_t) * 2 +
         info.aivNum * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
 
-    // initRouting scratch sits after the coc region: the moe output buffers
-    // live inside coc, so the layouts must not overlap.
+    // initRouting scratch follows the coc region; the moe output buffers live inside coc, so they must not overlap.
     size_t usrSize = cocWorkspace + initRoutingWorkspace;
 
     // MOE scratch starts at the end of the coc region (device reads this offset).
@@ -347,35 +480,53 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName,
                                  aclrtStream stream, const CommGroupInfo &epGroupInfo, int64_t flags,
-                                 int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode)
+                                 int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode, float swigluLimit)
 {
     (void)groupName;
     (void)flags;
 
-    // Balance knobs come from the environment (the adaptor reads the same pair
-    // for workspace sizing earlier in this synchronous launch path).
-    const int64_t balanceToken = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
-    if (balanceToken < 0 || balanceToken > 0xFFFF) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid balanceToken=" << balanceToken << " (0 or 1..65535)");
+    // ===== 1. Validate: every bad-call path returns here, before anything is built =====
+    const uint32_t ranks = epGroupInfo.groupSize;
+    const uint32_t epRankId = static_cast<uint32_t>(epGroupInfo.myGroupRank);
+    const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKindOf(weight1->dataType));
+    ZBAL_VALIDATE_RETURN(scenarioMode == 0 || scenarioMode == 1, "DFC invalid scenarioMode=" << scenarioMode, -1);
+
+    // Common contracts first, then the route's own rules, both before tiling. The balance token (env, the
+    // adaptor reads the same pair) and the meta window (EP group) are resolved into the shared view here.
+    DfcDims dims = MakeDfcDims(route, *x, *weight1, *expertIds, ranks, numExperts);
+    dims.balanceToken = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
+    dims.metaWindowBytes = epGroupInfo.sizeForExchangeAddress;
+    int32_t validateRet = ValidateCommon(*x, *weight1, *expertIds, *probs, *output, *expertTokenNums, dims);
+    if (validateRet != 0) {
+        return validateRet;
+    }
+    switch (route.id) {
+    case zbal::quant::RouteId::W4A8:
+#ifdef ZBAL_ASCEND_NPU_A5
+        validateRet = ValidateW4A8(*weight1, *weight2, *scale1, *scale2, dims);
+#else
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: W4A8 ships for A5 only, quantMode=" << quantMode);
         return -1;
-    }
-    if (balanceToken > 0 && numExperts > 2048) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: numExperts=" << numExperts << " exceeds 2048, tk=" << balanceToken);
+#endif
+        break;
+    case zbal::quant::RouteId::Mx:
+#ifdef ZBAL_ASCEND_NPU_A5
+        validateRet = ValidateMx(*weight1, *weight2, dims);
+#else
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights ship for A5 only, w1DataType=" << weight1->dataType);
         return -1;
+#endif
+        break;
+    case zbal::quant::RouteId::Int8:
+        validateRet = ValidateInt8(*weight1, *weight2);
+        break;
     }
-    const int64_t deviceBalanceToken = balanceToken;
-    if (balanceToken > 0) {
-        const uint64_t r = static_cast<uint64_t>(epGroupInfo.groupSize);
-        const uint64_t epr = static_cast<uint64_t>(numExperts) / r;
-        // Mirrors BalanceMakePlanLayout in policy/prefill_planner.hpp
-        const uint64_t ints = BalanceResidentPlanInts(r, epr);
-        if (ints * sizeof(int32_t) > BALANCE_UB_LIMIT) {
-            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: balance plan does not fit the decision kernel UB, ints="
-                           << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << numExperts
-                           << " epRankSize=" << r << ", set ZBAL_DFC_BALANCE_TOKEN=0 for identity");
-            return -1;
-        }
+    if (validateRet != 0) {
+        return validateRet;
     }
+
+    // ===== 2. Prepare: build the tiling data, prove the workspace fits, ship it to the device =====
+    // Core counts are device facts that both the tiling and the launch consume, not descriptor checks.
     uint32_t aicNum = 0;
     auto ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aicNum);
     if (ret != 0 || aicNum == 0) {
@@ -394,40 +545,16 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     DispatchFFNCombineTilingData tilingData;
     (void)memset(&tilingData, 0, sizeof(tilingData));
 
-    uint32_t epRankSize = static_cast<uint32_t>(epGroupInfo.groupSize);
-    uint32_t epRankId = static_cast<uint32_t>(epGroupInfo.myGroupRank);
-    uint32_t M = static_cast<uint32_t>(x->shape[0]);
-    uint32_t K = static_cast<uint32_t>(x->shape[1]);
-    // fp8 weights arrive as ND [nle, N, K]; int8 zN stays [nle, K, N] — N rides
-    // in dim 1 for fp8, dim 2 otherwise.
-    const bool w1Fp8Nd = weight1->dataType == ZBAL_DATA_TYPE_FP8_E4M3 ||
-                         weight1->dataType == ZBAL_DATA_TYPE_FP8_E5M2;
-    uint32_t N = w1Fp8Nd ? static_cast<uint32_t>(weight1->shape[1])
-                         : static_cast<uint32_t>(weight1->shape[2]);
-    uint32_t expertPerRank = static_cast<uint32_t>(weight1->shape[0]);
-    uint32_t topK = static_cast<uint32_t>(expertIds->shape[1]);
-    uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
+    // Same view the validators saw, kept as plain locals for the tiling body below.
+    const uint32_t M = dims.m;
+    const uint32_t K = dims.k;
+    const uint32_t N = dims.n;
+    const uint32_t expertPerRank = dims.epr;
+    const uint32_t topK = dims.topK;
+    const uint32_t totalExperts = dims.epr * ranks;
+    const uint32_t maxOutputSizeU = static_cast<uint32_t>(maxOutputSize);
 
-    const uint32_t totalExperts = expertPerRank * epRankSize;
-    if (epRankSize > DFC_MAX_EP || totalExperts * sizeof(int32_t) > DFC_STATE_CNT_GEN_OFFSET) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: EP/epr exceed, EP=" << epRankSize << ", epr=" << expertPerRank);
-        return -1;
-    }
-
-    const uint64_t stateNeed = DfcStateWindowNeed(epRankSize, totalExperts);
-    if (stateNeed > epGroupInfo.sizeForExchangeAddress) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: EP/E make meta exceed, EP=" << epRankSize << ",E=" << totalExperts);
-        return -1;
-    }
-
-    // ids 0..8 hold 135 dispatch sets (9/10 are the C2V/V2C handshake); overflow deadlocks the grid
-    const uint32_t planGroups = expertPerRank + BalanceSlotCnt(epRankSize, expertPerRank);
-    const uint32_t groups = balanceToken > 0 ? planGroups : expertPerRank;
-    if (groups + 1U > DFC_MAX_DISPATCH_SETS) {
-        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: groups make flags exceed, groups=" << groups);
-        return -1;
-    }
-
+    // --- tiling ---
     auto &info = tilingData.dispatchFFNCombineInfo;
     info.M = M;
     info.K = K;
@@ -439,10 +566,11 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.aivNum = aivNum;
     info.totalUbSize = UB_MAX_SIZE;
     info.topK = topK;
-    info.worldSize = epRankSize;
+    info.worldSize = ranks;
     info.epRankId = epRankId;
     info.listLen = 1;
-    info.balanceToken = deviceBalanceToken > 0 ? static_cast<uint32_t>(deviceBalanceToken) : 0;
+    info.balanceToken = dims.balanceToken > 0 ? static_cast<uint32_t>(dims.balanceToken) : 0;
+    info.swigluLimit = swigluLimit;
 
     // Prof ring reaches AIC via tiling (AIC cannot dereference epMetaGM).
     info.profBufAddr = epGroupInfo.devMemoryForProfiling;
@@ -456,7 +584,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     coc.swizzleOffset = GMM_SWIZZLE_OFFSET;      // unused on device
     coc.ubMoveNum = 16 * 1024;  // elements per ping-pong chunk of GM<->UB dispatch/combine copies
     coc.pValue = 1;                              // unused on device
-    coc.commNpuSplit = epRankSize;               // unused on device
+    coc.commNpuSplit = ranks;                    // unused on device
     coc.commDataSplit = 1;                       // unused on device
     coc.lenPerLoop = GMM_L1M * GMM_L1N / 2;      // unused on device
 
@@ -464,32 +592,31 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     optiling::MoeInitRoutingQuantV2TilingBase initRoutingTiler;
     int64_t inputXDtypeSize = sizeof(int16_t); // bf16/fp16
     int64_t scaleDim0 = 0;
-    // The routing tiler sizes its TPipe queues from ubSize and must be fed the
-    // chip's usable figure: AscendC GetUBSizeInBytes() only exists for arch
-    // 3003/3113/3510 (it returns 0 on 2201, so A3 keeps the platform's 192KB);
-    // on 950PR (3510) GetRuntimeUBSize() = 256KB gross minus the 8KB VF-stack
-    // reserve (kernel_operator_sys_var_intf.h: RESERVED_UB_SIZE = 8 * 1024) =
-    // 248KB. Budgeting above it admits one-core-sort layouts that overrun the
-    // reserve (deterministic 507015 at t1024 x topK=8 under the 256KB gross).
+    // The routing tiler sizes its queues from ubSize: 3510 reports 256KB gross minus the 8KB VF stack (248KB;
+    // above it one-core-sort layouts hit 507015), while arch 2201 keeps the platform's 192KB.
 #ifdef ZBAL_ASCEND_NPU_A3
     int64_t ubSize = 192 * 1024;
 #else
     int64_t ubSize = 248 * 1024;
 #endif
     int64_t expertCapacity = 0;
-    int64_t expertNum = static_cast<int64_t>(expertPerRank) * epRankSize;
+    int64_t expertNum = static_cast<int64_t>(totalExperts);
     int64_t activeNum = 0;
     int64_t dropPadMode = 0;
     int64_t expertTokensCountOrCumsumFlag = 2;
     bool expertTokensBeforeCapacityFlag = false;
     int64_t quantModeI64 = quantMode;
-    // fp8 weights: the moe quant mode is derived from weight1's dtype; the
-    // caller-passed 0/1 keeps its meaning for int8 weights.
-    uint32_t w1DataType = static_cast<uint32_t>(weight1->dataType);
-    if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3) {
-        quantModeI64 = QUANT_BF16_2_FP8_E4M3;
-    } else if (w1DataType == ZBAL_DATA_TYPE_FP8_E5M2) {
-        quantModeI64 = QUANT_BF16_2_FP8_E5M2;
+    // The route owns the moe routing quant mode; the caller-passed 0/1 keeps its meaning for int8 weights.
+    const uint32_t w1DataType = static_cast<uint32_t>(weight1->dataType);
+    switch (route.moeRoutingQuant) {
+        case zbal::quant::MoeRoutingQuant::Passthrough:
+            break;
+        case zbal::quant::MoeRoutingQuant::Fp8E4M3:
+            quantModeI64 = QUANT_BF16_2_FP8_E4M3;
+            break;
+        case zbal::quant::MoeRoutingQuant::Fp8E5M2:
+            quantModeI64 = QUANT_BF16_2_FP8_E5M2;
+            break;
     }
     int64_t aivNumInitRouting = 2 * aicNum;
     initRoutingTiler.GetPlatformInfo(aivNumInitRouting, ubSize);
@@ -502,8 +629,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     coc.moeInitRoutingQuantV2TilingData = initRoutingTiler.quantTilingData;
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
-    // One line per distinct (shape, key): names the moe variant a config
-    // actually dispatches to when bisecting shape-gated failures.
+    // One line per distinct (shape, key) to name the moe variant actually dispatched.
     {
         static int64_t lastKey = -1;
         static uint32_t lastM = 0;
@@ -518,11 +644,10 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
         }
     }
 
-    // Check workspace size.  This also fills moeWorkspaceOffset into tilingData.
-    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData);
-    // zbal_tensor_info_t::shape is uint32 (64B-cacheline ABI) - a workspace larger
-    // than 4 GiB truncates there, so the caller passes the true byte count
-    // alongside (0 = legacy callers, fall back to the shape-derived value).
+    // --- workspace + H2D: sizing also fills moeWorkspaceOffset ---
+    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route);
+    // zbal_tensor_info_t::shape is uint32 (64B-cacheline ABI), so a >4GiB workspace truncates there: callers
+    // pass the true byte count alongside (0 = legacy callers, derive it from the shape).
     size_t actualWorkspaceSize = workspaceBytes > 0 ? static_cast<size_t>(workspaceBytes)
                                                    : static_cast<size_t>(workspace->shape[0]);
     if (actualWorkspaceSize < requiredWorkspaceSize) {
@@ -534,8 +659,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     }
 
     if (needTilingCopy) {
-        // Synchronous copy: a stream-ordered H2D is not guaranteed to land
-        // before the kernel consumes the tiling.
+    // Synchronous copy: a stream-ordered H2D is not guaranteed to land before the kernel reads the tiling.
         ret = underapi::DlCannApi::AclrtMemcpy(tilingDevBuf, sizeof(DispatchFFNCombineTilingData), &tilingData,
                                                sizeof(DispatchFFNCombineTilingData), ACL_MEMCPY_HOST_TO_DEVICE);
         if (ret != 0) {
@@ -544,6 +668,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
         }
     }
 
+    // ===== 3. Launch: marshal the arguments, then one dispatcher per route =====
     uint32_t execFlag = 0;
     if (isTransposeB) {
         execFlag |= EXEC_FLAG_TRANS_B;
@@ -569,109 +694,68 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     uint8_t *epMetaAddr = reinterpret_cast<uint8_t *>(epGroupInfo.myMetaGva);
     uint32_t srcDataType = static_cast<uint32_t>(x->dataType);
 
+    // Every route resolves to one 16-argument launch entry (12 buffers + execFlag/srcDataType/aicNum/stream).
+    ZbalDfcFklLaunchFn launch = nullptr;
+    switch (route.id) {
+    case zbal::quant::RouteId::W4A8: {
 #ifdef ZBAL_ASCEND_NPU_A5
-    if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3 || w1DataType == ZBAL_DATA_TYPE_FP8_E5M2) {
-        // fp8 ships on A5 only. Scale layout is (rows, (2, kb/2)) with kb = K/32, two 32-element blocks per
-        // k-fractal, so kb must be even -> K%64==0; GMM2 contracts over k2 = N/2, so kb2 = N/64 must be even
-        // -> N%128==0. e8m0 rows are kb bytes padded to 32B (kbRow): kb != kbRow shifts the scale reads.
-        if (K % 64 != 0 || N % 128 != 0) {
-            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights require K%64==0 and N%128==0 (K="
-                           << K << ", N=" << N << ", w1DataType=" << w1DataType << ")");
-            return -1;
-        }
-
-        // K%1024==0 <=> kb is a multiple of 32, so the 32B-padded row stride equals kb and reads stay aligned.
-        if (K % 1024 != 0) {
-            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: A5 fp8 weights require K%1024==0 (K=" << K << ", N=" << N
-                           << ", w1DataType=" << w1DataType << "), pick a hidden dim that is a multiple of 1024");
-            return -1;
-        }
-
-        if (srcDataType != ZBAL_DATA_TYPE_BFP16 && srcDataType != ZBAL_DATA_TYPE_FP16) {
-            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights require bf16/fp16 x (x dataType="
-                           << srcDataType << ", w1DataType=" << w1DataType << ")");
-            return -1;
-        }
-        if (weight2->dataType != w1DataType) {
-            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weight1 requires weight2 in the same fp8 format (w1="
-                           << w1DataType << ", w2=" << weight2->dataType << ")");
-            return -1;
-        }
-
+        const FklLaunchers *fkl = GetFklLaunchers();
+        const bool fp16 = srcDataType == ZBAL_DATA_TYPE_FP16;
+        launch = scenarioMode == 1 ? (fp16 ? fkl->w4a8fp16Decode : fkl->w4a8bf16Decode)
+                                   : (fp16 ? fkl->w4a8fp16 : fkl->w4a8bf16);
+        ZBAL_VALIDATE_RETURN(launch != nullptr,
+                             "DFC W4A8 dlsym failed for ZbalDfcFklLaunchFp4E2m1W4A8 variant, xDtype="
+                                 << srcDataType << ", scenarioMode=" << scenarioMode << ", rank=" << epRankId, -1);
+#else
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: W4A8 ships for A5 only, quantMode=" << quantMode);
+        return -1;
+#endif
+        break;
+    }
+    case zbal::quant::RouteId::Mx: {
+#ifdef ZBAL_ASCEND_NPU_A5
         const FklLaunchers *fkl = GetFklLaunchers();
         const bool xIsFp16 = srcDataType == ZBAL_DATA_TYPE_FP16;
         // The launch symbol encodes (weight flavor, x dtype, phase).
-        ZbalDfcFklLaunchFn fklLaunch = nullptr;
         if (scenarioMode == 1) {
             if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3) {
-                fklLaunch = xIsFp16 ? fkl->e4m3fp16Decode : fkl->e4m3bf16Decode;
+                launch = xIsFp16 ? fkl->e4m3fp16Decode : fkl->e4m3bf16Decode;
             } else {
-                fklLaunch = xIsFp16 ? fkl->e5m2fp16Decode : fkl->e5m2bf16Decode;
+                launch = xIsFp16 ? fkl->e5m2fp16Decode : fkl->e5m2bf16Decode;
             }
         } else {
             if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3) {
-                fklLaunch = xIsFp16 ? fkl->e4m3fp16 : fkl->e4m3bf16;
+                launch = xIsFp16 ? fkl->e4m3fp16 : fkl->e4m3bf16;
             } else {
-                fklLaunch = xIsFp16 ? fkl->e5m2fp16 : fkl->e5m2bf16;
+                launch = xIsFp16 ? fkl->e5m2fp16 : fkl->e5m2bf16;
             }
         }
-        if (fklLaunch == nullptr) {
+        if (launch == nullptr) {
             ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: no FKL fp8 kernel available for this x dtype/mode "
                            "(libzbal_dfc_fp8.so missing/broken or predates these TUs), w1DataType="
                            << w1DataType << ", xDataType=" << srcDataType << ", scenarioMode=" << scenarioMode);
             return -1;
         }
-        return fklLaunch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
-                         expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
-                         stream);
-    }
 #else
-    if (w1DataType == ZBAL_DATA_TYPE_FP8_E4M3 || w1DataType == ZBAL_DATA_TYPE_FP8_E5M2) {
         ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: fp8 weights ship for A5 only (w1DataType=" << w1DataType << ")");
         return -1;
-    }
 #endif
-    // Scenario selection (framework plan §4.3): the mode picks a launch symbol,
-    // i.e. a TU compiled against its ScenarioPolicy — never a runtime branch
-    // inside the kernel. 0 = prefill, 1 = decode.
-    if (srcDataType == ZBAL_DATA_TYPE_BFP16) {
-        if (scenarioMode == 1) {
-            return ZBALOpDispatchFFNCombineLaunchBf16Decode(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
-                                                            scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
-                                                            workspaceAddr, tilingDevAddr, epMetaAddr, execFlag,
-                                                            srcDataType, aicNum, stream);
-        }
-        const ZbalDfcFklLaunchFn fkl = Int8FklLaunch(GetFklLaunchers()->bf16);
-        if (fkl != nullptr) {
-            return fkl(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
-                       expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
-                       stream);
-        }
-        return ZBALOpDispatchFFNCombineLaunchBf16(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
-                                                  scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
-                                                  workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType,
-                                                  aicNum, stream);
+        break;
     }
-    if (srcDataType == ZBAL_DATA_TYPE_FP16) {
-        if (scenarioMode == 1) {
-            return ZBALOpDispatchFFNCombineLaunchFp16Decode(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
-                                                            scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
-                                                            workspaceAddr, tilingDevAddr, epMetaAddr, execFlag,
-                                                            srcDataType, aicNum, stream);
-        }
-        const ZbalDfcFklLaunchFn fkl = Int8FklLaunch(GetFklLaunchers()->fp16);
-        if (fkl != nullptr) {
-            return fkl(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
-                       expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum,
-                       stream);
-        }
-        return ZBALOpDispatchFFNCombineLaunchFp16(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr,
-                                                  scale2Addr, probsAddr, outputAddr, expertTokenNumsAddr,
-                                                  workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType,
-                                                  aicNum, stream);
+    case zbal::quant::RouteId::Int8:
+        // The x dtype picks the TU, the scenario picks prefill vs decode - never a runtime branch in the kernel.
+        launch = SelectInt8Launch(srcDataType, scenarioMode);
+        ZBAL_VALIDATE_RETURN(launch != nullptr,
+                             "ZBALOpDispatchFFNCombine: unsupported x dataType " << srcDataType
+                                 << " (w1DataType=" << w1DataType << "), only bfp16/fp16 x are supported", -1);
+        break;
     }
-    ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: unsupported x dataType " << srcDataType
-                                                                       << " (w1DataType=" << w1DataType
-                                                                       << "), only bfp16/fp16 x are supported");
-    return -1;
+    if (launch == nullptr) {
+        // Unreachable: every case above either returned or proved launch non-null.
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: no launch entry, quantMode=" << quantMode
+                                                                              << ", xDataType=" << srcDataType);
+        return -1;
+    }
+    return launch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
+                  expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum, stream);
 }

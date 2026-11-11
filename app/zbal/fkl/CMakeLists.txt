@@ -1,4 +1,4 @@
-# FKL single-source build of the dispatch_ffn_combine fp8/int8 kernels: each
+# FKL single-source build of the dispatch_ffn_combine fp8/int8/W4A8 kernels: each
 # TU is compiled by bisheng with -xasc so the kernel entry and its <<<>>>
 # host glue live in one source, linking into a plain shared library. The wheel
 # ships this .so; the dfc host TU resolves the exported ZbalDfcFklLaunch*
@@ -54,15 +54,21 @@ set(int8_tus
     ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_bf16.cpp
     ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_fp16.cpp)
 
+set(w4a8_tus
+    ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_fp4e2m1_w4a8.cpp
+    ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_fp4e2m1_w4a8_fp16.cpp
+    ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_fp4e2m1_w4a8_decode.cpp
+    ${dfc_dir}/zbal_kernel_dispatch_ffn_combine_fp4e2m1_w4a8_fp16_decode.cpp)
+
 # -xasc = single-source ASC mode; --npu-arch=dav-3510 = native MX codegen. The
-# TU regime gate selects 3510 on the cube pass and 2201 on the vec pass via
-# __DAV_CUBE__/__DAV_VEC__. -Wno-macro-redefined covers the TU's own
+# FP8/INT8 TUs select 3510 on cube and 2201 on vector via __DAV_CUBE__/__DAV_VEC__;
+# W4A8 keeps both passes at 3510 for its weight prologue. -Wno-macro-redefined covers the TU's own
 # CATLASS_ARCH redefines.
-set_source_files_properties(${fp8_tus} ${int8_tus} PROPERTIES
+set_source_files_properties(${fp8_tus} ${int8_tus} ${w4a8_tus} PROPERTIES
     LANGUAGE CXX
     COMPILE_FLAGS "--npu-arch=dav-3510 -xasc -Wno-macro-redefined -Wno-ignored-attributes -Wno-unused-value")
 
-add_library(zbal_dfc_fp8 SHARED ${fp8_tus} ${int8_tus})
+add_library(zbal_dfc_fp8 SHARED ${fp8_tus} ${int8_tus} ${w4a8_tus})
 
 # Includes: catlass, dfc kernel/tiling/host headers, and the CANN runtime
 # headers the -xasc single-source TUs compile against.
@@ -92,7 +98,10 @@ target_include_directories(zbal_dfc_fp8 PRIVATE
 target_compile_definitions(zbal_dfc_fp8 PRIVATE
     ASCENDC_DUMP=0 ZBAL_ASCEND_NPU_A5 ZBAL_ASC_BUILD=1 ZBAL_DTYPE_ENUM_NATIVE=1)
 
-link_directories(${ASCEND_HOME}/lib64 ${ASCEND_HOME}/${SYSTEM_PREFIX}/devlib)
+# Target form on purpose: link_directories() only applies to targets created after it, and the
+# library is already defined above - the directory form here was silently a no-op, so the CANN
+# libs resolved only through the linker's default paths.
+target_link_directories(zbal_dfc_fp8 PRIVATE ${ASCEND_HOME}/lib64 ${ASCEND_HOME}/${SYSTEM_PREFIX}/devlib)
 target_link_libraries(zbal_dfc_fp8 PRIVATE
     ascendc_runtime runtime profapi mmpa ascend_dump c_sec error_manager ascendcl
     tiling_api nnopbase platform dl)

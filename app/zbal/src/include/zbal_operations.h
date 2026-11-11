@@ -335,6 +335,7 @@ int32_t zbal_combine_low_latency(const zbal_tensor_info_t *expandX, const zbal_t
  * @param stream              [in] compute stream
  * @param flags               [in] optional flags, reserved
  * @param scenarioMode        [in] scenario policy: 0 = prefill, 1 = decode
+ * @param swigluLimit         [in] W4A8 gate upper/up symmetric clamp; finite >= 0, 0 disables
  * @return 0 if successful
  */
 int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
@@ -344,7 +345,7 @@ int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor
                                   const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                   int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, int64_t isTransposeB,
                                   int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
-                                  int64_t workspaceBytes, int64_t scenarioMode = 0);
+                                  int64_t workspaceBytes, int64_t scenarioMode = 0, float swigluLimit = 0.0f);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 #ifdef __cplusplus
