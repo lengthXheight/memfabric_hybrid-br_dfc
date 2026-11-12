@@ -30,7 +30,7 @@ enum class RouteId : uint32_t {
 
 // Quant mode the moe init-routing tiler must be built for; it shapes the token gather, not the GEMM.
 enum class MoeRoutingQuant : uint32_t {
-    Passthrough = 0, // int8 weights: forward the caller's own quantMode
+    Passthrough = 0, // int8 weights: forward the caller's quantMode (the DFC host enforces QUANT_BF16_2_INT8)
     Fp8E4M3 = 1,
     Fp8E5M2 = 2,
 };

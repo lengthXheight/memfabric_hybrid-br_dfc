@@ -23,32 +23,32 @@
 #include "catlass/coord.hpp"
 #include "catlass/detail/callback.hpp"
 #include "catlass/gemm_coord.hpp"
-#include "dispatch_ffn_combine_kernel/utils/gemm_configs.hpp"
+#include "dispatch_ffn_combine_kernel/utils/gemm/gemm_configs.hpp"
 #include "catlass/matrix_coord.hpp"
 #include "catlass/epilogue/tile/tile_copy.hpp"
-#include "dispatch_ffn_combine_kernel/utils/dispatch_policy_custom.hpp"
+#include "dispatch_ffn_combine_kernel/utils/catlass_ext/dispatch_policy_custom.hpp"
 #if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
-#include "dispatch_ffn_combine_kernel/utils/block_mmad_preload_async_fixpipe_quant.hpp"
+#include "dispatch_ffn_combine_kernel/utils/gemm/block_mmad_preload_async_fixpipe_quant.hpp"
 #endif
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
 // Official dav-3510 GEMM legs (W4A8 prologue, int8 GMM1/GMM2); the W4A8 half is gated on A5 like its call sites below.
-#include "dispatch_ffn_combine_kernel/utils/gemm_official_legs.hpp"
+#include "dispatch_ffn_combine_kernel/utils/gemm/gemm_official_legs.hpp"
 #endif
-#include "dispatch_ffn_combine_kernel/utils/copy_gm_to_l1_custom.hpp"
-#include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_v2.hpp"
-#include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_swiglu.hpp"
+#include "dispatch_ffn_combine_kernel/utils/catlass_ext/copy_gm_to_l1_custom.hpp"
+#include "dispatch_ffn_combine_kernel/utils/epilogue/block_epilogue_pertoken_int8_dequant.hpp"
+#include "dispatch_ffn_combine_kernel/utils/epilogue/block_epilogue_pertoken_swiglu_int8_quant.hpp"
 #include "zbal_kernel_dfc_comm.h"
 #include "zbal_kernel_trace.h"
-#include "dispatch_ffn_combine_kernel/utils/const_args.hpp"
-#include "dispatch_ffn_combine_kernel/utils/layout3d.hpp"
-#include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling_data.h"
-#include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2.cpp"
+#include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
+#include "dispatch_ffn_combine_kernel/utils/common/layout3d.hpp"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant_tiling_struct.h"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant.cpp"
 // Scenario policies must follow the moe pipeline include (PrefillDispatchStage::Run resolves it by name lookup).
 #include "policy/scenario_policy.hpp"
 #include "policy/prefill_policy.hpp"
 #include "policy/decode_policy.hpp"
 #include "policy/prefill_planner.hpp"
-#include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_v2_fullload_dynamic_quant.h"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/fullload/moe_fullload_dynamic_int8_quant.h"
 #include "dispatch_ffn_combine_kernel/unpermute/moe_token_unpermute.h"
 
 
@@ -180,8 +180,7 @@ public:
         uint64_t profTracePerCore = 0;       // ring capacity per core
         //--------------
         GM_ADDR expertIdx;
-        GM_ADDR moeInitRoutingQuantV2Scale;
-        GM_ADDR moeInitRoutingQuantV2Offset;
+        GM_ADDR moeInitRoutingQuantScale;
         GM_ADDR expandedX;
         GM_ADDR expandedRowIdx;
         GM_ADDR expertTokensCountOrCumsum;
@@ -192,7 +191,7 @@ public:
         uint64_t initRoutingQuantTilingKey;
         uint32_t epilogueCoreNum;
         uint32_t epilogueGranularity;
-        optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData;
+        optiling::MoeInitRoutingQuantTilingData moeInitRoutingQuantTilingData;
         //--------------
 
         // Methods
@@ -206,10 +205,10 @@ public:
                GM_ADDR ptrA_, LayoutA layoutA_, LayoutA layoutA2_, GM_ADDR ptrB1_, LayoutB layoutB1_, GM_ADDR ptrB2_,
                LayoutB layoutB2_, GM_ADDR ptrScale1_, LayoutScale layoutScale1_, GM_ADDR ptrScale2_,
                LayoutScale layoutScale2_, GM_ADDR ptrOutput_, LayoutD2 layoutD1_, LayoutD2 layoutD2_,
-               GM_ADDR expertIdx_, GM_ADDR moeInitRoutingQuantV2Scale_, GM_ADDR moeInitRoutingQuantV2Offset_,
-               GM_ADDR expertTokensBeforeCapacity_, GM_ADDR probs_, GM_ADDR ptrWorkspace_, GM_ADDR gmExpertTokenNums_,
+               GM_ADDR expertIdx_, GM_ADDR moeInitRoutingQuantScale_, GM_ADDR expertTokensBeforeCapacity_,
+               GM_ADDR probs_, GM_ADDR ptrWorkspace_, GM_ADDR gmExpertTokenNums_,
                int32_t ubMoveNum_, GM_ADDR epMetaGM_,
-               optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData_)
+               optiling::MoeInitRoutingQuantTilingData moeInitRoutingQuantTilingData_)
             : problemShape(problemShape_),
               EP(EP_),
               listLen(listLen_),
@@ -236,15 +235,14 @@ public:
               layoutD1(layoutD1_),
               layoutD2(layoutD2_),
               expertIdx(expertIdx_),
-              moeInitRoutingQuantV2Scale(moeInitRoutingQuantV2Scale_),
-              moeInitRoutingQuantV2Offset(moeInitRoutingQuantV2Offset_),
+              moeInitRoutingQuantScale(moeInitRoutingQuantScale_),
               expertTokensBeforeCapacity(expertTokensBeforeCapacity_),
               probs(probs_),
               ptrWorkspace(ptrWorkspace_),
               ptrExpertTokenNums(gmExpertTokenNums_),
               ubMoveNum(ubMoveNum_),
               epMetaGM(epMetaGM_),
-              moeInitRoutingQuantV2TilingData(moeInitRoutingQuantV2TilingData_)
+              moeInitRoutingQuantTilingData(moeInitRoutingQuantTilingData_)
         {}
     };
 
@@ -1278,7 +1276,7 @@ private:
 
     // Cross-rank sync: read the GVA slots pushed by each rank's PublishMetaSlice and pull each source's own counts row
     CATLASS_DEVICE
-    void CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(Params const &params)
+    void CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRank(Params const &params)
     {
         uint32_t numPerCore = AlignUp(params.EP * params.expertPerRank, 128);
         uint32_t totalExperts = params.EP * params.expertPerRank;
@@ -1986,7 +1984,7 @@ private:
         PublishMetaSlice(params);
 
         // Read all ranks' metadata from own state window; no SyncAll, CrossRankSync's per-rank flag spin orders it.
-        CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(params);
+        CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRank(params);
 
         // Combine GVA = cached moe GVA + aligned offsets; this fourth coc-layout copy must stay in lockstep.
         {
@@ -2274,7 +2272,7 @@ private:
 
         // combineGVA_[] was already derived from remoteMoeGva_[] + fixed offset; no publish/load round-trip needed.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
-        CombineV2(params, blockEpilogue2);
+        Combine(params, blockEpilogue2);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
 
         // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
@@ -2298,7 +2296,7 @@ private:
 
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;
 
-        // Writer (one core/subblock): publish done per (rank, subblock); CombineV2 splits m-tiles across AIV subblocks.
+        // Writer (one core/subblock): publish done per (rank, subblock); Combine splits m-tiles across AIV subblocks.
         if (get_block_idx() == 0) {
             constexpr uint32_t kFlagSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> flagUb = resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
@@ -2369,7 +2367,7 @@ private:
     }
 
     CATLASS_DEVICE
-    void CombineV2(Params const &params, BlockEpilogue2 &blockEpilogue)
+    void Combine(Params const &params, BlockEpilogue2 &blockEpilogue)
     {
         BlockScheduler blockScheduler;
         int32_t syncLoopIdx = 0;
@@ -2688,7 +2686,7 @@ private:
         {
             (void)params;
             (void)ctx;
-            // Token counts at state window offset 16 (written by moe_init_routing_quant_v2).
+            // Token counts at state window offset 16 (written by moe_init_routing_quant).
             offsetPeerTokenPerExpert = DFC_STATE_TOKEN_COUNTS_OFFSET + DFC_STATE_FLAGSTRIDE;
         }
     };

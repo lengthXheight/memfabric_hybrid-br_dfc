@@ -1657,7 +1657,9 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
                 logging.info(f"[rank {rank}] {backend_name} call {n_calls}: device synced")
             n_calls += 1
             return out
-        kernel_name = "dispatch_ffn_combine"
+        # Kernel entries are Dfc<Quant><Dtype><Prefill|Decode> since the entry rename; match by the common
+        # prefix (override with ZBAL_CMP_KERNEL_PREFIX if a future rename changes it).
+        kernel_name = os.environ.get("ZBAL_CMP_KERNEL_PREFIX", "Dfc")
     else:
         raise SystemExit(f"unknown zbal backend: {backend_name}")
 

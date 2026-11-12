@@ -62,8 +62,7 @@ if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     ascendc_include_directories(zbal_kernel PRIVATE
         ${catlass_SOURCE_DIR}/include
         ${ZBAL_SRC_DIR}/csrc/operators/npu/host/dispatch_ffn_combine
-        ${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine
-        ${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2)
+        ${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine)
 endif()
 
 ascendc_compile_definitions(zbal_kernel PRIVATE

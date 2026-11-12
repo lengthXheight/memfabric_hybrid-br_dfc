@@ -26,14 +26,13 @@ struct PrefillDispatchStage {
                                       GM_ADDR localTokenPerExpert, uint64_t moeWsOff)
     {
         // Moe output goes to local workspace (follows fused_deep_moe EXEC_FLAG_DEEP_FUSE).
-        moe_init_routing_quant_v2<ElementD2>(
-            reinterpret_cast<GM_ADDR>(params.ptrA), params.expertIdx, params.moeInitRoutingQuantV2Scale,
-            params.moeInitRoutingQuantV2Offset,
+        moe_init_routing_quant<ElementD2>(
+            reinterpret_cast<GM_ADDR>(params.ptrA), params.expertIdx, params.moeInitRoutingQuantScale,
             workspaceInfo.ptrMoeExpandedX, workspaceInfo.expandedRowIdx,
             localTokenPerExpert, params.expertTokensBeforeCapacity,
             nullptr,  // dynamicQuantScale: MX consumes the block scale in-row
             reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint8_t *>(params.ptrWorkspace) + moeWsOff),
-            &params.moeInitRoutingQuantV2TilingData,
+            &params.moeInitRoutingQuantTilingData,
             params.initRoutingQuantTilingKey);
     }
 };

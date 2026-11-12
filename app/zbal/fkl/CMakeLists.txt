@@ -71,7 +71,6 @@ target_include_directories(zbal_dfc_fp8 PRIVATE
     ${ZBAL_ROOT}/src/csrc/operators/npu
     ${ZBAL_ROOT}/src/csrc/operators/npu/aicore/common
     ${ZBAL_ROOT}/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine
-    ${dfc_dir}/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2
     ${ZBAL_ROOT}/src/csrc/operators/npu/host/dispatch_ffn_combine
     ${ZBAL_ROOT}/src/csrc/under_api/cann
     ${ASCEND_HOME}/include

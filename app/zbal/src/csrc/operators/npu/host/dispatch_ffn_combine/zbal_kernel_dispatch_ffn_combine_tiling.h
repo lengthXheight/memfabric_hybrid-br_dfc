@@ -15,7 +15,7 @@
 
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
-#include "moe_init_routing_quant_v2_tiling_data.h"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant_tiling_struct.h"
 
 namespace ZbalCam {
 
@@ -52,8 +52,8 @@ struct CoCTiling {
     int32_t commNpuSplit = 1;  // unused
     int32_t commDataSplit = 1; // unused
     int32_t lenPerLoop = 128 * 256 / 2;  // unused
-    uint64_t initRoutingQuantTilingKey = 0;  // tiling key selecting the moe_init_routing_quant_v2 specialization
-    optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData;  // routing+quant stage tiling blob
+    uint64_t initRoutingQuantTilingKey = 0;  // tiling key selecting the moe_init_routing_quant specialization
+    optiling::MoeInitRoutingQuantTilingData moeInitRoutingQuantTilingData;  // routing+quant stage tiling blob
 };
 
 struct DispatchFFNCombineTilingData {

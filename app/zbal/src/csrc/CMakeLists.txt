@@ -44,9 +44,6 @@ if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     # dfc root so host sources include kernel headers by "dispatch_ffn_combine_kernel/..."
     # without relative ".." paths (mirrors the kernel target and the FKL side build)
     include_directories(${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine)
-    # moe tiling headers: referenced by bare filename (the kernel-side convention)
-    include_directories(
-        ${ZBAL_SRC_DIR}/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/moe_init_routing_quant_v2)
 endif()
 
 # python setup need disable those settings

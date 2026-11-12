@@ -36,11 +36,11 @@ using namespace AscendC;
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
 #include "zbal_kernel_dfc_comm.h"
 
-#include "dispatch_ffn_combine_kernel/utils/select_helper.hpp"
-#include "dispatch_ffn_combine_kernel/utils/const_args.hpp"
-#include "dispatch_ffn_combine_kernel/utils/mx_gemm_copies.hpp"
-#include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_swiglu_mx.hpp"
-#include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling_data.h"
+#include "dispatch_ffn_combine_kernel/utils/catlass_ext/select_helper.hpp"
+#include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
+#include "dispatch_ffn_combine_kernel/utils/mx/mx_gemm_copies.hpp"
+#include "dispatch_ffn_combine_kernel/utils/epilogue/block_epilogue_pertoken_swiglu_mx_quant.hpp"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant_tiling_struct.h"
 #include "zbal_kernel_dfc_core.h"
 
 using namespace Catlass;
@@ -55,8 +55,8 @@ namespace ZbalCam {
 using namespace AscendC;
 
 __aicore__ inline void CopyGatherOutTilingDataGMToLocal(
-    const __gm__ optiling::InnerMoeV2GatherOutComputeTilingData *src,
-    optiling::InnerMoeV2GatherOutComputeTilingData *dst)
+    const __gm__ optiling::InnerMoeGatherOutComputeTilingData *src,
+    optiling::InnerMoeGatherOutComputeTilingData *dst)
 {
     dst->needCoreNum = src->needCoreNum;
     dst->activateRows = src->activateRows;
@@ -73,17 +73,15 @@ __aicore__ inline void CopyGatherOutTilingDataGMToLocal(
     dst->colLoops = src->colLoops;
 }
 
-__aicore__ inline void CopyMoeInitRoutingQuantV2TilingDataGMToLocal(
-    const __gm__ optiling::MoeInitRoutingQuantV2TilingData *src,
-    optiling::MoeInitRoutingQuantV2TilingData *dst)
+__aicore__ inline void CopyMoeInitRoutingQuantTilingDataGMToLocal(
+    const __gm__ optiling::MoeInitRoutingQuantTilingData *src,
+    optiling::MoeInitRoutingQuantTilingData *dst)
 {
     dst->coreNum = src->coreNum;
     dst->n = src->n;
     dst->cols = src->cols;
     dst->k = src->k;
-    dst->expertCapacity = src->expertCapacity;
     dst->expertNum = src->expertNum;
-    dst->dropPadMode = src->dropPadMode;
     dst->expertTokensCountOrCumsumFlag = src->expertTokensCountOrCumsumFlag;
     dst->expertTokensBeforeCapacityFlag = src->expertTokensBeforeCapacityFlag;
     dst->smoothType = src->smoothType;
@@ -103,7 +101,6 @@ __aicore__ inline void CopyMoeInitRoutingQuantV2TilingDataGMToLocal(
     dst->sortOutComputeParamsOp.oneLoopMaxElements = src->sortOutComputeParamsOp.oneLoopMaxElements;
 
     CopyGatherOutTilingDataGMToLocal(&src->srcToDstComputeParamsOp, &dst->srcToDstComputeParamsOp);
-    CopyGatherOutTilingDataGMToLocal(&src->srcToDstCapacityComputeParamsOp, &dst->srcToDstCapacityComputeParamsOp);
     CopyGatherOutTilingDataGMToLocal(&src->gatherOutComputeParamsOp, &dst->gatherOutComputeParamsOp);
 }
 
@@ -131,8 +128,7 @@ private:
     GM_ADDR gmExpertTokenNums_;
     GM_ADDR workspaceGM_;
 
-    GM_ADDR moeInitRoutingQuantV2Scale = nullptr;
-    GM_ADDR moeInitRoutingQuantV2Offset = nullptr;
+    GM_ADDR moeInitRoutingQuantScale = nullptr;
     GM_ADDR expertTokensBeforeCapacity = nullptr;
     GM_ADDR epMetaGM_ = nullptr;  // defer dereference to AIV-only path
 
@@ -163,7 +159,7 @@ private:
     int32_t EP;
     int32_t listLen;
 
-    optiling::MoeInitRoutingQuantV2TilingData moeInitRoutingQuantV2TilingData;
+    optiling::MoeInitRoutingQuantTilingData moeInitRoutingQuantTilingData;
     uint64_t initRoutingQuantTilingKey;
     uint32_t execFlag_;
     uint64_t moeWorkspaceOffset_ = 0;
@@ -218,8 +214,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     commNpuSplit = tiling->cocTiling.commNpuSplit;
     commDataSplit = tiling->cocTiling.commDataSplit;
     lenPerLoop = tiling->cocTiling.lenPerLoop;
-    CopyMoeInitRoutingQuantV2TilingDataGMToLocal(
-        &tiling->cocTiling.moeInitRoutingQuantV2TilingData, &moeInitRoutingQuantV2TilingData);
+    CopyMoeInitRoutingQuantTilingDataGMToLocal(
+        &tiling->cocTiling.moeInitRoutingQuantTilingData, &moeInitRoutingQuantTilingData);
     initRoutingQuantTilingKey = tiling->cocTiling.initRoutingQuantTilingKey;
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
     balanceToken_ = tiling->dispatchFFNCombineInfo.balanceToken;
@@ -245,13 +241,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 
     uint32_t k2 = n / 2;
     uint32_t n2 = k;
-
-    int64_t activeNum = 0;
-    int64_t expertCapacity = 0;
-    int64_t expertNum = expertPerRank * EP;
-    int64_t dropPadMode = 0;
-    int64_t expertTokensCountOrCumsumFlag = 2;
-    bool expertTokensBeforeCapacityFlag = false;
 
     using LayoutA = layout::RowMajor;
     using LayoutB =
@@ -356,7 +345,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 
     // MX: gmC2 is already dequantized fp16, so the combine epilogue only splits and pushes.
     using EpilogueDispatchPolicy2 = typename std::
-        conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2CopyV2<ubStages>,
+        conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2Copy<ubStages>,
                     Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>>::type;
     using TileCopy2 = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, D2Type>;
     using BlockEpilogue2 =
@@ -407,15 +396,14 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                          layoutD1,
                                          layoutD2,
                                          expertIdGM_,
-                                         moeInitRoutingQuantV2Scale,
-                                         moeInitRoutingQuantV2Offset,
+                                         moeInitRoutingQuantScale,
                                          expertTokensBeforeCapacity,
                                          probs_,
                                          workspaceGM_,
                                          gmExpertTokenNums_,
                                          ubMoveNum,
                                          epMetaGM_,
-                                         moeInitRoutingQuantV2TilingData};
+                                         moeInitRoutingQuantTilingData};
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
     params.balanceToken = balanceToken_;
     params.swigluLimit = swigluLimit_;

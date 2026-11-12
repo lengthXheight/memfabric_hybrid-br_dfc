@@ -27,7 +27,7 @@
 #include "zbal_functions.h"
 #include "zbal_kernel_dispatch_ffn_combine_tiling.h"
 #include "zbal_kernel_dfc_launch.h"
-#include "moe_init_routing_quant_v2_tiling.h"
+#include "dispatch_ffn_combine_kernel/moe_init_routing_quant/tiling/moe_init_routing_quant_tiling.h"
 #include "zbal_comm_host_device_struct.h"
 
 // Per-dtype merged-image launch TUs, one dtype per TU so the heavy template instantiations compile in parallel.
@@ -490,6 +490,14 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
             break;
         case zbal::quant::RouteId::Int8:
             validateRet = ValidateInt8(*weight1, *weight2);
+            if (validateRet != 0) {
+                return validateRet;
+            }
+            // The moe routing stage implements the dynamic per-token int8 gather only; NO_QUANT has no path.
+            ZBAL_VALIDATE_RETURN(quantMode == QUANT_BF16_2_INT8,
+                                 "DFC int8 route requires quantMode=" << QUANT_BF16_2_INT8
+                                                                      << " (dynamic per-token int8), got quantMode="
+                                                                      << quantMode, -1);
             break;
     }
     if (validateRet != 0) {
@@ -556,20 +564,17 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     coc.commDataSplit = 1;                       // unused on device
     coc.lenPerLoop = GMM_L1M * GMM_L1N / 2;      // unused on device
 
-    // Compute MoeInitRoutingQuantV2 tiling
-    optiling::MoeInitRoutingQuantV2TilingBase initRoutingTiler;
-    int64_t inputXDtypeSize = sizeof(int16_t); // bf16/fp16
+    // Compute MoeInitRoutingQuant tiling
+    optiling::MoeInitRoutingQuantTilingBase initRoutingTiler;
     int64_t scaleDim0 = 0; // no smooth-quant scale; the MX kernel relies on smoothType == SMOOTH_NONE
     // The routing tiler sizes its queues from the same platform UB budget.
     int64_t ubSize = static_cast<int64_t>(UB_BUDGET_LIMIT);
-    int64_t expertCapacity = 0;
     int64_t expertNum = static_cast<int64_t>(totalExperts);
     int64_t activeNum = 0;
-    int64_t dropPadMode = 0;
     int64_t expertTokensCountOrCumsumFlag = 2;
     bool expertTokensBeforeCapacityFlag = false;
     int64_t quantModeI64 = quantMode;
-    // The route owns the moe routing quant mode; the caller-passed 0/1 keeps its meaning for int8 weights.
+    // The route owns the moe routing quant mode; for int8 weights this stays QUANT_BF16_2_INT8 (enforced above).
     switch (route.moeRoutingQuant) {
         case zbal::quant::MoeRoutingQuant::Passthrough:
             break;
@@ -583,14 +588,13 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     int64_t aivNumInitRouting = 2 * aicNum;
     initRoutingTiler.GetPlatformInfo(aivNumInitRouting, ubSize);
-    initRoutingTiler.GetShapeAttrsInfo(M, K, topK, expertCapacity, expertNum, activeNum, dropPadMode,
-                                       expertTokensCountOrCumsumFlag, expertTokensBeforeCapacityFlag, inputXDtypeSize,
-                                       quantModeI64, scaleDim0);
+    initRoutingTiler.GetShapeAttrsInfo(M, K, topK, expertNum, activeNum, expertTokensCountOrCumsumFlag,
+                                       expertTokensBeforeCapacityFlag, quantModeI64, scaleDim0);
     initRoutingTiler.DoOpTiling();
     initRoutingTiler.GetWorkspaceSize();
     initRoutingTiler.PostTiling();
 
-    coc.moeInitRoutingQuantV2TilingData = initRoutingTiler.quantTilingData;
+    coc.moeInitRoutingQuantTilingData = initRoutingTiler.quantTilingData;
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
     // One line per distinct (shape, key) to name the moe variant actually dispatched.
     {
