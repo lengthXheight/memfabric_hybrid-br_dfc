@@ -260,6 +260,32 @@ extra_compile_args = [
 # otherwise adds ~50MB of DWARF to each .so. .dynsym is kept for pybind/ctypes lookups.
 extra_link_args = [] if is_debug_mode else ["-Wl,-s"]
 
+# A5 links the FKL side build; the side build itself runs on A5 only.
+_fkl_linked = dispatch_ffn_combine_enabled
+
+
+def _variant_library_dirs(chip):
+    dirs = [*base_library_dirs, f"{zbal_root}/output/{chip.lower()}"]
+    if chip == "A5" and _fkl_linked:
+        dirs.append(f"{zbal_root}/build/fkl")
+    return dirs
+
+
+def _variant_libraries(chip):
+    libs = list(libraries)
+    if chip == "A5" and _fkl_linked:
+        libs.append("zbal_dfc_fp8")
+    return libs
+
+
+def _variant_link_args(chip):
+    args = list(extra_link_args)
+    if chip == "A5" and _fkl_linked:
+        # The wheel packs libzbal_dfc_fp8.so at zbal/kernels/, so resolve it relative to the module.
+        args.append("-Wl,-rpath,$ORIGIN/kernels")
+    return args
+
+
 VERSION_FILE = "VERSION"
 
 
@@ -392,11 +418,8 @@ class CustomBuildExtension(BuildExtension):
             logger.info(f"{tag} copy {x} to {dst}")
 
     def _stage_fkl_kernels(self, root_dir, chip, tag):
-        # A5 fp8 flavors run from libzbal_dfc_fp8.so - the dispatch_ffn_combine
-        # fp8 TUs compiled single-source with bisheng (-xasc, native dav-3510)
-        # by the side CMake project app/zbal/fkl. The .so is packed next to the
-        # zbal module (kernels/) and the dfc host TU resolves its exported
-        # launch wrappers via dlopen/dlsym.
+        # A5 fp8/int8/W4A8 live in libzbal_dfc_fp8.so (bisheng -xasc side build, app/zbal/fkl);
+        # it is packed at zbal/kernels/ and the A5 extension links it.
         if chip != "A5" or not dispatch_ffn_combine_enabled:
             logger.info(f"{tag} fkl fp8 kernel build skipped (chip={chip}, "
                         f"build_dfc={dispatch_ffn_combine_enabled})")
@@ -487,11 +510,11 @@ setup(
             name=f"zbal.zbal_{chip.lower()}",  # TORCH_EXTENSION_NAME; .so lands directly in zbal/, no nested package needed
             sources=sources,
             include_dirs=_variant_include_dirs(chip),
-            library_dirs=[*base_library_dirs, f"{zbal_root}/output/{chip.lower()}"],
-            libraries=libraries,
+            library_dirs=_variant_library_dirs(chip),
+            libraries=_variant_libraries(chip),
             define_macros=_variant_define_macros(chip),
             extra_compile_args=extra_compile_args,
-            extra_link_args=extra_link_args,
+            extra_link_args=_variant_link_args(chip),
             cxx_std=17,
         )
         for chip in chip_variants

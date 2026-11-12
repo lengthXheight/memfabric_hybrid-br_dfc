@@ -11,14 +11,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/* !
- * \file moe_v2_fullload_dynamic_mx_quant.h
- * \brief MXFP8 variant of MoeV2FullLoadDynamicQuant: same sort/fullload skeleton, the
- * per-token int8 Compute is replaced by the quant:: MX pipeline (per-32-block e8m0).
- * Row layout in expandedX: [0, cols) fp8 payload, e8m0 scale bytes at offset
- * Ceil(cols,256)*256; row stride stays cols + 512 (identical to the int8 layout, so
- * downstream stride math is unchanged). tilingKey 23000 (e4m3) / 24000 (e5m2).
- */
+// MXFP8 fullload: tilingKey 23000 (e4m3) / 24000 (e5m2); fp8 payload + e8m0 at Ceil(cols,256)*256, stride cols+512.
 #ifndef MOE_V2_FULL_LOAD_DYNAMIC_MX_QUANT_H
 #define MOE_V2_FULL_LOAD_DYNAMIC_MX_QUANT_H
 
@@ -27,10 +20,7 @@
 #include "dispatch_ffn_combine_kernel/utils/quantize_functions.h"
 
 namespace MoeInitRoutingQuantV2 {
-// MX fp8 quantizer: the quant:: MicroAPI pipeline only exists under
-// __DAV_C310__ (A5 vector capability). The whole class compiles out on A3,
-// where moe_init_routing_quant_v2.cpp never routes the 23000/24000 tiling
-// keys (fp8 weights are an A5-only flavor).
+// A5-only: quant:: MicroAPI only under __DAV_C310__; the class compiles out on A3, which never routes 23000/24000.
 #ifdef __DAV_C310__
 using namespace AscendC;
 using namespace optiling;
@@ -98,9 +88,7 @@ private:
     LocalTensor<int32_t> expandedExpertIdxLocal;
 };
 
-// Sort/expert-count stages are layout-identical to the int8 sibling: reuse via inheritance
-// would drag the base's non-virtual template layout; instead the bodies below are the same
-// code with the class name swapped (review as a diff against moe_v2_fullload_dynamic_quant.h).
+// Sort/expert-count stages match the int8 sibling; bodies are copied with the class name swapped, not inherited.
 
 template <typename T, typename FP8T>
 __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::CopyIn()
@@ -242,9 +230,7 @@ __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::ComputeExpertTokenC
 template <typename T, typename FP8T>
 __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::Compute(LocalTensor<float> &smoothLocal)
 {
-    // MX pipeline (mirrors master dispatch_combine_normal): raw T row -> per-32-block amax
-    // exponent -> e8m0 scale + bf16 multipliers -> scaled saturating cast to fp8 payload.
-    // The fp8 payload lands at outLocal[0]; e8m0 bytes land at outLocal[scaleUBOffset_].
+    // MX pipeline: per-32-block amax -> e8m0 scale + bf16 multipliers -> saturating fp8 cast; e8m0 at outLocal tail.
     LocalTensor<T> xRaw = xCopyInQueue_.DeQue<T>();
     LocalTensor<float> tempLocal = calcQueue.AllocTensor<float>();
     LocalTensor<int8_t> outLocal = inputXOutQueue.AllocTensor<int8_t>();
@@ -288,9 +274,7 @@ __aicore__ inline void MoeV2FullLoadDynamicMxQuant<T, FP8T>::CopyOutXQuant1H()
     expandedExpertIdxCopyOutQueue_.FreeTensor(expandedExpertIdxLocal);
 
     LocalTensor<int32_t> expandedRowIdx = expandedRowIdxCopyOutQueue_.DeQue<int32_t>();
-    // expandedRowIdx is filled by the vector pipe (Extract in SortCompute); the scalar
-    // GetValue below must wait for it or the scatter destination goes stale (same idiom
-    // as ComputeExpertTokenCountOrCumsum).
+    // expandedRowIdx is vector-written (Extract); the scalar GetValue must wait V->S or the scatter dest goes stale.
     SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     int64_t curRowsStart = this->blockIdx_ * this->perCoreRows_;
     int64_t curRowsEnd = curRowsStart + this->coreRows_ - 1;
@@ -345,8 +329,7 @@ MoeV2FullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR
                                            GM_ADDR dynamicQuantScale, GM_ADDR workspace,
                                            const MoeInitRoutingQuantV2TilingData *tilingData, TPipe *tPipe)
 {
-    // MX consumes the block scale in-row; the dynamicQuantScale slot stays
-    // unused on this path (kept for signature parity with the int8 siblings).
+    // MX consumes the block scale in-row; dynamicQuantScale is unused, kept for signature parity with int8 siblings.
     (void)dynamicQuantScale;
     this->gatherOutTilingData_ = &(tilingData->gatherOutComputeParamsOp);
     this->blockIdx_ = get_block_idx() + get_subblockid() * get_block_num();

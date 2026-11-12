@@ -11,18 +11,12 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/*
- * Provenance: copied verbatim from master dispatch_combine_normal/quantize_functions.h
- * (commits 1127fd55 + clamp fix d824dc10) for the dfc MXFP8 route. The __DAV_C310__ guard
- * makes this file an empty namespace on non-A5 chips. Do not edit locally; fixes belong
- * upstream first and are then re-synced here.
- */
+/* Provenance: copied verbatim from master dispatch_combine_normal/quantize_functions.h; do not edit locally. */
 
 #ifndef QUANTIZE_FUNCTIONS_H
 #define QUANTIZE_FUNCTIONS_H
 
-/* common.h dependency removed: Ceil is provided by CANN SDK kernel_operator.h
-   (zbal_kernel_base.h includes kernel_operator.h before this header) */
+/* Ceil comes from CANN kernel_operator.h, which zbal_kernel_base.h includes before this header (no common.h). */
 
 namespace quant {
 
@@ -164,9 +158,7 @@ __aicore__ inline void ComputeScale(__ubuf__ uint16_t *maxExpAddr, __ubuf__ uint
             MicroAPI::Compare<uint16_t, CMPMODE::LE>(invalidDataMask, vdMaxExp, maxExpValue, preMaskScale);
             MicroAPI::Select<uint16_t>(vdMaxExp, maxExpValue, vdMaxExp, invalidDataMask);
             MicroAPI::Sub(sharedExp, vdMaxExp, maxExpValue, preMaskScale);
-            // e8m0 stays in the master form: the vdMaxExp bit-pattern difference
-            // already yields the OCP-biased byte (verified on A5 2026-09-30: adding
-            // an extra +127 double-biased it to 248 and inflated GEMM1 by 2^127).
+            // e8m0 stays in master form: the vdMaxExp bit pattern already yields the OCP-biased byte; do not add +127.
             MicroAPI::ShiftRights(scaleValue, sharedExp, SHR_NUM_FOR_BF16, preMaskScale);
             MicroAPI::Select<uint16_t>(scaleValue, scaleValue, fp8NanRegTensor, cmpResult);
             MicroAPI::Select<uint16_t>(scaleValue, scaleValue, zeroRegTensor, zeroMask);
@@ -220,12 +212,7 @@ __aicore__ inline void ComputeFp8Data(__ubuf__ T *srcAddr, __ubuf__ uint16_t *ha
                                                              MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
         static constexpr MicroAPI::CastTrait castTrait32to8 = {MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::SAT,
                                                                MicroAPI::MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
-        // e4m3fn/e5m2 reserve the all-ones-mantissa encoding (0x7F/0xFF) for NaN. The block
-        // scale is a floor exponent, so in-block products reach up to 2x the format maximum
-        // (e.g. 512 for e4m3); CAST_RINT of >= max + half-ulp rounds into the NaN encoding
-        // and SatMode::SAT does not pull it back on C310, so real activations with outliers
-        // ship NaN payload bytes. Clamp to the representable maximum before the cast, which
-        // is what npu_dynamic_mx_quant (the GEMM-calibrated reference) effectively does.
+        // e4m3fn/e5m2 reserve all-ones mantissa for NaN; scale is a floor, so 2x-max products need clamp before cast.
         MicroAPI::RegTensor<float> fp8ClampHi, fp8ClampLo;
         float fp8ClampMax = FP8_E4M3_MAX_VALUE;
         if constexpr (Std::IsSame<U, fp8_e5m2_t>::value) {

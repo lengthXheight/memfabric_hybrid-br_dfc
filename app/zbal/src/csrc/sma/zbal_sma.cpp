@@ -118,6 +118,15 @@ ZResult SecondaryMemoryAllocator::Allocate(void **devPtr, int device, size_t siz
     assertValidDevice(device);
     device::DeviceBlock *block = device_allocator_[device]->malloc(device, size, stream);
 
+    // malloc returns null once every attempt failed; dereferencing it here is the crash this API used to
+    // produce. Report the request and let the caller (sma_malloc -> torch_npu) raise its own OOM.
+    if (block == nullptr) {
+        ZBAL_LOG_ERROR("SecondaryMemoryAllocator: allocate failed, device="
+                        << device << ", size=" << size << " bytes, stream="
+                        << reinterpret_cast<uintptr_t>(stream));
+        return Z_ERROR_ALLOC;
+    }
+
     add_allocated_block(block);
     *devPtr = static_cast<void *>(block->ptr_);
 
@@ -289,7 +298,14 @@ ZBAL_API void *sma_malloc(size_t size, int device, aclrtStream stream)
     if (size == 0) {
         return ptr;
     }
-    zbal::sma::SecondaryMemoryAllocator::GetInstance()->Allocate(&ptr, device, size, stream);
+    // torch_npu reads a null return as its own out-of-memory condition, so a failed pool allocation must stay
+    // null here instead of being reported as a successful (null) pointer.
+    zbal::ZResult result = zbal::sma::SecondaryMemoryAllocator::GetInstance()->Allocate(&ptr, device, size, stream);
+    if (result != zbal::Z_OK) {
+        ZBAL_LOG_ERROR("sma_malloc: allocation failed, device="
+                        << device << ", size=" << size << " bytes, result=" << result);
+        return nullptr;
+    }
     return ptr;
 }
 

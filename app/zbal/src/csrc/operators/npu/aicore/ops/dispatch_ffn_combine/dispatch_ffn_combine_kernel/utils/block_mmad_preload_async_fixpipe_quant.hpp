@@ -85,13 +85,7 @@ public:
     static constexpr uint32_t L1A_TILE_SIZE = L1TileShape::M * L1TileShape::K * sizeof(ElementA);
     static constexpr uint32_t L1B_TILE_SIZE = L1TileShape::N * L1TileShape::K * sizeof(ElementB);
     static constexpr uint32_t L1S_TILE_SIZE = L1TileShape::N * sizeof(int64_t);
-    // MX fp8: L1 e8m0 scale tiles staged beside the A/B data tiles, both sized
-    // by the fixed kb capacity of the L1 k-tile (L1TileShape::K / 32). Official
-    // MX examples only exercise capacities <= 8 kb (L1 K <= 256); the fp8 GEMM1
-    // therefore uses a dedicated L1TileShape with K = 256.
-    // A scale: M rows of even-padded kb bytes. B scale: N rows of 16B-padded kb
-    // bytes. The 16/2 row and 2/16 byte paddings are the fractal constraints that
-    // keep both tiles 32B aligned.
+    // MX fp8: e8m0 tiles sized by fixed kb capacity (K/32, max 8 kb => GEMM1 K=256); even/16B pads keep 32B alignment.
     static constexpr uint32_t IS_MX_FP8 = Gemm::Tile::IsMxFp8Payload<ElementA>::value ? 1 : 0;
     static constexpr uint32_t MX_CAP_KB = L1TileShape::K / 32;
     static constexpr uint32_t MX_SCALE_A_ROWS = zbal::dfc::Align16(L1TileShape::M);
@@ -209,23 +203,14 @@ public:
             copyGmToL1B(l1BTensorList[l1ListId], gmTileB, L1B_LAYOUT, layoutTileB);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1ListId]);
 
-            // MX fp8: stage the e8m0 scale tiles of this k-tile next to the data.
-            // A scale rows mirror the A tile rows (row stride = Align32(Ceil(K/32)));
-            // B scale GM is pre-packed in the nN L1 byte order ([nGroup][pair][16n][2]),
-            // one k-tile = MX_CAP_KB/2 pairs spanning nGroups*32B*pairs bytes.
+            // Stage the k-tile's e8m0 scales: A row stride = Align32(Ceil(K/32)), B GM pre-packed in nN L1 order.
             if constexpr (IS_MX_FP8) {
                 uint32_t colsT = (kActual + 31) / 32;
                 uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRow(actualShape.k()));
                 uint32_t bTileBytes = ((nRound + 15) / 16) * Gemm::Tile::MxScaleCapPairStride(MX_CAP_KB) * 32;
-                // The B-scale GM packing is k-tile outer ([kTile][nGroup][pair] per
-                // expert), so one k-tile step spans every n-group of the FULL N, not
-                // just this tile's nRound rows. Callers pass the full-N stride; 0
-                // keeps the legacy tile-local stride (correct only when one n-tile
-                // covers the whole N - the fallback misaddresses every k-tile>0
-                // staging read).
+                // B-scale GM is k-tile outer: steps span all n-groups of FULL N; pass full-N stride (0 = tile-local).
                 uint32_t bScaleKTilteStep = (mxScaleBKTilteStride != 0) ? mxScaleBKTilteStride : bTileBytes;
-                // ColumnMajor-isB source row width (padded kb total) drives the
-                // Dn2Nz srcDValue; callers pass it alongside the k-tile stride.
+                // ColumnMajor row width (padded kb total) drives Dn2Nz srcDValue; pass it with the k-tile stride.
                 uint32_t bScaleKBRowTotal = (mxScaleBKBRowTotal != 0) ? mxScaleBKBRowTotal : (MX_CAP_KB * 2);
                 Gemm::Tile::MxScaleGmToL1A(l1MxScaleATensorList[l1ListId],
                                gmMxScaleA[static_cast<int64_t>(kTileIdx) * MX_CAP_KB], mRound, colsT, scaleRowBytes,
@@ -269,9 +254,7 @@ public:
         }
     }
 
-    // Warm the shared L2 with B tiles.
-    // Tiles are streamed GM->L1 and discarded.
-    // tileStart/tileStride split the tile grid across cores.
+    // Warm shared L2 with B tiles (streamed GM->L1 and discarded); tileStart/tileStride split grid across cores.
     CATLASS_DEVICE
     void PrefetchB(AscendC::GlobalTensor<ElementB> const &gmBlockB, LayoutB const &layoutB, uint32_t tileStart,
                    uint32_t tileStride, GemmCoord const &groupShape)
@@ -331,14 +314,12 @@ public:
                                        (expertPerRank_ + AscendC::GetBlockIdx()) * FLAGSTRIDE);
             AscendC::DataCopy(flagGlobal, l1FTensor[target * 16], FLAGSTRIDE);
         } else if (flag != 0) {
-            // GMM1-tail C2V notification to the AIV SwiGLU: id = passed base +
-            // round offset on tag 0x2 (SwigluWaitGmm1 waits there).
+            // GMM1-tail C2V notify to AIV SwiGLU: id = base + round offset on tag 0x2 (SwigluWaitGmm1 waits).
             for (; syncGroupIdx <= target; syncGroupIdx++) {
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flag + syncGroupIdx / 15);
             }
         } else {
-            // GMM2 combine catch-up: ids placed behind the dispatch and C2V
-            // segments (see ZBAL_CATCHUP_ID_BASE in const_args.hpp).
+            // GMM2 combine catch-up ids sit behind dispatch and C2V segments (ZBAL_CATCHUP_ID_BASE in const_args.hpp).
             for (; syncGroupIdx <= target; syncGroupIdx++) {
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE + syncGroupIdx / 15);
             }
@@ -383,8 +364,7 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(0);
         }
         if constexpr (IS_MX_FP8) {
-            // e8m0 scale tiles directly after the B stages; they share the A/B
-            // stage event flags (staged and consumed together with the data).
+            // e8m0 scale tiles follow the B stages and share their event flags (staged and consumed with the data).
             uint32_t l1MxScaleAOffset = l1SOffset;
             uint32_t l1MxScaleBOffset = l1MxScaleAOffset + L1_MX_SCALE_A_TILE_SIZE * L1_STAGES;
             for (uint32_t i = 0; i < L1_STAGES; ++i) {
@@ -395,12 +375,7 @@ private:
             }
         }
         if (ptrSoftFlagBase_ != nullptr) {
-            // Initialize the flag matrix (structure as below):
-            // 1 0 0 0 0 0 0 0
-            // 2 0 0 0 0 0 0 0
-            // ...
-            // 16 0 0 0 0 0 0 0
-            // Then move it to L1
+            // Flag matrix: row i holds i in column 0, zeros elsewhere; copy it into L1.
             uint32_t l1FOffset = l1SOffset + L1S_TILE_SIZE;
             l1FTensor = resource.l1Buf.template GetBufferByByte<int32_t>(l1FOffset);
             AscendC::GlobalTensor<int32_t> flagBase;
@@ -475,10 +450,7 @@ private:
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[params.l1ListId]);
                 }
                 if constexpr (IS_MX_FP8) {
-                    // Official adv_api whole-tensor form: the FULL L1 stage tile
-                    // is passed and the sub-tile m/k window is selected inside
-                    // the fused load via the start positions (payload + e8m0
-                    // companion scale in ONE LoadData instruction).
+                    // Whole-tensor fused load: FULL L1 stage passed; m/k window comes from the start positions.
                     Gemm::Tile::MxLoadL1ToL0A(l0ATile.template ReinterpretCast<MxL0ElementA>(), l1ATensor,
                                               l1MxScaleATensorList[params.l1ListId], mPartActual, kPartActual,
                                               L1TileShape::M, mPartIdx * (L0TileShape::M / 16),
@@ -504,8 +476,7 @@ private:
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[params.l1ListId]);
                     }
                     if constexpr (IS_MX_FP8) {
-                        // Official v1.6.3 fused mx load: payload + e8m0
-                        // companion scale in ONE LoadData instruction.
+                        // Official v1.6.3 fused mx load: payload + e8m0 companion scale in ONE LoadData instruction.
                         Gemm::Tile::MxLoadL1ToL0B(l0BTile.template ReinterpretCast<MxL0ElementB>(), l1BTile,
                                                   l1MxScaleBTensorList[params.l1ListId], kPartActual, nPartActual,
                                                   kPartIdx * (L0TileShape::K / 32),

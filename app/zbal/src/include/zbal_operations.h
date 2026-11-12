@@ -334,6 +334,7 @@ int32_t zbal_combine_low_latency(const zbal_tensor_info_t *expandX, const zbal_t
  * @param comm                [in] zbal communicator handle
  * @param stream              [in] compute stream
  * @param flags               [in] optional flags, reserved
+ * @param workspaceBytes      [in] true workspace byte count; <=0 falls back to workspace->shape[0]
  * @param scenarioMode        [in] scenario policy: 0 = prefill, 1 = decode
  * @param swigluLimit         [in] W4A8 gate upper/up symmetric clamp; finite >= 0, 0 disables
  * @return 0 if successful

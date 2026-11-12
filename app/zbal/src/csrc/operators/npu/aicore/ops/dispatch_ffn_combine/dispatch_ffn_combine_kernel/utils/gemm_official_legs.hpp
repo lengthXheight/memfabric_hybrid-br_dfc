@@ -13,15 +13,7 @@
 #ifndef DISPATCH_FFN_COMBINE_GEMM_OFFICIAL_LEGS_HPP
 #define DISPATCH_FFN_COMBINE_GEMM_OFFICIAL_LEGS_HPP
 
-// GEMM legs built on catlass' official dav-3510 components (BlockMmadTla / MmadDequant / BlockPrologue)
-// instead of the legacy zbal BlockMmad:
-//   - the W4A8 AIV weight prologue (packed FP4 -> E4M3 payload + e8m0 scales into the prefetch slot);
-//   - the official int8 GMM1/GMM2 (example-48 wiring, per-channel fixpipe dequant).
-// The split axis is the component set, not the chip: int8 quantizes on A3 too, but A3 runs the legacy
-// 2201 BlockMmad chain inside the kernel class - only the dav-3510 pass takes these legs.
-// Both drive the kernel instance's private state (resource, workspace views, core identity, the plan
-// and wait helpers), so they take the owner as `Kernel &` and the kernel befriends this template.
-// The merged-image/A3 build never includes this file; the dav-3510 TUs reach it like any component.
+// GEMM legs over catlass' official dav-3510 components: the W4A8 AIV weight prologue and the official int8 GMM1/GMM2.
 #include "const_args.hpp"
 #include "gemm_configs.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
@@ -41,8 +33,7 @@ struct Legs {
     using L1Shape = typename Kernel::L1TileShape;
     using Scheduler = typename Kernel::BlockScheduler;
 
-    // Official int8 bundle (example-48 exact shapes; L1 256x256x256 int8 = 256KB A + 256KB B
-    // (+2KB quant) within the 512KB Ascend950 L1).
+    // Official int8 bundle (example-48 shapes; 256x256x256 L1 = 256KB A + 256KB B (+2KB quant) in 512KB L1).
     using OffI8Arch = Arch::Ascend950;
     using OffI8TileCopy = Gemm::Tile::PackedTileCopyTla<OffI8Arch, int8_t, layout::RowMajor, int8_t, layout::zN,
                                                         half, layout::RowMajor, void, false,
@@ -54,9 +45,7 @@ struct Legs {
         Gemm::Block::BlockMmadTla<OffI8Dispatch, OffI8L1, OffI8L0, int8_t, int8_t, half, void, OffI8TileCopy>;
     static constexpr uint32_t OFFICIAL_INT8_TILE_M = 256;
     static constexpr uint32_t OFFICIAL_INT8_TILE_N = 256;
-    // GMM2 tile: M128 x N256 x K512 (L0 K=128). Keeps the 128x256 scheduler grid so the AIV catch-up
-    // partition is unchanged, while K=512 halves the L1->L0 steps. k2 not divisible by 512 just ends on
-    // a short K step.
+    // GMM2 tile M128 x N256 x K512 (L0 K=128): keeps the 128x256 grid for AIV catch-up, halves L1->L0 steps.
     using OffI8Gmm2L1 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<512>>;
     using OffI8Gmm2L0 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<128>>;
     using OffI8Gmm2Block =
@@ -64,9 +53,7 @@ struct Legs {
                                   OffI8TileCopy>;
 
 #if defined(ZBAL_ASCEND_NPU_A5)
-    // The A5 MMAD has no path to read packed FP4 weights, so the AIV half unpacks the group's weight
-    // slab into the shared prefetch slot as E4M3 payload + e8m0 scales before the AIC consumes it.
-    // Configuration (W4A8Gemm) lives in utils/gemm_configs.hpp.
+    // A5 MMAD cannot read packed FP4 weights, so the AIV unpacks each slab into E4M3 payload + e8m0 scales first.
     static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, GM_ADDR ptrB, uint32_t rows, uint32_t k,
                                                        uint32_t n, uint32_t startCore)
     {
@@ -107,8 +94,7 @@ struct Legs {
         return loops;
     }
 
-    // Group/row ranges come from the balance planner: PlanWeightBase / PlanSlabIdx pick local slabs for
-    // home experts and prefetch slots for foreign ones.
+    // Group/row ranges come from the balance planner: PlanWeightBase / PlanSlabIdx pick local slabs or prefetch slots.
     static CATLASS_DEVICE void ProduceW4A8Weight(Kernel &kernel, Params const &params, uint32_t group,
                                                  bool secondGemm, uint32_t rowBase, uint32_t &startCore)
     {
@@ -125,12 +111,7 @@ struct Legs {
     }
 #endif // ZBAL_ASCEND_NPU_A5
 
-    // Per-group tile loop shared by Gmm1OfficialInt8 / Gmm2OfficialInt8: builds the A (RowMajor dense-K
-    // rows) / B (zN slab) / C (fp16) / quant (u64 per-column) GM tensors and walks the BlockScheduler
-    // partition. catchUpIdx non-null adds the GMM2 combine catch-up (flag base 0, one round per group)
-    // from each core's last tile - see Gmm2OfficialMx. The scheduler tile is explicit: GMM2 must hand
-    // the same partition the AIV CombineV2 waits on (L1Shape), while GMM1 has no such consumer and
-    // keeps the 256-row shape.
+    // Per-group tile loop (GMM1/GMM2 int8); GMM2 hands AIV CombineV2 its L1Shape partition, catchUpIdx adds catch-up.
     template <class OffBlockT>
     static CATLASS_DEVICE void Int8TileLoop(OffBlockT &offBlock, GemmCoord problemShape, __gm__ int8_t *aRows,
                                             __gm__ int8_t *bSlab, __gm__ uint64_t *qScale, __gm__ half *cSlab,
@@ -146,9 +127,7 @@ struct Legs {
         AscendC::GlobalTensor<uint64_t> ogmQ;
         ogmQ.SetGlobalBuffer(qScale);
         if (bypassL2) {
-            // Slot tensors are freshly MTE3-written by the AIV loader - bypass L2
-            // on the AIC read (same stale-line hazard the legacy path covers with
-            // its SetL2CacheHint calls).
+            // Slot tensors were just MTE3-written by the AIV loader - bypass L2 on the AIC read to avoid stale lines.
             ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             ogmQ.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
@@ -156,9 +135,7 @@ struct Legs {
         ogmA.SetGlobalBuffer(aRows);
         AscendC::GlobalTensor<half> ogmC;
         ogmC.SetGlobalBuffer(cSlab);
-        // Same cross-block visibility contract as Gmm2OfficialMx's C: the combine
-        // reader sits on another block and only sees GM, so the fixpipe write must
-        // bypass this AIC's L2.
+        // Combine reader sits on another block and sees only GM, so the fixpipe write bypasses this AIC's L2.
         if (catchUpIdx != nullptr) {
             ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
@@ -185,12 +162,7 @@ struct Legs {
             offBlock(tbA, tbB, tbC, GemmCoord{actual.m(), actual.n(), kTotal}, {}, tbQ, 1.0f);
         }
         if (catchUpIdx != nullptr && startLoopIdx < coreLoops) {
-            // Round-ordered catch-up: retire the FIX pipe and rendezvous all AIC
-            // cores before releasing the round - one flag id carries 15 rounds, so
-            // a fast core's later-round set could otherwise satisfy the combine
-            // wait for this round before a straggler's fixpipe lands (zero C2
-            // rows read).  Mirrors Gmm2OfficialMx; the group loop runs on every
-            // AIC core, so the SyncAll cannot deadlock.
+            // Round-ordered: retire FIX + SyncAll per round; 15 rounds share one flag id, so later sets must not pass.
             AscendC::PipeBarrier<PIPE_FIX>();
             AscendC::SyncAll<true>();
             for (; *catchUpIdx <= static_cast<int32_t>(catchUpGroup); (*catchUpIdx)++) {
@@ -201,17 +173,14 @@ struct Legs {
         startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
     }
 
-    // Official-path GEMM1 for the int8 TUs (mirror of Gmm1OfficialMx): per-expert group loop, AIV pull
-    // wait and the C2V granularity / final notifications; only the GEMM call swaps to the int8 block.
+    // Official-path GEMM1 for int8 TUs: per-expert group loop, AIV pull wait and C2V granularity/final notifications.
     static CATLASS_DEVICE void Gmm1OfficialInt8(Kernel &kernel, Params const &params, uint32_t coreIdx,
                                                 uint32_t coreNum, uint16_t &syncgmmIdx, uint32_t &syncGroupIdx)
     {
         static_assert(std::is_same_v<typename Kernel::ElementA, int8_t> &&
                           std::is_same_v<typename Kernel::ElementB, int8_t>,
                       "Gmm1OfficialInt8 is the int8-TU-only official path");
-        // Same resource reuse as Gmm1OfficialMx: the kernel-entry member is the
-        // single Arch::Resource for the whole AIC half (identical member layout,
-        // reservations cover this block's L1/L0A/L0B/L0C needs).
+        // Reuses kernel-entry Arch::Resource: one per AIC half, reservations cover this block's L1/L0 needs.
         Arch::Resource<OffI8Arch> &offResource = reinterpret_cast<Arch::Resource<OffI8Arch> &>(kernel.resource);
         OffI8Block offBlock(offResource);
 
@@ -231,11 +200,7 @@ struct Legs {
             }
             // wait current group dispatch done
             kernel.Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
-            // A = pull-gathered rows at the ptrA ws region (dense K stride);
-            // B = this expert's zN-packed int8 slab, quant = the per-column u64
-            // scale; C fp16 raw-per-channel-dequantized, consumed by the AIV SwiGLU.
-            // B base follows the plan entry: local slab for home experts, prefetch
-            // slot for foreign entries (identity path reproduces groupIdx exactly).
+            // A = pull-gathered dense-K rows; B = zN int8 slab + per-column u64 scale; C fp16 feeds the AIV SwiGLU.
             const uint32_t eid1 = kernel.PlanExpert(params, groupIdx);
             const int32_t slot1 = kernel.PlanSlot(params, groupIdx);
             const uint64_t w1Base1 = kernel.PlanWeightBase(params, slot1, 0);
@@ -262,10 +227,7 @@ struct Legs {
         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
     }
 
-    // Official-path GEMM2 for the int8 TUs (mirror of Gmm2OfficialMx): A rows are the
-    // SwiGLU-requantized int8 rows in gmPermutedToken (DENSE k2 row stride - the int8 epilogue writes
-    // them densely, unlike the fp8 512B-padded stride); per-group combine catch-up rides flag base 0
-    // exactly like the legacy/MX schedule the AIV CombineV2 wait consumes.
+    // Official-path GEMM2 (int8 TUs): A rows are SwiGLU-requantized int8 (DENSE k2 stride); catch-up rides flag base 0.
     static CATLASS_DEVICE void Gmm2OfficialInt8(Kernel &kernel, Params const &params)
     {
         static_assert(std::is_same_v<typename Kernel::ElementA, int8_t> &&

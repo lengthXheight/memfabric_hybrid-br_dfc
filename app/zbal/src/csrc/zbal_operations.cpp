@@ -450,6 +450,11 @@ ZBAL_API int32_t zbal_dispatch_ffn_combine(
     ZBAL_VALIDATE_RETURN(maxOutputSize > 0, "DFC maxOutputSize is invalid=" << maxOutputSize, Z_INVALID_PARAM);
     ZBAL_VALIDATE_RETURN(numExperts > 0, "DFC numExperts is invalid=" << numExperts, Z_INVALID_PARAM);
 
+    // shape is uint32 and truncates workspaces above 4 GiB, so the caller passes the true byte count
+    if (workspaceBytes <= 0) {
+        workspaceBytes = static_cast<int64_t>(workspace->shape[0]);
+    }
+
     auto innerComm = reinterpret_cast<Communicator *>(comm);
     return innerComm->DispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                          workspace, maxOutputSize, numExperts, quantMode,

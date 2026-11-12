@@ -30,10 +30,7 @@ __forceinline__[host, aicore] void MoeTokenUnpermuteTiling(int32_t m, int32_t n,
     tilingData.tokens_core_length = I64(outTokens / coreNum);
     tilingData.tokens_core_remain = I64(outTokens % coreNum);
     tilingData.tokens_splited_length = I64(min(tilingData.tokens_core_length, 600));
-    // Guard against tokens_core_length == 0 (outTokens < coreNum): without it,
-    // the divisions below compute 0/0 and 0%0 on device (undefined), and the
-    // garbage loop bounds leave most of `out` unwritten.  The remainder blocks
-    // still get their extra token via Init()'s tokens_splited_remain += 1.
+    // Guard tokens_core_length == 0 (outTokens < coreNum): the divisions below would be 0/0 and leave out unwritten.
     if (tilingData.tokens_splited_length > 0) {
         tilingData.tokens_splited_num = I64(tilingData.tokens_core_length / tilingData.tokens_splited_length);
         tilingData.tokens_splited_remain = I64(tilingData.tokens_core_length % tilingData.tokens_splited_length);

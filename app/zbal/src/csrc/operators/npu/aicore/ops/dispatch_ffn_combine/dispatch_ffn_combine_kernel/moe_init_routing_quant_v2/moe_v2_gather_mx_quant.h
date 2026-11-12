@@ -10,16 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/*!
- * \file moe_v2_gather_mx_quant.h
- * \brief MXFP8 variant of MoeV2GatherDynamicQuant: same gather skeleton (rows driven
- * by the GM expandedRowIdx written by the multi-core sort + srcToDst stages), the
- * per-token int8 Compute is replaced by the quant:: MX pipeline (per-32-block e8m0).
- * Serves the non-full-load tiling keys 13000/13010 (e4m3) and 14000/14010 (e5m2) -
- * the full-load MX TU caps M*topK at sortLoopMaxElement, this path lifts that cap.
- * Row layout in expandedX matches the full-load MX TU exactly: [0, cols) fp8 payload,
- * e8m0 scale bytes at offset Ceil(cols,256)*256, row stride cols + 512.
- */
+// Gather MX fp8 (keys 13000/13010 e4m3, 14000/14010 e5m2): payload then e8m0 at Ceil(cols,256)*256, stride cols+512.
 #ifndef MOE_V2_GATHER_MX_QUANT_H
 #define MOE_V2_GATHER_MX_QUANT_H
 
@@ -27,10 +18,7 @@
 #include "dispatch_ffn_combine_kernel/utils/quantize_functions.h"
 
 namespace MoeInitRoutingQuantV2 {
-// MX fp8 gather quantizer, A5-only like MoeV2FullLoadDynamicMxQuant: the
-// quant:: MicroAPI pipeline only exists under __DAV_C310__ (A3 compiles this
-// header to an empty namespace; the 13000/14000 tiling keys never occur there
-// because fp8 weights are an A5-only flavor).
+// A5-only like MoeV2FullLoadDynamicMxQuant: quant:: MicroAPI only under __DAV_C310__; A3 sees an empty namespace.
 #ifdef __DAV_C310__
 using namespace AscendC;
 using namespace optiling;
@@ -92,10 +80,7 @@ __aicore__ inline void MoeV2GatherMxQuant<T, FP8T>::CopyInExpandedRowIdx(int64_t
     expandRowIdxInQueue.EnQue<int32_t>(indicesLocal);
 }
 
-// Per-token MX quantization: quant:: MaxExp -> Scale -> Fp8Data on one staged row.
-// Mirrors MoeV2FullLoadDynamicMxQuant::Compute; the raw row lands at [colsAlign]
-// inside the x buffer (head room is the f32 scratch the smooth fold would use -
-// dfc runs smoothType==0, so a non-zero smooth traps here instead of misreading).
+// Per-token MX quant: MaxExp -> Scale -> Fp8Data; raw row at [colsAlign]; smoothType must be 0 (dfc) or trap.
 template <typename T, typename FP8T>
 __aicore__ inline void MoeV2GatherMxQuant<T, FP8T>::Compute()
 {
@@ -207,12 +192,7 @@ __aicore__ inline void MoeV2GatherMxQuant<T, FP8T>::Init(GM_ADDR inputX, GM_ADDR
         Align(this->coreRows, sizeof(int32_t)));
     (void)quantSmooth;
 
-    // Buffer sizing: every queue ahead of inputXOutQueue must be a multiple of
-    // 256B. The e8m0 tail lives at outLocal[scaleUBOffset_] and quant::ComputeScale
-    // packs it with PACK_B16, whose destination must be 256B-aligned (v58 lesson);
-    // the full-load MX TU gets that for free because its sort queues are 512B
-    // multiples - here the tiling-driven perLoopRows sizes only guarantee 32B, so
-    // round each allocation up (over-allocating a queue is harmless).
+    // Queues feeding the output buffer need 256B multiples: e8m0 tail is PACK_B16-written and must end 256B-aligned.
     auto align256 = [](int64_t x) { return (x + 255) / 256 * 256; };
     pipe->InitBuffer(expandRowIdxInQueue, BUFFER_NUM, align256(2 * AlignBytes(this->perLoopRows, sizeof(int32_t))));
     pipe->InitBuffer(inputXInQueue, BUFFER_NUM, align256(2 * AlignBytes(this->cols, sizeof(T))));

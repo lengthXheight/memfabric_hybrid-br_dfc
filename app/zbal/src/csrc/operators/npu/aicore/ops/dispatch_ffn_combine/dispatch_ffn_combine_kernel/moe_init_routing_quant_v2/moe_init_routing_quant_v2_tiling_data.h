@@ -9,10 +9,7 @@
 
 namespace optiling {
 
-// Pure data structures shared between host tiling, device kernel, and the
-// moe_init_routing_quant_v2 implementation.  Keep this header free of any
-// algorithm logic or standard-library math functions so it can be safely
-// included by both host and device compilation paths.
+// Pure data shared by host tiling and device kernel; no algorithm logic or libm, so both compile paths can include it.
 
 struct InnerMoeV2VBSComputeTilingData {
     int64_t needCoreNum = 0;
@@ -61,7 +58,7 @@ struct MoeInitRoutingQuantV2TilingData {
     int64_t dropPadMode;
     int64_t expertTokensCountOrCumsumFlag;
     int64_t expertTokensBeforeCapacityFlag;
-    int64_t smoothType;
+    int64_t smoothType = 0; // 0 == SMOOTH_NONE; CopyTilingData does not copy it, so the int8 route keeps it
     InnerMoeV2VBSComputeTilingData vbsComputeParamsOp;
     InnerMoeV2VMSMiddleComputeTilingData vmsMiddleComputeParamsOp;
     InnerMoeV2SortOutComputeTilingData sortOutComputeParamsOp;

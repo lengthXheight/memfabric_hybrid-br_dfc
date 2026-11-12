@@ -30,7 +30,7 @@ using namespace zbal;
 constexpr uint8_t BUFFER_NUM = 2;
 constexpr uint64_t DISPATCH_STATUS_OFFSET = 20UL * 1024UL;
 
-// Quantization constants (mirror sgl-kernel-npu cam_moe_dispatch_normal_a5.h)
+// Quantization constants of the dispatch quant.
 constexpr float INT8_MAX_VALUE = 127.0f;
 constexpr uint32_t MX_BLOCK_SIZE = 32U; // 32 elements per MX scale block
 
@@ -519,7 +519,6 @@ ZBAL_KERNEL void DispatchNormal<TypeFunc>::QuantDynamicMx()
 {
 #ifdef ZBAL_ASCEND_NPU_A5
     // MX block-wise quantization (MXFP8): per-32-element block with e8m0 scale.
-    // Mirrors sgl-kernel-npu cam_moe_dispatch_normal_a5.h QuantDynamicMx.
     uint32_t mxScaleNum = Ceil(Ceil(h, MX_BLOCK_SIZE), 2U) * 2U; // align block count to 2
     LocalTensor<float> tokenF32LT = tokenCastFloatBuf.Get<float>();
 

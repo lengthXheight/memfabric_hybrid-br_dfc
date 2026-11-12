@@ -10,11 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/* Decode scenario policy: picks the dispatch stage for the decode TUs. int8 x
- * runs the single-core collector (DispatchOneCore) with the same output
- * contract as prefill; fp8 (MX weights) keeps the prefill dispatch stage until
- * the MX collector lands. Inherits everything else from PrefillPolicy.
- */
+// Decode: int8 x uses DispatchOneCore (prefill output contract); fp8/MX still uses the prefill dispatch stage.
 
 #ifndef ZBAL_DFC_POLICY_DECODE_POLICY_H
 #define ZBAL_DFC_POLICY_DECODE_POLICY_H
@@ -43,12 +39,10 @@ template <bool kMxWeights = false>
 struct DecodePolicy : public PrefillPolicy {
     using DispatchStage = DecodeDispatchStage<kMxWeights>;
 
-    // Balance is a prefill-only feature: decode workloads are too small for the
-    // planner, so the TU must not instantiate any planner code.
+    // Balance is prefill-only: decode workloads are too small; the TU must not instantiate any planner code.
     static constexpr bool kExpertBalance = false;
 
-    // Decode slices the token pull like prefill; empty slices cost nothing
-    // beyond the static lane bookkeeping.
+    // Decode slices the token pull like prefill; empty slices cost nothing beyond the static lane bookkeeping.
     static constexpr bool kMultiCorePull = true;
 };
 

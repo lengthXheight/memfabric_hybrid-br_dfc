@@ -13,13 +13,7 @@
 #ifndef DISPATCH_FFN_COMBINE_GEMM_CONFIGS_HPP
 #define DISPATCH_FFN_COMBINE_GEMM_CONFIGS_HPP
 
-// Catlass GEMM configuration bundles: tile shapes, Mmad dispatch policy, tile copy and the block
-// wrapper, so kernels name a config instead of restating the whole chain inline.
-//
-// Prerequisite: the consuming TU must fix CATLASS_ARCH before this header. Everything here is 3510-only
-// (catlass' official MX TLA tile copy and the block wrapper are 3510-gated), and the zbal A8W4 block is
-// gated one level further on the A5 build, so each config disappears outside its own route and every use
-// site must be gated the same way.
+// GEMM config bundles (tile shapes, Mmad policy, tile copy, block wrapper); the TU must fix CATLASS_ARCH first.
 #include "kernel_operator.h"
 #include "zbal_catlass_compat.h"
 #include "catlass/catlass.hpp"
@@ -38,9 +32,7 @@ namespace Catlass::Gemm::Kernel {
 // Keeps the element types (half, float8_e4m3_t, ...) independent of the includer's using-directives.
 using namespace AscendC;
 
-// Official Catlass TLA MX stack, used by the fp8/W4A8 offload path. GMM1 and GMM2 differ only in the
-// e8m0 scale layouts, so both name this instead of restating dispatch, tile shapes and block wrapper.
-// Element follows the TU (e4m3/e5m2); ElementC is the gmC region the AIV epilogues read as fp16.
+// Official Catlass TLA MX stack for the fp8/W4A8 path; GMM1/GMM2 differ only in e8m0 scale layouts, ElementC is fp16.
 template <class Arch, class Element, class ElementC, class ScaleLayoutA, class ScaleLayoutB>
 struct MxOfficialGemm {
     using Scale = float8_e8m0_t;
@@ -55,8 +47,7 @@ struct MxOfficialGemm {
 
 // zbal-only on top of the 3510 gate: the A8W4 block and its prologue are A5 sources, not catlass ones.
 #if defined(ZBAL_ASCEND_NPU_A5)
-// AIV unpacks FP4 weights into one shared buffer for AIC matrix multiplication.
-// PER_TENSOR compensates for the 64x scaling introduced by FP4 unpacking.
+// AIV unpacks FP4 weights into a shared AIC buffer; PER_TENSOR compensates for the 64x scaling of FP4 unpacking.
 struct W4A8Gemm {
     using Arch = Catlass::Arch::Ascend950;
     using A = float8_e4m3_t;

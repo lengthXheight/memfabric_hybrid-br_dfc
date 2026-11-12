@@ -28,16 +28,12 @@ struct ZbalCommContext {
     uint32_t myRankId;
     uint32_t worldSize;
     uint64_t localDeviceMemSize;
-    // Pre-computed adjusted bases: (base - myWorldRank * localDeviceMemSize).
-    // Eliminates the redundant peerGroupRank2WorldRank[curPe] GM read in
-    // every GetZbalDataAddr / GetZbalStateAddr call (curPe never changes).
+    // Pre-computed adjusted bases (base - myWorldRank * localDeviceMemSize), saving a GM read per access.
     uint64_t adjustedDataBase;
     uint64_t adjustedStateBase;
 };
 
-// Must be called once after ZbalCommContext fields (comm, dataWindowBase,
-// stateWindowBase, myRankId, localDeviceMemSize) are set, before any
-// GetZbalDataAddr / GetZbalStateAddr calls.
+// Call once after the context fields are set, before any GetZbalDataAddr/GetZbalStateAddr.
 __aicore__ inline void ZbalContextCommitAddrs(ZbalCommContext *ctx)
 {
     int32_t myWorldRank = static_cast<int32_t>(ctx->comm->peerGroupRank2WorldRank[ctx->myRankId]);
@@ -47,8 +43,7 @@ __aicore__ inline void ZbalContextCommitAddrs(ZbalCommContext *ctx)
     ctx->adjustedStateBase = reinterpret_cast<uint64_t>(ctx->stateWindowBase) - offsetAMyRank;
 }
 
-// Get data window address for a specific rank.
-// Uses pre-computed adjustedDataBase to save 1 GM read per remote call.
+// Data window address of a rank (adjustedDataBase: one less GM read).
 __aicore__ inline GM_ADDR GetZbalDataAddr(ZbalCommContext *ctx, int32_t rankId, uint64_t offset)
 {
     if (ctx->myRankId == static_cast<uint32_t>(rankId)) {
@@ -59,8 +54,7 @@ __aicore__ inline GM_ADDR GetZbalDataAddr(ZbalCommContext *ctx, int32_t rankId, 
     return (GM_ADDR)(dstPtr + offset);
 }
 
-// Get state window address for a specific rank.
-// Uses pre-computed adjustedStateBase to save 1 GM read per remote call.
+// State window address of a rank (adjustedStateBase: one less GM read).
 __aicore__ inline GM_ADDR GetZbalStateAddr(ZbalCommContext *ctx, int32_t rankId, uint64_t offset)
 {
     if (ctx->myRankId == static_cast<uint32_t>(rankId)) {
@@ -71,10 +65,7 @@ __aicore__ inline GM_ADDR GetZbalStateAddr(ZbalCommContext *ctx, int32_t rankId,
     return (GM_ADDR)(dstPtr + offset);
 }
 
-// Cache-coherent state-flag helpers.  Cross-rank readers must see the latest
-// value in GM, so we clean/invalidate the cache line after writes and before
-// reads.  These wrap GlobalTensor scalar access to avoid the UB overlap issue
-// that occurs when scalar flags are staged through a shared UB buffer.
+// Cache-coherent cross-rank flag helpers: clean after writes, invalidate before reads (never staged through UB).
 __aicore__ inline void ZbalStateFlagSet(__gm__ uint32_t *addr, uint32_t value)
 {
     AscendC::GlobalTensor<uint32_t> flag;

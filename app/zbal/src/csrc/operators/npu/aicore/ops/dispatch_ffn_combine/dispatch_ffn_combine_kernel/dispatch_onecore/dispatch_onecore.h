@@ -10,18 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/* Decode dispatch stage: one AIV core expands every token per expert in a
- * two-pass counting sort (per-expert counts, then quantize each source row
- * once and scatter to its topK slots) - no mrgsort pipeline, no sort scratch.
- * Output contract matches the prefill fullload stage (moe_v2_fullload_
- * dynamic_quant.h, tilingKey 21000): expandedX row = int8 payload [0, cols) +
- * float per-token scale at [cols], row stride cols + 512; expandedRowIdx[slot]
- * = destination row (intra-expert order is contract-free); exchange window =
- * PER-EXPERT COUNTS - the dfc consumer GetCumsumForMMAIV prefix-sums these
- * across ranks, so a cumsum form here would inflate GMM row addresses.
- * Quant math is a bit-exact replica of the fullload row chain; int8 x only
- * (fp8-x decode TUs keep the prefill stage, see policy/decode_policy.hpp).
- */
+// Two-pass counting sort on one AIV core (no mrgsort); fullload contract: expandedX stride cols+512, count window.
 
 #ifndef ZBAL_DFC_DISPATCH_ONECORE_H
 #define ZBAL_DFC_DISPATCH_ONECORE_H
@@ -74,8 +63,7 @@ struct DispatchOneCore {
         TPipe pipe;
         TQue<QuePosition::VECIN, 1> idxInQueue;
         TBuf<TPosition::VECCALC> calcBuf;
-        // UB layout (byte offsets): typed row | fp32 row | fp32 tmp | half | int8(+scale tail)
-        // | expertFirst | expertCount. cols <= 8192 keeps this inside UB limits.
+        // UB layout (bytes): typed | fp32 | fp32 tmp | half | int8+scale | expertFirst | expertCount; cols<=8192 fits.
         uint32_t typedBytes = ((cols * 2u + 127u) & ~127u);
         uint32_t fp32Bytes = ((cols * 4u + 127u) & ~127u);
         uint32_t halfBytes = ((cols * 2u + 127u) & ~127u);
@@ -134,10 +122,7 @@ struct DispatchOneCore {
             }
         }
 
-        // Pass 2: quantize each SOURCE row once, scatter to its topK slots.
-        // Slot->dest mapping must go through DataCopyPad (MTE3): plain scalar
-        // GM stores are not coherently visible to CrossRankSync's remote reads,
-        // and raw TBuf hops across pipes need explicit SetFlag/WaitFlag pairs.
+        // Pass 2: quantize each row once, scatter to topK slots; slot->dest uses DataCopyPad (MTE3) for remote reads.
         DataCopyExtParams xOutParams{1, static_cast<uint32_t>((cols + 32u) * sizeof(int8_t)), 0, 0, 0};
         int64_t cachedRow = -1;
         {
@@ -162,8 +147,7 @@ struct DispatchOneCore {
                     expertFirst.SetValue(e, dest + 1);
                     destLocal.SetValue(i, dest);
                     if (srcRow != cachedRow) {
-                        // rowI8 is still being read by the previous row's MTE3
-                        // copies: drain before QuantRow overwrites it.
+                        // rowI8 is still read by the previous row's MTE3 copies: drain before QuantRow overwrites it.
                         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
                         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
                         QuantRow(srcRow, cols, rowT2, rowF32, tmpF32, rowHalf, rowI8, xTensor);
@@ -175,8 +159,7 @@ struct DispatchOneCore {
                 }
                 DataCopyExtParams destOutParams{1, static_cast<uint32_t>(chunk * sizeof(int32_t)), 0, 0, 0};
                 DataCopyPad(expandedRowIdxTensor[done], destLocal, destOutParams);
-                // Drain before the buffer is recycled: the next chunk's scalar
-                // writes to the staging tail would race this raw MTE3 read.
+                // Drain before recycle: next chunk's scalar writes to the staging tail would race this raw MTE3 read.
                 SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
                 WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
                 idxInQueue.FreeTensor(idxLocal);
@@ -184,17 +167,13 @@ struct DispatchOneCore {
             }
         }
 
-        // Exchange window: PER-EXPERT COUNTS (consumed by GetCumsumForMMAIV's
-        // cross-rank prefix sum; a cumsum form here inflates expert ranges
-        // into out-of-bounds GMM row addresses).
+        // Exchange window: per-expert counts; GetCumsumForMMAIV prefix-sums them, so cumsum would misplace GMM rows.
         {
             DataCopyExtParams winParams{1, static_cast<uint32_t>(expertNum * sizeof(int32_t)), 0, 0, 0};
             DataCopyPad(windowTensor, expertCount, winParams);
         }
 
-        // AcquireTokenCounts' SyncAll does not flush MTE; these copies come
-        // from a raw TBuf, so drain explicitly before the count aggregation
-        // reads the window.
+        // AcquireTokenCounts' SyncAll does not flush MTE; raw-TBuf copies need a drain before the window is read.
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
 
@@ -217,10 +196,7 @@ private:
         Cast(rowF32, rowT2, RoundMode::CAST_NONE, cols);
         PipeBarrier<PIPE_V>();
 
-        // tmpF32 = |x|, reduce-max, scale = max / 127 (fullload Compute chain).
-        // The reduce output lands in the int8 row tail region (>= 64 free bytes
-        // after the payload + scale; the row is only written after the max is
-        // consumed).
+        // tmpF32 = |x|, reduce-max, scale=max/127; reduce dst in int8 tail (>=64B past payload+scale), written last.
         Abs(tmpF32, rowF32, cols);
         PipeBarrier<PIPE_V>();
         LocalTensor<float> redDst = rowI8[cols + 8].template ReinterpretCast<float>();
@@ -237,8 +213,7 @@ private:
         PipeBarrier<PIPE_V>();
         Cast(rowI8, rowHalf, RoundMode::CAST_ROUND, cols);
         PipeBarrier<PIPE_V>();
-        // Per-token scale rides the row tail at byte offset cols; Duplicate (not
-        // a scalar store) so the row's V -> MTE3 handoff covers it uniformly.
+        // Per-token scale rides the row tail at byte cols; Duplicate (not a scalar store) so V->MTE3 handoff covers it.
         LocalTensor<float> tail = rowI8[cols].template ReinterpretCast<float>();
         Duplicate<float>(tail, maxValue, 8);
         PipeBarrier<PIPE_V>();

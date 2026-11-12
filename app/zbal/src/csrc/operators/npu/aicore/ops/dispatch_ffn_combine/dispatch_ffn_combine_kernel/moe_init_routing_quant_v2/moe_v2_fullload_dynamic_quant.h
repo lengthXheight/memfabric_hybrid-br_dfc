@@ -8,10 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-/* !
- * \file moe_v2_fullload_dynamic_quant.h
- * \brief
- */
+// Fullload dynamic int8 quant stage of MoE v2 routing.
 #ifndef MOE_V2_FULL_LOAD_DYNAMIC_QUANT_H
 #define MOE_V2_FULL_LOAD_DYNAMIC_QUANT_H
 
@@ -273,9 +270,7 @@ __aicore__ inline void MoeV2FullLoadDynamicQuant<T>::CopyOutXQuant1H()
     expandedExpertIdxCopyOutQueue_.FreeTensor(expandedExpertIdxLocal);
 
     LocalTensor<int32_t> expandedRowIdx = expandedRowIdxCopyOutQueue_.DeQue<int32_t>();
-    // expandedRowIdx is filled by the vector pipe (Extract in SortCompute); the scalar
-    // GetValue below must wait for it or the scatter destination goes stale (same idiom
-    // as ComputeExpertTokenCountOrCumsum).
+    // expandedRowIdx is vector-written (Extract); the scalar GetValue must wait V->S or the scatter dest goes stale.
     SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     int64_t curRowsStart = this->blockIdx_ * this->perCoreRows_;
     int64_t curRowsEnd = curRowsStart + this->coreRows_ - 1;
@@ -317,9 +312,7 @@ __aicore__ inline void MoeV2FullLoadDynamicQuant<T>::CopyOutXQuant1H()
         xCopyInQueue_.FreeTensor(xLocal);
         inputXOutQueue.FreeTensor(outLocal);
     }
-    // Zero the permutation UB before releasing it: a later stage that copies
-    // this buffer to GM must not plant permutation values.  Fence V->MTE3 and
-    // V->S so every later reader on this core observes the zeros.
+    // Zero the permutation UB before release: a later GM copy must not plant stale values; fence V->MTE3 and V->S.
     Duplicate(expandedRowIdx, 0, this->sortNum_);
     PipeBarrier<PIPE_V>();
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);

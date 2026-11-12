@@ -13,10 +13,7 @@
 
 namespace Catlass::Epilogue {
 
-// MX fp8 combine variant: gmC2 already holds dequantized fp16 (the GMM2 MX
-// Mmad merged every scale in the cube), so the per-token scale multiply and
-// the perTokenScale2 load are dropped — the tile is only split by rank and
-// pushed to the remote combine workspaces.
+// MX fp8 combine: gmC2 already holds dequantized fp16 (GMM2 MX Mmad merged every scale), no per-token scale multiply.
 template <uint32_t UB_STAGES_>
 struct EpilogueAtlasA2CopyV2 {
     using ArchTag = Arch::AtlasA2;
@@ -139,10 +136,7 @@ public:
         auto &ubCFp32 = ubFp32List[is_ping];
         auto &scaleUb = scaleUbList[is_ping];
 
-        // Per-row plain 1D DataCopy for the C2 load: a 2D DataCopyPad here
-        // (blockCount=m, blockLen=n*2B, srcStride=(n2-n)/16, dstStride=0)
-        // loses part of each row's data at small group M (observed on A5 as
-        // periodic stale-UB columns in combineOutput when bs mod 16 is 1/2).
+        // Per-row 1D DataCopy for the C2 load: a 2D DataCopyPad stride copy loses row data at small group M.
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event_id);
         for (int32_t rr = 0; rr < actualBlockShape.m(); ++rr) {
             DataCopy(ubC[rr * n0], gmTileC[rr * params.n2], actualBlockShape.n());
@@ -150,10 +144,7 @@ public:
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event_id);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event_id);
-        // Simple-API Cast/Muls with explicit calcount only: the former fixed
-        // repeat/stride constants ({1,1,8,4}/{1,1,8,8}/{1,1,4,8}, repeat=128)
-        // were tuned for n0=512 tiles; with n0=256 they under-cover each row
-        // and leave stale UB data at even element positions.
+        // Cast/Muls use explicit calcount only: fixed repeat/stride constants tuned for n0=512 under-cover n0=256.
         AscendC::Cast(ubCFp32, ubC, AscendC::RoundMode::CAST_NONE, actualBlockShape.m() * n0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event_id);
 
@@ -222,17 +213,14 @@ public:
             if (stTile > stRankInExpert) {
                 dstOffsetInExpert = stTile - stRankInExpert;
             }
-            // Write directly to remote rank's local combine workspace via published GVA
-            // (follows fused_deep_moe EXEC_FLAG_DEEP_FUSE combine pattern).
+            // Write to the remote rank's local combine workspace via published GVA (fused_deep_moe pattern).
             AscendC::GlobalTensor<ElementD> gmRemotePeer;
             __gm__ void *dstPeermemPtr = reinterpret_cast<__gm__ void *>(params.remoteCombineGva[dstEpIdx]);
             gmRemotePeer.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD *>(dstPeermemPtr));
             MatrixCoord dstOffset{dstOffsetInExpert + dstExpertOffset, blockCoord.n()};
             int64_t gmDstOffset = params.layoutC.GetOffset(dstOffset);
             auto gmTileD = gmRemotePeer[gmDstOffset];
-            // Per-row plain 1D DataCopy for the combine write (same reason as the
-            // C2 load above): the 2D DataCopyPad stride-descriptor write through
-            // the GVA path is unreliable at these tile shapes.
+            // Per-row 1D DataCopy for the combine write (as the C2 load): stride-descriptor GVA writes are unreliable.
             for (int32_t rr = 0; rr < lenData; ++rr) {
                 DataCopy(gmTileD[rr * params.n2], ubD[(tileOffset + rr) * n0], actualBlockShape.n());
             }
@@ -258,10 +246,7 @@ private:
     Layout3D tokenPerExpertLayout;
 };
 
-// MX fp8 combine epilogue: pure split-and-push of the already-dequantized fp16
-// gmC2 (the GMM2 MX Mmad merged every scale in the cube; there is no
-// perTokenScale2 to apply). Same rank-split and remote-GVA write pattern as
-// the per-token-dequant V2 epilogue above.
+// MX fp8 combine epilogue: pure split-and-push of dequantized fp16 gmC2; same rank split and remote-GVA writes as V2.
 template <uint32_t UB_STAGES_, class CType_, class LayoutPerTokenScale_, class DType_, class TileCopy_>
 class BlockEpilogue<EpilogueAtlasA2CopyV2<UB_STAGES_>, CType_, Gemm::GemmType<float, LayoutPerTokenScale_>, DType_,
                     TileCopy_>
@@ -349,8 +334,7 @@ public:
                     GemmCoord &actualBlockShape, int32_t groupIdx, int32_t preSrcExpertSum,
                     AscendC::GlobalTensor<int32_t> eprCumsum)
     {
-        // MX fp8: gmC2 rows are already dequantized; the perTokenScale2 tensor
-        // does not exist in this mode.
+        // MX fp8: gmC2 rows are already dequantized; the perTokenScale2 tensor does not exist in this mode.
         (void)gmPerTokenScale;
         is_ping = !is_ping;
         auto event_id = is_ping ? EVENT_ID0 : EVENT_ID1;
@@ -361,8 +345,7 @@ public:
         auto gmTileC = gmC[gmCOffset];
         auto &ubCFp32 = ubFp32List[is_ping];
 
-        // Per-row plain 1D DataCopy for the C2 load (same reason as the dequant
-        // V2 epilogue: 2D stride-descriptor copies lose row data at small M).
+        // Per-row 1D DataCopy for the C2 load (as in the V2 epilogue: 2D stride-descriptor copies lose row data).
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event_id);
         for (int32_t rr = 0; rr < actualBlockShape.m(); ++rr) {
             DataCopy(ubC[rr * n0], gmTileC[rr * params.n2], actualBlockShape.n());
@@ -371,10 +354,7 @@ public:
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(event_id);
         AscendC::Cast(ubCFp32, ubC, AscendC::RoundMode::CAST_NONE, actualBlockShape.m() * n0);
-        // Release ubC back to the next round's MTE2 load. Do NOT wait on this
-        // same V_MTE2 flag here: consuming it would starve the next round's
-        // entry wait (HardEvent flags are single-consumer) — the two Casts on
-        // the V pipe are already ordered without a fence.
+        // Release ubC to the next round's MTE2 load; do NOT wait this V_MTE2 flag (single-consumer) or it starves.
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(event_id);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(event_id);
@@ -424,8 +404,7 @@ public:
             MatrixCoord dstOffset{dstOffsetInExpert + dstExpertOffset, blockCoord.n()};
             int64_t gmDstOffset = params.layoutC.GetOffset(dstOffset);
             auto gmTileD = gmRemotePeer[gmDstOffset];
-            // Per-row plain 1D DataCopy for the combine write (same reason as the
-            // C2 load above).
+            // Per-row plain 1D DataCopy for the combine write (same reason as the C2 load above).
             for (int32_t rr = 0; rr < lenData; ++rr) {
                 DataCopy(gmTileD[rr * params.n2], ubD[(tileOffset + rr) * n0], actualBlockShape.n());
             }

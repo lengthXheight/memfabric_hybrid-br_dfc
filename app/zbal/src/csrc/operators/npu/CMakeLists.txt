@@ -28,6 +28,12 @@ if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
             ${ZBAL_AICORE_DIR}/ops/dispatch_ffn_combine/*.cpp)
     # MX TUs compile only into the A5 FKL side build, including both faces of W4A8.
     list(FILTER ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS EXCLUDE REGEX "fp8e4m3|fp8e5m2|fp4e2m1_w4a8")
+    # A5 int8 ships only the FKL dav-3510 kernels (prefill and decode), so the merged-image 2201
+    # entries would be unreachable there. A3 keeps all four TUs.
+    if(ZBAL_ASCEND_NPU_A5)
+        list(FILTER ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS EXCLUDE
+                REGEX "/zbal_kernel_dfc_(int8_bf16|int8_fp16)(_prefill|_decode)\\.cpp$")
+    endif()
     source_group(TREE ${ZBAL_AICORE_DIR} PREFIX "ops/dispatch_ffn_combine" FILES ${ZBAL_KERNEL_DISPATCH_FFN_COMBINE_SRCS})
 endif()
 
@@ -64,12 +70,8 @@ ascendc_compile_definitions(zbal_kernel PRIVATE
         ASCENDC_DUMP=0
 )
 
-# CATLASS_ARCH must be defined for these kernels: catlass >= v1.6 gates its per-arch tile
-# implementations on it, and undefined leaves the umbrella headers empty (missing
-# TileCopy/CopyGmToL1). Kernels are written against the AtlasA2 tile layer on every chip
-# (A5 runs them in A2-compatible mode), so the merged image pins 2201 - catlass.hpp maps
-# undefined to 2201 anyway. The 3510 native-MX route stays per-TU (in-source regime gate /
-# FKL -xasc passes), never a blanket switch here.
+# Merged image: catlass >= v1.6 needs CATLASS_ARCH defined (undefined leaves the umbrella headers empty);
+# the tile layer is AtlasA2-based on every chip, so pin 2201. 3510 stays per-TU (TU gate / FKL -xasc).
 if(ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     ascendc_compile_definitions(zbal_kernel PRIVATE CATLASS_ARCH=2201)
 endif()

@@ -327,7 +327,13 @@ bool DeviceSMACachingAllocator::alloc_block(DeviceAllocParams &p, bool isRetry,
                 symm_addrs_.insert(ptr);
             }
         } else {
-            ZBAL_LOG_ERROR("sma heap not inited, using aclRT instead(this may be a undefined behavior)");
+            // The heap owns every device byte this process is allowed to touch, so there is no aclRT fallback:
+            // report the missing init as the root cause instead of leaving result_ at Z_OK with a null ptr.
+            ZBAL_LOG_ERROR("DeviceSMACachingAllocator: sma heap not initialized, cannot serve "
+                            << size << " bytes, device=" << p.device() << ", stream="
+                            << reinterpret_cast<uintptr_t>(p.stream()));
+            p.result_ = Z_NOT_INITIALIZED;
+            return false;
         }
 
         if (p.result_ != Z_OK) {
@@ -735,7 +741,18 @@ DeviceBlock *DeviceSMACachingAllocator::malloc(int device, size_t orig_size, acl
                      format_size(total_allocated_memory_), " total allocated and ", format_size(device_total),
                      " total reserved.");
         }
-        ZBAL_CHECK_S(params.result_ == Z_OK, "check alloc result failed");
+        // Any other way of reaching here leaves block_ null: alloc_block reports a failed heap allocation as a
+        // non-Z_OK result, and its heap-not-inited arm used to return false while keeping result_ == Z_OK. Both
+        // used to fall through this if and dereference the null block in should_split(). Report the request
+        // coordinates and hand the failure back to the caller instead.
+        size_t pool_total = 0;
+        zbal::sma::CustomGetTotalSize(pool_total, mem_heap_pool_);
+        ZBAL_LOG_ERROR("DeviceSMACachingAllocator: allocation failed, device="
+                        << device << ", size=" << orig_size << " bytes, alloc_size=" << alloc_size
+                        << " bytes, result=" << params.result_ << ", block_type=" << block_type
+                        << ", total_allocated=" << total_allocated_memory_ << " bytes, pool_total=" << pool_total
+                        << " bytes, stream=" << reinterpret_cast<uintptr_t>(stream));
+        return nullptr;
     }
 
     bool split_remainder = should_split(params.block_, params.size());

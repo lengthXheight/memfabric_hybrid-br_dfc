@@ -162,8 +162,8 @@ if (ZBAL_BUILD_OP_DISPATCH_COMBINE_LOW_LATENCY)
 endif ()
 
 # dispatch_ffn_combine builds for both chip types: A3 runs the int8/bf16/fp16
-# merged-image kernels, A5 additionally runs the fp8 flavors from the FKL side
-# build (app/zbal/fkl).
+# merged-image kernels, A5 runs every quantization flavor from the FKL side
+# build (app/zbal/fkl) that the extension links.
 if (ZBAL_BUILD_OP_DISPATCH_FFN_COMBINE)
     add_compile_definitions(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     message(STATUS "dispatch_ffn_combine operator compilation ENABLED (selected by ZBAL_OP_BUILD_FILTER)")

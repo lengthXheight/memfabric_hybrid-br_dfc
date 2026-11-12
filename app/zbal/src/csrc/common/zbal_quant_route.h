@@ -22,9 +22,10 @@ namespace quant {
 
 // Route facts replace the per-site quantMode predicates: ask for the fact, add one branch per mode.
 enum class RouteId : uint32_t {
-    Int8 = 0,
-    Mx = 1,   // fp8 weights, e8m0 block scales
-    W4A8 = 2, // e2m1 weights packed two per byte, e4m3 activations
+    Int8 = 0,  // int8 weights and activations
+    Mx8 = 1,   // fp8 weights, e8m0 block scales
+    Mx4A8 = 2, // e2m1 weights packed two per byte, e4m3 activations, i.e. QUANT_MXFP4_W4A8
+    Mx4A4 = 3, // reserved: e2m1 activations, lands with its own validator, launch table and TUs
 };
 
 // Quant mode the moe init-routing tiler must be built for; it shapes the token gather, not the GEMM.
@@ -54,7 +55,7 @@ struct Route {
     bool dedicatedTilingKey; // tiling key carries maxOutputSize/scenarioMode/swigluLimit
 };
 
-// The clamp is a W4A8 deployment requirement, so this answer needs no tensor (it precedes the deref).
+// The clamp is an Mx4A8 deployment requirement, so this answer needs no tensor (it precedes the deref).
 constexpr bool AllowsSwigluClamp(int64_t quantMode)
 {
     return quantMode == QUANT_MXFP4_W4A8;
@@ -74,16 +75,17 @@ constexpr WeightKind WeightKindOf(zbal_datatype_t dataType)
     }
 }
 
-// W4A8 keys off the mode (e2m1 weights may surface as int8), fp8 off the dtype; unknown modes stay int8.
+// Mx4A8 keys off the mode (e2m1 weights may surface as int8), fp8 off the dtype; unknown modes stay int8.
 constexpr Route RouteOf(int64_t quantMode, WeightKind weightKind)
 {
     if (AllowsSwigluClamp(quantMode)) {
-        return Route{RouteId::W4A8, 8, 4, true, true, false, MoeRoutingQuant::Fp8E4M3, true};
+        return Route{RouteId::Mx4A8, 8, 4, true, true, false, MoeRoutingQuant::Fp8E4M3, true};
     }
-    if (weightKind == WeightKind::Fp8E4M3 || weightKind == WeightKind::Fp8E5M2) {
-        const MoeRoutingQuant moeRoutingQuant =
-            weightKind == WeightKind::Fp8E4M3 ? MoeRoutingQuant::Fp8E4M3 : MoeRoutingQuant::Fp8E5M2;
-        return Route{RouteId::Mx, 8, 8, true, false, true, moeRoutingQuant, false};
+    if (weightKind == WeightKind::Fp8E4M3) {
+        return Route{RouteId::Mx8, 8, 8, true, false, true, MoeRoutingQuant::Fp8E4M3, false};
+    }
+    if (weightKind == WeightKind::Fp8E5M2) {
+        return Route{RouteId::Mx8, 8, 8, true, false, true, MoeRoutingQuant::Fp8E5M2, false};
     }
     return Route{RouteId::Int8, 8, 8, false, false, true, MoeRoutingQuant::Passthrough, false};
 }

@@ -10,20 +10,11 @@
  * See the Mulan PSL v2 for more details.
  */
 
-/* Scenario policy contract, shared by Prefill and Decode. A scenario policy is
- * a compile-time traits struct threaded into DispatchFFNCombineKernel as a
- * template parameter; the shared orchestration touches scenario variance only
- * through five seams - DispatchStage, AcquireTokenCounts, ResolveWeightSource,
- * ReleaseWeights, ExpertListSource - everything else (GEMM loops, SwiGLU,
- * combine, unpermute) is the shared math chain. Scenario differences never
- * become tilingKey branches or runtime ifs. Implemented by prefill_policy.hpp
- * and decode_policy.hpp; this header is the documentation anchor only.
- */
+// Scenario policy: compile-time traits struct template arg; scenario variance only via five seams, no tilingKey ifs.
 
 #ifndef ZBAL_DFC_POLICY_SCENARIO_POLICY_H
 #define ZBAL_DFC_POLICY_SCENARIO_POLICY_H
 
-// Deliberately no code: the contract above is implemented by prefill_policy.hpp
-// and decode_policy.hpp; this header is the single documentation anchor.
+// Deliberately no code: prefill_policy.hpp and decode_policy.hpp implement the contract; this header is the doc anchor.
 
 #endif  // ZBAL_DFC_POLICY_SCENARIO_POLICY_H

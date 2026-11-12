@@ -31,29 +31,25 @@
 #include "dispatch_ffn_combine_kernel/utils/block_mmad_preload_async_fixpipe_quant.hpp"
 #endif
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-// Official dav-3510 GEMM legs (W4A8 weight prologue, official int8 GMM1/GMM2): a normal component
-// header. The W4A8 half is gated one level further on the A5 build, like its call sites below.
+// Official dav-3510 GEMM legs (W4A8 prologue, int8 GMM1/GMM2); the W4A8 half is gated on A5 like its call sites below.
 #include "dispatch_ffn_combine_kernel/utils/gemm_official_legs.hpp"
 #endif
 #include "dispatch_ffn_combine_kernel/utils/copy_gm_to_l1_custom.hpp"
 #include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_v2.hpp"
 #include "dispatch_ffn_combine_kernel/utils/block_epilogue_pertoken_swiglu.hpp"
-#include "zbal_kernel_dispatch_ffn_combine_comm.h"
+#include "zbal_kernel_dfc_comm.h"
 #include "zbal_kernel_trace.h"
 #include "dispatch_ffn_combine_kernel/utils/const_args.hpp"
 #include "dispatch_ffn_combine_kernel/utils/layout3d.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2_tiling_data.h"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_init_routing_quant_v2.cpp"
-// Scenario policies must come after the moe pipeline include above:
-// PrefillDispatchStage::Run calls moe_init_routing_quant_v2 through
-// definition-context name lookup, so the declaration has to precede it.
+// Scenario policies must follow the moe pipeline include (PrefillDispatchStage::Run resolves it by name lookup).
 #include "policy/scenario_policy.hpp"
 #include "policy/prefill_policy.hpp"
 #include "policy/decode_policy.hpp"
 #include "policy/prefill_planner.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant_v2/moe_v2_fullload_dynamic_quant.h"
 #include "dispatch_ffn_combine_kernel/unpermute/moe_token_unpermute.h"
-#include "dispatch_ffn_combine_kernel/utils/get_tensor_addr.hpp"
 
 
 using namespace AscendC;
@@ -81,12 +77,7 @@ __aicore__ inline int64_t DfcAlign512(int64_t bytes)
     return static_cast<int64_t>(Align512(static_cast<uint64_t>(bytes)));
 }
 
-// Upper bound on the m extent of a single Mmad call. The historical 16-row
-// cap worked around an output-tile corruption that was root-caused to the
-// GMM2 catch-up round race plus stale cross-block L2 lines
-// (fcb74db9c/5b278eb9e/74994444b3); after those fixes the full-tile 128
-// chunk re-verified clean on both the A3 int8 and A5 chains, so 128 is the
-// one shipped cadence.
+// Upper bound on the m extent of a single Mmad call; 128 is the shipped cadence after the GMM2 catch-up race fixes.
 constexpr uint32_t MMAD_SAFE_M = 128;
 
 // N2: number of leading groups whose GMM1 B1 weights are prefetched into L2
@@ -111,9 +102,7 @@ public:
     static constexpr bool kIsW4A8 = QuantMode_ == QUANT_MXFP4_W4A8;
     static constexpr uint32_t kBWeightBits = kIsW4A8 ? 4u : 8u;
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-    // Under 3510 the legacy BlockMmad template is not instantiable; the fp8
-    // TUs pass the official OffBlock wrapper as BlockMmad_ and derive the
-    // A/C layout types directly (they never touch the 2201 tile-copy tree).
+    // 3510: legacy BlockMmad is not instantiable; fp8 TUs pass the official OffBlock wrapper (no 2201 tile-copy tree).
     using BlockMmad = BlockMmad_;
     using ArchTag = Arch::AtlasA2;
     using L1TileShape = typename BlockMmad::L1TileShape;
@@ -147,15 +136,13 @@ public:
     using BlockScheduler = BlockScheduler_;
     using BlockEpilogue1 = BlockEpilogue1_;
     using BlockEpilogue2 = BlockEpilogue2_;
-    // GMM2 always runs the int8 requantized path (SwiGLU output stays int8 even
-    // when GMM1 is MX fp8); the fp8 TU passes a second int8 BlockMmad type here.
+    // GMM2 always runs the int8 requantized path; the fp8 TU passes a second int8 BlockMmad type here.
     using BlockMmad2 = BlockMmad2_;
     using ElementD1 = typename BlockEpilogue1::ElementD;
     using LayoutD1 = typename BlockEpilogue1::LayoutD;
     using ElementD2 = typename BlockEpilogue2::ElementD;
     using LayoutD2 = typename BlockEpilogue2::LayoutD;
-    // Scenario traits (policy/scenario_policy.hpp): compile-time selection of
-    // dispatch stage / count protocol / weight source. No runtime mode flag.
+    // Scenario traits (policy/scenario_policy.hpp): compile-time stage, count protocol and weight source.
     using ScenarioPolicy = ScenarioPolicy_;
 
     /// Parameters structure
@@ -272,10 +259,7 @@ public:
 
         if ASCEND_IS_AIV {
             coreIdx = get_block_idx() + get_subblockid() * get_block_num();
-            // Use AscendC::GetSubBlockNum() instead of get_subblockdim().
-            // fused_deep_moe uses GetSubBlockNum() in its GMM kernel
-            // (grouped_matmul_...workspace.h:185).  get_subblockdim()
-            // returns 1 on this kernel but GetSubBlockNum() may return 2.
+            // Use GetSubBlockNum(), not get_subblockdim(): the latter returns 1 here while the former may return 2.
             coreNum = get_block_num() * AscendC::GetSubBlockNum();
         }
 
@@ -285,9 +269,7 @@ public:
     CATLASS_DEVICE
     ~DispatchFFNCombineKernel() {}
 
-    // Template-specialized operator() matching shmem dispatch_ffn_combine_kernel.
-    // AIC cores only compile GMM1/GMM2, AIV cores only compile DispatchAndCombine,
-    // avoiding icache pollution and conservative register allocation from if-else.
+    // AIC compiles only GMM1/GMM2, AIV only DispatchAndCombine: avoids icache pollution and extra register pressure.
     template <int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params const &params);
 
@@ -317,10 +299,7 @@ public:
 
 private:
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-    // Official dav-3510 GEMM legs (utils/gemm_official_legs.hpp): the W4A8 weight prologue (A5 builds
-    // only) and the official int8 GMM1/GMM2 drive this instance's resource, workspace views, core
-    // identity and the plan/wait helpers, so the kernel befriends them instead of splicing their bodies
-    // into its class. A3's int8 route is the legacy BlockMmad chain in this class, not these legs.
+    // Official 3510 legs drive this instance's resource, workspace, core identity and plan/wait helpers, so befriended.
     template <class> friend struct official::Legs;
     using OfficialLegs = official::Legs<DispatchFFNCombineKernel>;
 #endif
@@ -342,10 +321,7 @@ private:
         eprCumsum.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrEprCumsum));
     }
 
-    // Row base (elements) of a gmPermutedToken row.  MX fp8 rows are 512B-padded:
-    // Gmm2OfficialMx reads its A rows at (k2+511)&~511 stride and the host ws
-    // layout reserves that much per row.  The int8 requant keeps the plain k2
-    // stride of layoutD1 (RowMajor GetOffset of coord (row, 0) = row * k2).
+    // Row base of gmPermutedToken: MX fp8 rows are 512B-padded (k2 rounded up), int8 rows keep the plain k2 stride.
     CATLASS_DEVICE int64_t PermutedTokenRowOffset(Params const &params, uint32_t row) const
     {
         constexpr bool kMxRequant = Gemm::Tile::IsMxFp8Payload<ElementD1>::value;
@@ -407,11 +383,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
 
-    // Move tokens and scales together, then write them to different positions respectively.
-    // Original deep-ep dispatch pattern: one plain MTE2 DataCopy per token covering the
-    // whole row (hiddenSize token bytes + trailing 4B scale), ping-pong double buffered
-    // through VECCALC UB, then MTE3 writes the token and DataCopyPad writes the scale.
-    // Used for both self and remote ranks — the published GVA is a plain GM address.
+    // Copy each token row plus trailing 4B scale together, then write them apart; self/remote ranks share this path.
     template <typename T>
     CATLASS_DEVICE void CopyGMToGMPerToken(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<float> dstScale,
                                            AscendC::GlobalTensor<T> src, int32_t rows, int32_t hiddenSize)
@@ -451,11 +423,7 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
     }
 
-    // MXFP8 variant of CopyGMToGMPerToken (plan §3.4): source rows keep the moe layout
-    // (h fp8 bytes + e8m0 at Ceil(h,256)*256, stride h+512 — identical to the int8 rows);
-    // payload lands densely in gmA (h bytes per row, 1B/elem, GEMM A operand), the e8m0
-    // row tail lands in gmXScale8 [maxOutputSize, h/32]. Not yet wired at the dispatch call
-    // site — staged increment; the int8 path above stays untouched.
+    // MXFP8 variant: moe rows keep (e8m0 at Ceil(h,256)*256, stride h+512); payload dense in gmA, e8m0 in gmXScale8.
     template <typename T>
     CATLASS_DEVICE void CopyGMToGMPerTokenMx(AscendC::GlobalTensor<T> dst,
                                              AscendC::GlobalTensor<int8_t> dstScale8,
@@ -498,12 +466,7 @@ private:
     void GetCumsumForMMAIV(AscendC::GlobalTensor<int32_t> &tokenPerExpert, AscendC::GlobalTensor<int32_t> &result,
                            uint32_t expertPerRank, uint32_t rankId, uint32_t EP, const Params &params)
     {
-        // tokenPerExpert workspace was populated by CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2.
-        // Layout: row dstEpIdx starts at dstEpIdx * numPerCoreAligned, and the first expertPerRank entries are
-        // the per-expert token counts for that source rank.  Compute the prefix sum across ranks for each local
-        // expert group and store it contiguously in cumsumMM.  GMM1 dispatch uses:
-        //   currentM = cumsumMM[(EP-1)*expertPerRank + groupIdx]                 (total tokens for this expert)
-        //   rowStart = cumsumMM[(dstEpIdx-1)*expertPerRank + groupIdx] + prev    (offset into gmA for this source rank)
+        // tokenPerExpert counts indexed [srcEpIdx][rankId][expertGroup]; prefix-summed across ranks into cumsumMM rows.
         uint32_t numPerCoreAligned = AlignUp(EP * expertPerRank, 128u);
         (void)numPerCoreAligned;
 
@@ -511,22 +474,13 @@ private:
         constexpr uint32_t kCumsumUbOff = 96 * 1024;
         AscendC::LocalTensor<int32_t> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<int32_t>(kCumsumUbOff);
 
-        // expertPerRank * 4 bytes is not always a 32B multiple (e.g. expertPerRank=4
-        // at EP=16 gives 16B), and the GM row start (rankId * expertPerRank * 4B) is
-        // not always 32B-aligned either.  Plain DataCopy requires both, so stage each
-        // row at 32B-aligned UB offsets and use DataCopyPad, which tolerates
-        // unaligned GM addresses and byte-granular lengths.
+        // Rows may not be 32B-aligned, so stage each at 32B-aligned UB offsets and use DataCopyPad for unaligned GM.
         uint32_t rowInts = AlignUp(expertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 32u) /
                            static_cast<uint32_t>(sizeof(int32_t));
         AscendC::DataCopyExtParams copyParams{1, expertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
         AscendC::DataCopyPadExtParams<int32_t> padParams{false, 0U, 0U, 0U};
 
-        // Read each source rank's per-expert counts into a contiguous UB buffer.
-        // tokenPerExpert is indexed as [srcEpIdx][rankId][expertGroup].  Use
-        // rankId to read the correct expert range (experts rankId*expertPerRank
-        // through (rankId+1)*expertPerRank-1).  Previously hardwired to 0,
-        // which only works for rank 0 and caused rank 1 to compute cumsum for
-        // the wrong expert range.
+        // Read each source rank's counts into a contiguous UB buffer: [srcEpIdx][rankId][expertGroup] by rankId.
         for (uint32_t dstEpIdx = 0; dstEpIdx < EP; ++dstEpIdx) {
             AscendC::DataCopyPad(tmpBuffer1[dstEpIdx * rowInts],
                                  tokenPerExpert[tokenPerExpertLayout(dstEpIdx, rankId, 0)], copyParams, padParams);
@@ -541,10 +495,7 @@ private:
             AscendC::PipeBarrier<PIPE_V>();
         }
 
-        // Write the prefix-sum table contiguously to cumsumMM.  The UB->GM
-        // DataCopyPad overload takes DataCopyParams (blockLen in bytes) and has
-        // no pad-params argument, matching the eprCumsum write in
-        // CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2.
+        // Write the prefix-sum table contiguously to cumsumMM via the byte-length DataCopyParams DataCopyPad overload.
         AscendC::DataCopyParams writeParams{1, static_cast<uint16_t>(expertPerRank * sizeof(int32_t)), 0, 0};
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
@@ -556,11 +507,7 @@ private:
         (void)rankId;
     }
 
-    // Prof ring lane of this core under the block-major triple layout:
-    //   lane 3b+0 = AIC b, 3b+1 = AIV block b subblock 0, 3b+2 = subblock 1.
-    // Each AIC sits next to its two AIVs, and every core owns an exclusive ring
-    // (no subblock sharing, no AIC/AIV overlap).  Derived from core indices only,
-    // never from aivNum, so host/device core-count mismatches cannot alias lanes.
+    // Prof ring lane: 3*block+0 AIC, +1/+2 its AIV subblocks; derived from core indices only, never from aivNum.
     CATLASS_DEVICE uint32_t ProfLane() const
     {
         if ASCEND_IS_AIC {
@@ -576,8 +523,7 @@ private:
         if (syncGroupIdx > targetGroup) {
             return;
         }
-        // Pure AIC starvation window at this group boundary: the wait returns only
-        // after the AIV pull (token rows + foreign weight prefetch) of the group landed.
+        // AIC starvation window: the wait returns only after this group's AIV pull (tokens + weight prefetch) landed.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
             AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
@@ -609,23 +555,13 @@ private:
     }
 
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-    // Official-path GEMM1 for the MX fp8 TUs: the whole staging -> fused load
-    // -> Mmad -> fixpipe chain is delegated to the catlass BlockMmadTla
-    // components that example53 verified on this hardware (and on our own
-    // dumped inputs). Only the expert-group loop, AIV handshake and C2V
-    // notification protocol stay ours. The legacy path below serves the int8
-    // TUs unchanged.
+    // Official MX fp8 GEMM1: BlockMmadTla handles load/Mmad/fixpipe; only the group loop and handshakes stay ours.
     CATLASS_DEVICE
     void Gmm1OfficialMx(Params const &params, uint32_t coreIdx, uint32_t coreNum, uint16_t &syncgmmIdx,
                         uint32_t &syncGroupIdx)
     {
         using OffArch = Arch::Ascend950;
-        // The mad_mx payload decode format tracks the TU element type:
-        // GetL0Element<OffElem, true> routes fp8_e4m3fn_t/fp8_e5m2_t to
-        // mx_fp8_e4m3/e5m2_t, which selects the hardware decode. Hardcoding
-        // e4m3 made the e5m2 TU decode e5m2-encoded A/B bytes as e4m3 -
-        // near-zero garbage gmC with fully live inputs (python quantizes both
-        // the moe A and the w1/w2 B payloads by the TU's fmt).
+        // Decode tracks the TU element type: GetL0Element maps e4m3/e5m2 to matching mx_fp8 types; never hardcode.
         using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
         using OffC = half;  // gmC region is fp16: the AIV epilogues decode it via the kernel-level CType
@@ -635,17 +571,11 @@ private:
         const uint32_t nTotal = params.problemShape.n();
         const uint32_t kTotal = params.problemShape.k();
         const uint32_t kb = (kTotal + 31) / 32;
-        // Scale row strides, grouped per zbal_dfc_layout.h: 4-bit weights keep a 32B-padded row, 8-bit
-        // scales pack 2 per group and 4-bit scales 8 per group.
+        // Scale strides per zbal_dfc_layout.h: 4-bit rows pad to 32B; 8-bit scales pack 2/group, 4-bit 8/group.
         const uint32_t kbRow = static_cast<uint32_t>(Align32(kb));
         const uint32_t kbPairRow = static_cast<uint32_t>(Align2(kb));
         const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
-        // Hand-rolled equivalents of MakeMxScaleLayout (its 3510 section is
-        // unreachable here: tla/layout.hpp latched its include guard while
-        // CATLASS_ARCH was still the native 2201). Formulas copied verbatim
-        // from the official RowMajor-!isB / ColumnMajor-isB branches:
-        //   A: shape (rows, (2, kb/2)), stride (RoundUp(kb,2), (1, 2))
-        //   B: shape ((2, kb/2), cols), stride ((1, 2), RoundUp(kb,2))
+        // MakeMxScaleLayout equivalent: A stride rows RoundUp(kb,2), pairs (1,2); B is the ColumnMajor twin over cols.
         auto layoutScaleA = tla::MakeLayout(
             tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
             tla::MakeStride(kIsW4A8 ? kbRow : kbPairRow, tla::MakeStride(Int<1>{}, Int<2>{})),
@@ -660,9 +590,7 @@ private:
         using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
-        // Tile shapes are compile-time choices, so prove they fit the on-chip buffers before the block is built.
-        // Limits come from OffArch (950: L0C 256K), the arch the block is instantiated on; the kernel-level
-        // ArchTag stays AtlasA2 (L0C 128K) for the legacy paths and would false-fail the 256x256 fp32 tile.
+        // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
         static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC L0C tile exceeds L0C");
         static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC L1 usage exceeds L1");
         static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE, "DFC L0A tile exceeds L0A");
@@ -727,9 +655,7 @@ private:
                                       static_cast<int64_t>(preCurrentmSum) * kbRow);
             AscendC::GlobalTensor<OffC> ogmC;
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC) + gmGroupOffsetC);
-            // Dense-K row stride mirrors the pull's dense gmA write (K is
-            // 512-divisible in the supported shapes; the pull already relies
-            // on that for its per-row copies).
+            // Dense-K row stride mirrors the pull's dense gmA write; K is 512-divisible in supported shapes.
             auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal),
                                         tla::MakeStride(kTotal, Int<1>{}));
             auto layScaleA = tla::MakeLayout(
@@ -741,12 +667,7 @@ private:
             auto tScaleA = tla::MakeTensor(ogmScaleA, layScaleA, Arch::PositionGM{});
             auto tC = tla::MakeTensor(ogmC, layC, Arch::PositionGM{});
 
-            // M/N tile scheduling: large token counts drive currentM far past
-            // the L1 tile M (e.g. t=4096/k8 uniform -> ~512 rows/expert), and
-            // the official block only takes one L1 tile per call - hand it the
-            // same BlockScheduler partitioning Gmm2OfficialMx/legacy use. The
-            // old N-only split handed currentM rows in one GetTile and faulted
-            // with device error 507015/507035 above the single-tile range.
+            // Official block takes one tile per call: partition currentM with the same BlockScheduler as GMM2/legacy.
             blockScheduler1.Update(GemmCoord{currentM, nTotal, kTotal},
                                    MakeCoord(L1TileShape::M, L1TileShape::N));
             uint32_t coreLoops = blockScheduler1.GetCoreLoops();
@@ -784,22 +705,12 @@ private:
         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
     }
 
-    // Official-path GEMM2: same components as Gmm1OfficialMx. A rows are the
-    // SwiGLU requantized fp8 payload in gmPermutedToken (512B-aligned row
-    // stride via a strided RowMajor layout) with gmXScale2 e8m0 rows
-    // (32B-aligned stride); B is the per-expert ND [n2, k2] w2 slab with its
-    // [n2, kbRow] scale. The C2V handshake replicates the legacy int8
-    // schedule exactly: per group, each core that owns L1 tiles fires the
-    // BlockMmad2::Finalize catch-up set (flag base 0, ids g/15) from its last
-    // tile — Combine2WaitGroup consumes one round per group off the same
-    // BlockScheduler partitioning.
+    // Official GEMM2: SwiGLU fp8 rows in gmPermutedToken (512B stride) + e8m0 scales; one catch-up round per group.
     CATLASS_DEVICE
     void Gmm2OfficialMx(Params const &params)
     {
         using OffArch = Arch::Ascend950;
-        // Same TU-tracking element as Gmm1OfficialMx: the SwiGLU requant
-        // encodes gmPermutedToken by the TU's fmt, so the e5m2 TU must decode
-        // it as e5m2 here too (w2 B payloads likewise).
+        // Same TU-tracking element as GMM1: SwiGLU requant encodes gmPermutedToken by the TU fmt, so e5m2 stays e5m2.
         using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
         using OffC = half;  // same fp16 gmC2 contract: the combine epilogue reads gmC2 via the fp16 CType
@@ -844,9 +755,7 @@ private:
         using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
-        // Tile shapes are compile-time choices, so prove they fit the on-chip buffers before the block is built.
-        // Limits come from OffArch (950: L0C 256K), the arch the block is instantiated on; the kernel-level
-        // ArchTag stays AtlasA2 (L0C 128K) for the legacy paths and would false-fail the 256x256 fp32 tile.
+        // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
         static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC L0C tile exceeds L0C");
         static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC L1 usage exceeds L1");
         static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE, "DFC L0A tile exceeds L0A");
@@ -869,10 +778,7 @@ private:
         }
         BlockScheduler blockScheduler;
         uint32_t startCoreIdx = 0;
-        // Legacy BlockMmad2::Finalize catch-up counter (flag base 0).  Combine
-        // waits one round per group on ids g/15; the participation rule is
-        // "core owns >=1 L1 tile and this is its last tile", which matches
-        // CombineV2's identical BlockScheduler partitioning.
+        // Catch-up counter (flag base 0): one round per group on id g/15; only cores owning >=1 L1 tile set.
         int32_t syncGroupIdx2 = 0;
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
@@ -915,12 +821,7 @@ private:
             }
             AscendC::GlobalTensor<OffC> ogmC;
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC2) + gmGroupOffsetC);
-            // C must land in GM, not linger in this AIC's L2: the combine
-            // reader is an AIV of a DIFFERENT block (cross-block reads go
-            // through GM only), and the catch-up flag can arrive before an
-            // L2-resident write reaches the coherence point - combine then
-            // reads zero rows and the token silently loses this expert's
-            // contribution.
+            // C must reach GM: another block's AIV reads it, and the catch-up flag can outrun an L2-resident write.
             ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal),
                                         tla::MakeStride(permStride, Int<1>{}));
@@ -950,15 +851,7 @@ private:
                     offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
                 }
             }
-            // Catch-up release must be round-ordered: one flag id carries
-            // CROSS_CORE_FLAG_MAX_SET_COUNT rounds, so a fast core's set for a
-            // LATER round can satisfy Combine2WaitGroup's wait for round g and
-            // release combine before a straggler core's group-g fixpipe lands
-            // (combine then reads zero C2 rows - the tail-group single-expert
-            // contribution loss).  Retiring this core's FIX pipe and rendezvousing
-            // all AIC cores per group restores strict round order: every set for
-            // g is issued before any core starts group g+1's tiles.  The group
-            // loop runs on every AIC core, so the SyncAll cannot deadlock.
+            // Catch-up round order: retire FIX and SyncAll all AICs per group so every g set precedes any g+1 set.
             AscendC::PipeBarrier<PIPE_FIX>();
             AscendC::SyncAll<true>();
             if (participated) {
@@ -997,10 +890,7 @@ private:
     void GMM1(Params const &params)
     {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-        // Official 3510 components (fp8 TU: the whole MX chain; int8 TU: the
-        // per-channel-fixpipe-dequant block); the legacy BlockMmad is not
-        // compiled under this arch (its tile-copy stage lives in 2201-guarded
-        // sections).
+        // 3510 components (fp8: MX chain; int8: per-channel dequant); legacy BlockMmad is 2201-only, not compiled here.
         {
             uint16_t syncgmmIdx = 0;
             uint32_t syncGroupIdx = 0;
@@ -1024,8 +914,7 @@ private:
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
         uint16_t syncgmmIdx = 0;
-        // warm L2 with the leading groups' B1 weights.
-        // Only for the shared-weight layout(listLen == 1) without expert balance;
+        // Warm L2 with the leading groups' B1 weights; shared weights (listLen == 1) and no expert balance only.
         const bool b1PrefetchOn = (params.listLen == 1) && !BalanceEnabled(params);
         if constexpr (DFC_B_PREFETCH_GROUP_CNT > 0) {
             if (b1PrefetchOn) {
@@ -1075,11 +964,7 @@ private:
                     gmB1.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 }
                 if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
-                    // AIV dispatch MTE3 rewrites gmA right before GEMM1 stages it;
-                    // without this the AIC MTE1 read can hit a stale L2 line (e.g.
-                    // the zeroed line left by workspace init) and compute zeros for
-                    // the first staged rows. The A-scale tensor gets the same hint
-                    // at its per-mBase construction site.
+                    // AIV dispatch rewrites gmA just before GEMM1 stages it; bypass L2 to avoid a stale line.
                     gmA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 }
             }
@@ -1092,10 +977,7 @@ private:
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
             // Determine the starting loopIdx of the current core under the current groupIdx
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-            // Block-loop stride: fp8 caps the per-group concurrency (8-way
-            // concurrent MX scale staging produced garbage scales / inf rows).
-            // Participating cores stride over ALL blocks so none are dropped;
-            // cores beyond the cap simply skip the group.
+            // fp8 caps per-group concurrency at 4; extra cores skip, participating ones stride all blocks so none drop.
             uint32_t loopStride = coreNum;
             if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
                 uint32_t nActive = 4;
@@ -1125,11 +1007,7 @@ private:
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
-                        // MX fp8: A scale rows mirror gmA rows (gmXScale8, row stride
-                        // Align32(Ceil(K/32))); B scale = w1 e8m0 scale packed k-tile
-                        // outer per expert ([kTile][nGroup][pair][16n][2], one k-tile
-                        // step spans every n-group of the full N — see the BlockMmad
-                        // mxScaleBKTilteStride comment).
+                        // MX fp8: A scales mirror gmA rows (gmXScale8); B scales are w1 e8m0 packed k-tile outer.
                         AscendC::GlobalTensor<uint8_t> gmMxScaleA;
                         AscendC::GlobalTensor<uint8_t> gmMxScaleB;
                         uint32_t bScaleKTilteStride = 0;
@@ -1142,11 +1020,7 @@ private:
                             gmMxScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(workspaceInfo.ptrMoeXScale8) +
                                                        rowAbs * scaleRowBytes);
                             gmMxScaleA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                            // B scale GM per expert is the official
-                            // ColumnMajor-isB layout, physically [N, kbRow]
-                            // row-major (kb padded to the tile capacity): the
-                            // n-tile offsets whole rows, a k-tile steps tileKb
-                            // bytes inside each row.
+                            // B scale per expert is [N,kbRow] row-major; k-tiles step tileKb bytes inside each row.
                             uint32_t kTilesTotal =
                                 (params.problemShape.k() + BlockMmad::L1TileShape::K - 1) / BlockMmad::L1TileShape::K;
                             uint32_t tileKb = BlockMmad::L1TileShape::K / 32;
@@ -1212,26 +1086,21 @@ private:
     void GMM2(Params const &params)
     {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-        // Official 3510 components (fp8 TU: Gmm2OfficialMx; int8 TU:
-        // Gmm2OfficialInt8); the legacy BlockMmad2 below is not compiled
-        // under this arch.
+        // 3510: fp8 uses Gmm2OfficialMx, int8 Gmm2OfficialInt8; legacy BlockMmad2 is not compiled under this arch.
         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
             Gmm2OfficialMx(params);
         } else {
             OfficialLegs::Gmm2OfficialInt8(*this, params);
         }
 #else
-        // Total span was opened in operator()<AIC> before the entry V2C wait;
-        // inside, work is recorded per expert group (GMM2_GRP spans).
+        // Total span is opened in operator()<AIC> before the V2C wait; work here is recorded per expert group.
         BlockScheduler blockScheduler;
         BlockMmad2 blockMmad(resource);
 
         uint32_t n2 = params.problemShape.k();
         uint32_t k2 = params.problemShape.n() / 2;
 
-        // MX fp8: the SwiGLU requant emits fp8 payload rows (gmPermutedToken) +
-        // per-32-block e8m0 rows (gmXScale2); B = w2 fp8 zN + e8m0 scale packed
-        // k-tile outer per expert (same packing as the GEMM1 w1 scale).
+        // MX fp8: SwiGLU emits fp8 rows + per-32 e8m0 rows; B = w2 fp8 zN with e8m0 scales packed like w1.
         constexpr bool kGmm2Mx = Gemm::Tile::IsMxFp8Payload<typename BlockMmad2::ElementA>::value;
 
         int64_t gmGroupOffsetA = 0;
@@ -1239,8 +1108,7 @@ private:
 
         uint32_t startCoreIdx = 0;
 
-        // Catch-up rounds are emitted group-synchronously at the bottom of the
-        // group loop, mirroring the 3510 official path's round cursor.
+        // Catch-up rounds are emitted per group at the loop bottom, mirroring the 3510 path's round cursor.
         int32_t syncGroupIdx2 = 0;
 
         // any tile owned since the last release
@@ -1265,9 +1133,7 @@ private:
             } else if (preCurrentmSum + currentM > params.maxOutputSize) {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
-            // Per-group GMM2 span: this core's whole handling of the expert, with
-            // the granularity-split SwiGLU wait nested (compute = GRP minus WAIT).
-            // int8 TUs keep the int8 BlockMmad2; fp8 TUs swap it for the MX variant.
+            // Per-group GMM2 span covers the whole expert; int8 keeps BlockMmad2, fp8 swaps in the MX variant.
             AscendC::GlobalTensor<typename BlockMmad2::ElementB> gmB2;
             AscendC::GlobalTensor<ElementScale> gmS2;
             const uint32_t eidG2 = PlanExpert(params, groupIdx);
@@ -1322,9 +1188,7 @@ private:
                         uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
                         LayoutA layoutAChunk = params.layoutA2.GetTileLayout(MakeCoord(mRows, inGroupProblemShape.k()));
                         LayoutC layoutCChunk = LayoutC(mRows, inGroupProblemShape.n());
-                        // MX fp8 GMM2: A scale rows mirror the permuted-token rows
-                        // (gmXScale2, row stride Align32(Ceil(k2/32))); B scale = w2 e8m0
-                        // packed k-tile outer per expert (GEMM1 w1 packing, k2 as K / n2 as N).
+                        // MX fp8 GMM2: A scales follow token rows (gmXScale2); B scales are w2 e8m0 k-tile outer.
                         AscendC::GlobalTensor<uint8_t> gmMxScaleA2;
                         AscendC::GlobalTensor<uint8_t> gmMxScaleB2;
                         uint32_t bScaleKTilteStride2 = 0;
@@ -1369,8 +1233,7 @@ private:
                 }
             }
 
-            // Single-M-tile (decode) groups pay one SyncAll per expert for no
-            // pipelining gain; release them once per 0x2 flag-id segment instead.
+            // Decode groups gain nothing from per-expert SyncAll, so release once per 0x2 flag-id segment instead.
             segParticipated = segParticipated || (startLoopIdx < coreLoops);
             const bool segmentEnd = ((groupIdx + 1) % CROSS_CORE_FLAG_MAX_SET_COUNT) == 0 || (groupIdx + 1 == groupsG2);
             const bool releaseNow = currentM > L1TileShape::M || segmentEnd;
@@ -1413,8 +1276,7 @@ private:
         AscendC::DataCopy(flagGlobalBase, tmpBuffer1, (params.EP + 1) * FLAGSTRIDE);
     }
 
-    // Cross-rank sync: read the GVA slots pushed by each rank's PublishMetaSlice
-    // and pull each source's own counts row
+    // Cross-rank sync: read the GVA slots pushed by each rank's PublishMetaSlice and pull each source's own counts row
     CATLASS_DEVICE
     void CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(Params const &params)
     {
@@ -1432,8 +1294,7 @@ private:
 
         for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
             if (dstEpIdx != params.rank) {
-                // P0-1: VECIN poll of the full GVA slot — bypasses L2, no DCCI.
-                // The slot carries five GVAs + the flag word (64B).
+                // VECIN poll of the full 64B GVA slot (five GVAs + flag word); bypasses L2, no DCCI.
                 constexpr uint32_t kUbTop = 192 * 1024;
                 constexpr uint32_t vBuf = kUbTop - 64;  // 64B VECIN buffer at top
                 GM_ADDR slotBase = GetZbalStateAddr(&epZbalContext_, params.rank,
@@ -1492,9 +1353,7 @@ private:
                     }
                     SPIN_WAIT_CYCLES();
                 }
-                // The workspace write below is an MTE3 read of the MTE2-written
-                // buffer; without this fence the copy can race ahead and emit the
-                // stale buffer contents instead.
+                // MTE2->MTE3 fence: else the workspace write can race ahead and emit the stale MTE2 buffer.
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
             }
@@ -1521,9 +1380,7 @@ private:
 
         AscendC::SyncAll<true>();
 
-        // Batch read all EP GVA slots from own state window in one MTE2 burst.
-        // All slots are contiguous (EP * metaSlotSize_ bytes); one DCCI pass
-        // + one DataCopy replaces N per-slot reads from the stride + fill loops.
+        // Batch-read all EP contiguous GVA slots in one MTE2 burst: one DCCI pass plus one DataCopy.
         {
             uint32_t totalSlotsBytes = params.EP * metaSlotSize_;
             uint32_t totalSlotsDwords = totalSlotsBytes / sizeof(int32_t);
@@ -1563,11 +1420,7 @@ private:
         }
     }
 
-    // Reader half of the counts-done handshake: counts publishing has no
-    // cross-rank ordering against the aggregation, nor intra-rank core
-    // ordering (the own row comes from another AIV core), so wait for the
-    // source's done flag before reading its counts row. VECIN poll, not
-    // dcci+scalar: only this pattern is proven observable here.
+    // Counts-done reader: wait on the source's done flag before its counts row; VECIN poll is the only proven pattern.
     CATLASS_DEVICE
     void WaitCountsDone(const Params &params, int32_t srcRank)
     {
@@ -1590,17 +1443,12 @@ private:
         } while (true);
     }
 
-    // Publisher half of the counts-done handshake: flag via 32B DataCopy (the
-    // write path the reader's VECIN poll is proven to observe) only after the
-    // counts copies are drained - MTE3 issue order does not imply the data
-    // reached the coherence point. One 32B slot per source: a whole-block
-    // DataCopy over 4B-packed flags would clear the next sources'.
+    // Counts-done publisher: one 32B DataCopy per source after counts drain; MTE3 order is not visibility.
     CATLASS_DEVICE
     void PublishCountsDone(const Params &params, uint32_t startRank, uint32_t endRank)
     {
         constexpr uint32_t kSlotDwords = DFC_STATE_CNT_DONE_STRIDE / sizeof(int32_t);
-        // MTE3_S, not MTE3_V: this runs on the scalar pipe, which never
-        // observes a vector wait, so the done flag would race the counts.
+        // MTE3_S, not MTE3_V: the scalar pipe never observes a vector wait, so the done flag would race the counts.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
         constexpr uint32_t kDoneUbOff = 192 * 1024 - 2 * 32;
@@ -1856,8 +1704,7 @@ private:
         return BalanceSlabIdx(eid, slot, static_cast<uint32_t>(params.expertPerRank));
     }
 
-    // B-operand tensor base for expert eid: local slab for home experts, or the
-    // local prefetch slot region for slotted foreign entries, which: 0=w1 1=scale1 2=w2 3=scale2.
+    // B-operand base: local slab home, prefetch slot foreign; which selects 0=w1 1=scale1 2=w2 3=scale2.
     CATLASS_DEVICE uint64_t PlanWeightBase(Params const &params, int32_t slot, uint32_t which) const
     {
         if (slot >= 0) {
@@ -1872,8 +1719,7 @@ private:
         return mine[which];
     }
 
-    // Per-expert slab byte stride per weight kind {w1, scale1, w2, scale2},
-    // mirroring the GMM B-operand addressing of the active flavor.
+    // Per-expert slab byte strides {w1, scale1, w2, scale2}, mirroring the active flavor's GMM B-operand addressing.
     CATLASS_DEVICE void BalanceSlotStrides(Params const &params, int64_t (&per)[4]) const
     {
         const int64_t kBytes = params.problemShape.k();
@@ -1889,8 +1735,7 @@ private:
         }
     }
 
-    // Prefetch one slotted foreign entry's four weight slabs from its home rank's
-    // GVA into the local slot region, strided across the AIV cores. 
+    // Prefetch slotted foreign weights from their home rank's GVA into the local slot, strided across AIV cores.
     CATLASS_DEVICE void BalanceLoadSlotForEntry(Params const &params, __gm__ int32_t *ent, uint32_t listIdx)
     {
         const int32_t slot = ent[listIdx * 4 + 3];
@@ -1905,8 +1750,7 @@ private:
             uint64_t homeGva[4] = {remoteW1Gva_[home], remoteS1Gva_[home], remoteW2Gva_[home], remoteS2Gva_[home]};
             GM_ADDR slotBase[4] = {workspaceInfo.ptrSlotW1, workspaceInfo.ptrSlotS1, workspaceInfo.ptrSlotW2,
                                    workspaceInfo.ptrSlotS2};
-            // Plain cached MTE3 store: the group rendezvous orders the write-back
-            // ahead of the AIC's L2-bypassing slot reads.
+            // Cached MTE3 store is safe: the group rendezvous orders write-back ahead of L2-bypassing slot reads.
             for (uint32_t kind = 0; kind < 4; kind++) {
                 const int64_t bytes = per[kind];
                 const int64_t seg = (bytes + coreNum - 1) / coreNum;
@@ -2082,8 +1926,7 @@ private:
     void CountSourcePreamble(Params const &params)
     {
         const uint32_t selfRank = epZbalContext_.myRankId;
-        // Core 0: flip PubFlag.  Core 1: zero token counts. No SyncAll here
-        // most cores don't need crossRankFlagValue_ until PublishMetaSlice (after moe).
+        // Core 0 flips PubFlag; core 1 zeroes counts. No SyncAll: most cores need crossRankFlagValue_ only later.
         if (coreIdx == 0) {
             GM_ADDR pubFlagAddr = GetZbalStateAddr(&epZbalContext_, selfRank, DFC_STATE_PUB_FLAG_OFFSET);
             __gm__ uint32_t *pf = reinterpret_cast<__gm__ uint32_t *>(pubFlagAddr);
@@ -2125,51 +1968,27 @@ private:
         }
     }
 
-    // Prefill AcquireTokenCounts: settle the cross-rank discovery
-    // after the dispatch stage — SyncAll, read the pub flag, publish the local
-    // moe workspace GVA, aggregate all ranks' counts, then derive the remote
-    // combine GVAs. Also fixes the earliest point AIC work may start.
-    // Decode (P1) replaces this with a fixed-slot count table read; the
-    // remoteMoeGva_ derivation below is the cross-rank assumption that must
-    // not leak into the decode path.
+    // Prefill AcquireTokenCounts: SyncAll, read pub flag, publish moe GVA, aggregate counts, derive combine GVAs.
     CATLASS_DEVICE
     void AcquireTokenCounts(Params const &params)
     {
-        // MTE3 is already drained by moe's TPipe::Destroy().  SyncAll
-        // alone is sufficient — shmem version only uses SyncAll here.
+        // MTE3 is already drained by moe's TPipe::Destroy(); SyncAll alone suffices, as in the shmem version.
         AscendC::SyncAll<true>();
 
-        // Read crossRankFlagValue_ here instead of before moe — most cores
-        // don't need it until PublishMetaSlice.  moe's SyncAll guarantees
-        // core 0's flag write is globally visible by this point.
+        // Read crossRankFlagValue_ here; moe's SyncAll already makes core 0's flag write globally visible.
         {
             __gm__ uint32_t *pf = reinterpret_cast<__gm__ uint32_t *>(
                 GetZbalStateAddr(&epZbalContext_, epZbalContext_.myRankId, DFC_STATE_PUB_FLAG_OFFSET));
             crossRankFlagValue_ = ZbalStateFlagGet(pf);
         }
 
-        // Publish local moe workspace GVA to all ranks' state windows.
-        // GVA+flag written atomically in one 32B DataCopy — HCCS delivers
-        // them together, guaranteeing remote CrossRankSync never sees the
-        // flag before the GVA.
+        // Publish local moe GVA: one 32B DataCopy carries GVA+flag, so remote CrossRankSync never sees the flag first.
         PublishMetaSlice(params);
 
-        // Read all ranks' metadata from own state window (published by remote ranks).
-        // No SyncAll here: per-rank flag spin-wait in CrossRankSync handles
-        // cross-NPU ordering; PipeBarrier at end of PublishMetaSlice ensures
-        // local MTE3 writes are dispatched.  Removing saves ~1-2us.
+        // Read all ranks' metadata from own state window; no SyncAll, CrossRankSync's per-rank flag spin orders it.
         CrossRankSyncAndlocalTokenPerExpertAllGatherAndGetSumPreRankV2(params);
 
-        // Compute remote combine workspace GVAs from cached moe GVAs.
-        // remoteMoeGva_[] is fully populated for all ranks by CrossRankSync
-        // (see the GVA fill loop near its SyncAll).  No need to re-read
-        // state-window slots.
-        // ptrCombineOutput = ptrMoeExpandedX + aligned(moeExpandedX) + aligned(moeXScale8)
-        //                    + aligned(moePerTokenScale)
-        // Fourth copy of the coc layout (host Calc / adaptor Compute / device
-        // WorkspaceInfo): remote GVAs cannot come from WorkspaceInfo, so the
-        // offset is derived from the published moe GVA. All copies must stay in
-        // lockstep.
+        // Combine GVA = cached moe GVA + aligned offsets; this fourth coc-layout copy must stay in lockstep.
         {
             uint64_t alignedMoe = Align512(static_cast<uint64_t>(params.maxOutputSize) *
                                            (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512));
@@ -2189,23 +2008,13 @@ private:
     {
         initZbalContext(params.epMetaGM, params);
 
-        // Scenario seams (plan §4.3): count-source preamble, dispatch stage,
-        // count acquisition. The implementations are the prefill protocol;
-        // decode fixed-slot variants arrive with P1.
+        // Scenario seams: count-source preamble, dispatch stage, count acquisition; these are the prefill protocol.
         CountSourcePreamble(params);
 
-        // WAW barrier: core 1 zeroes the exchange-window counts while the MOE
-        // stage writes them (AtomicAdd or overwrite) with no ordering between
-        // the two. SyncAll<true> drains all pipes before the barrier, so the
-        // zeroes finish before any core enters the MOE stage.
+        // WAW barrier: core 1 zeroes counts while MOE writes them; SyncAll<true> drains all pipes first.
         AscendC::SyncAll<true>();
 
-        // MOE writes token counts directly to the zbal exchange window at
-        // offset 0 (equivalent to original HCCL shmem).  Each rank's MOE
-        // atomically adds to its own exchange window region.  CrossRankSync
-        // reads all ranks' counts via VECIN and aggregates them.
-        // Host places the MOE scratch region at a dedicated offset after the
-        // coc workspace so it does not overlap with ptrMoeExpandedX / ptrCombineOutput.
+        // MOE adds counts into each rank's exchange window; host puts MOE scratch after coc so regions never overlap.
         GM_ADDR localTokenPerExpert = GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_TOKEN_COUNTS_OFFSET);
         uint64_t moeWsOff = params.moeWorkspaceOffset;
 
@@ -2245,18 +2054,14 @@ private:
         }
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_CROSS_RANK_SYNC);
 
-        // Pull partition: lane c serves source c % EP at slice c / EP of pullQ
-        // lanes, so the per-row remote-read chain no longer serializes a whole
-        // segment on one lane.
+        // Pull partition: lane c serves source c % EP, slice c / EP of pullQ lanes, avoiding per-row serialization.
         const uint32_t R = static_cast<uint32_t>(params.EP);
         const uint32_t pullSrc = coreIdx % R;
         const uint32_t pullSlice = coreIdx / R;
         const uint32_t pullQ = ResolvePullSlices(params);
         const bool pullSliced = ScenarioPolicy::kMultiCorePull && coreNum >= R && pullQ > 1;
 
-        // Per-rank source-offset accumulator: each lane tracks the cumulative
-        // offset for the single rank it serves, avoiding UB preload and
-        // per-group GM table lookups.
+        // Per-rank source-offset accumulator: each lane tracks one rank's cumulative offset, avoiding GM table lookups.
         int32_t prevSum = 0;
         if (coreIdx < params.EP) {
             prevSum = eprCumsum(coreIdx * params.expertPerRank);
@@ -2312,8 +2117,7 @@ private:
                     }
                 } else {
                     for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
-                        // A lane serving several ranks (EP > coreNum) must restart the
-                        // source-row accumulator at each rank's first expert
+                        // A lane serving several ranks (EP > coreNum) restarts the row accumulator per rank.
                         prevSum = eprCumsum(dstEpIdx * params.expertPerRank);
 
                         const int32_t srcBaseRow = (dstEpIdx - 1) * params.expertPerRank + groupIdx;
@@ -2356,14 +2160,12 @@ private:
         }
 #endif
 
-        // Copy expert token counts to output (core 0 only).  Moved here from
-        // before CrossCoreSetFlag to avoid delaying AIC GMM1 start.
+        // Copy expert token counts to output on core 0 only, after the release so AIC GMM1 start is not delayed.
         {
             AscendC::GlobalTensor<int32_t> ExpertTokenNums;
             ExpertTokenNums.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrExpertTokenNums));
             if (coreIdx == 0) {
-                // Keep the late copy source: the table row this rank publishes
-                // as out[1] must come from GM after the MTE3 writes drained.
+                // Late copy source: the published out[1] row must come from GM after the MTE3 writes drained.
                 const uint32_t tail = (params.EP - 1) * params.expertPerRank;
                 CopyGMToGM(ExpertTokenNums, cumsumMM[tail], params.expertPerRank, params.ubMoveNum);
             }
@@ -2371,8 +2173,7 @@ private:
 
         uint32_t n2 = params.problemShape.k();
 
-        // MX fp8: the SwiGLU requant writes per-32-block e8m0 rows into gmXScale2
-        // (row stride Align32(Ceil(k2/32))) instead of the fp32 perTokenScale2.
+        // MX fp8: SwiGLU requant writes per-32 e8m0 rows to gmXScale2 instead of the fp32 perTokenScale2 row.
         constexpr bool kMxRequant = Gemm::Tile::IsMxFp8Payload<ElementD1>::value;
         uint32_t xScale2Row = 0;
         if constexpr (kMxRequant) {
@@ -2471,28 +2272,18 @@ private:
 
         CombineSetFlag();
 
-        // combineGVA_[] was already computed from remoteMoeGva_[] + fixed offset
-        // after CrossRankSync.  No publish/load round-trip needed.
+        // combineGVA_[] was already derived from remoteMoeGva_[] + fixed offset; no publish/load round-trip needed.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
         CombineV2(params, blockEpilogue2);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
 
-        // Drain every pipe, including the MTE3 queue that may still hold remote
+        // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE);
-        // combine GVA writes, before the done flag is published.  Finalize()
-        // only waits MTE3_V on the V pipe; SyncAll alone does not fence async
-        // MTE3 queues.  This only guarantees the flag copies are ISSUED after
-        // the combine copies kernel-wide; landing-order visibility is fenced
-        // by the per-(rank, subblock) MTE3 done flags below, because MTE3
-        // instruction completion does not imply the data reached the
-        // coherence point (bs mod 16 != 0 exposes this as garbage rows).
         AscendC::PipeBarrier<PIPE_ALL>();
-        // SyncAll: ensure all local cores/subblocks issued their combine
-        // writes before any subblock publishes its done flag.
+        // SyncAll: every local core/subblock must issue its combine writes before any subblock publishes done.
         AscendC::SyncAll<true>();
 
-        // let combine data reach the receiver before flag is published: one core
-        // per subblock reads one line back from every receiver. 
+        // Before publishing the flag, one core per subblock reads one line back from every receiver.
         if (get_block_idx() == 0) {
             constexpr uint32_t kProbeSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> probeUb(AscendC::TPosition::VECIN, kProbeSlot, 8);
@@ -2507,9 +2298,7 @@ private:
 
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;
 
-        // Writer (one core per subblock): Publish this subblock's combine-done
-        // flag into every rank's state window. One slot per (rank, subblock) is
-        // required: CombineV2 splits every m-tile across the two AIV subblocks.
+        // Writer (one core/subblock): publish done per (rank, subblock); CombineV2 splits m-tiles across AIV subblocks.
         if (get_block_idx() == 0) {
             constexpr uint32_t kFlagSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> flagUb = resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
@@ -2533,8 +2322,7 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         }
 
-        // Reader (subblock 1): Wait for all (source rank, source subblock)
-        // slots of the own state window, then unpermute the combine output.
+        // Reader (subblock 1): wait for all (source rank, source subblock) slots, then unpermute the combine output.
         if (get_subblockid() != 0) {
             WaitCombineDoneSlots(params, combineDoneFlagOffset, params.EP * 2);
             // Drain all pipes before reading combine data.
@@ -2551,8 +2339,7 @@ private:
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE);
     }
 
-    // Poll the own state window until every one of slotCount contiguous 32B
-    // slots (starting at baseOffset) carries this launch's flag value.
+    // Poll the own state window until all slotCount contiguous 32B slots at baseOffset carry this launch's flag.
     CATLASS_DEVICE
     void WaitCombineDoneSlots(Params const &params, uint64_t baseOffset, int32_t slotCount)
     {
@@ -2602,11 +2389,7 @@ private:
                 currentExpertM = params.maxOutputSize - preSrcExpertSum;
             }
             GemmCoord inGroupProblemShape{currentExpertM, n2, k2};  // M N K
-            // Both GMM2 paths partition with L1TileShape2, and the catch-up
-            // rounds consumed below are owned per AIC block off that same
-            // partition.  A producer on a coarser grid leaves blocks that own
-            // an AIV tile here without an AIC counterpart, so their round is
-            // never set (full-spin hang at M > 256).
+            // Match GMM2's L1TileShape2 grid; a coarser one leaves AIV tiles with no AIC setter, hanging their round.
             blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
             uint32_t startLoopIdx =
@@ -2707,8 +2490,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // tokenPerExpert must come before perTokenScale to match the host
-            // CalcDispatchFFNCombineWorkspaceSize layout (cumsumMM2→tokenPerExpert→perTokenScale1).
+            // tokenPerExpert must precede perTokenScale to match host CalcDispatchFFNCombineWorkspaceSize's layout.
             ptrTokenPerExpert = params.ptrWorkspace + workspaceOffset;
             {
                 uint32_t numPerCoreWs = static_cast<uint32_t>(Align128(params.EP * params.expertPerRank));
@@ -2749,11 +2531,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))] e8m0,
-            // written by the SwiGLU MX requant and read by the GMM2 MX Mmad (the fp8
-            // permuted-token rows carry payload only, no per-token fp32 scale).
-            // Must mirror host CalcDispatchFFNCombineWorkspaceSize (placed right after
-            // ptrPermutedToken). Unused by the int8 path.
+            // MXFP8 GMM2 e8m0 rows must mirror the host workspace calc right after ptrPermutedToken; unused by int8.
             ptrXScale2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(k2) + 31) / 32;
@@ -2764,20 +2542,14 @@ private:
             ptrEprCumsum = params.ptrWorkspace + workspaceOffset;
 
             {
-                // Must mirror the host CalcDispatchFFNCombineWorkspaceSize slot:
-                // EP rows of expertPerRank prefix sums.  FLAGSTRIDE-sized reserve
-                // spills the tail rows into softFlag/moeExpandedX row 0.
+                // Must mirror host CalcDispatchFFNCombineWorkspaceSize: EP rows of expertPerRank prefix sums.
                 int64_t sz = static_cast<int64_t>(params.EP) * params.expertPerRank *
                              static_cast<int32_t>(sizeof(int32_t));
                 int64_t aligned = DfcAlign512(sz);
                 workspaceOffset += aligned;
             }
 
-            // softFlagBase: buffer between eprCumsum and ptrMoeExpandedX.
-            // Must match host CalcDispatchFFNCombineWorkspaceSize layout,
-            // otherwise remote GVA derivation and any GMM push-sync logic will
-            // use incorrect offsets.  softFlagBase is placed contiguously after
-            // the eprCumsum aligned region.
+            // softFlagBase after eprCumsum must match the host workspace layout, else remote GVA offsets break.
             ptrSoftFlagBase = reinterpret_cast<__gm__ float *>(params.ptrWorkspace + workspaceOffset);
             {
                 int64_t sz = static_cast<int64_t>(params.EP + 1) * sizeof(int32_t) * FLAGSTRIDE;
@@ -2785,10 +2557,7 @@ private:
                 workspaceOffset += aligned;
             }
 
-            // Moe local workspace: quantized tokens + per-token quant scales.
-            // Rows = max(maxOutputSize, M*topK) - the gather writes every M*topK
-            // pair at its global sorted slot (mirror of
-            // CalcDispatchFFNCombineWorkspaceSize).
+            // Moe workspace rows = max(maxOutputSize, M*topK); gather writes each pair at its global sorted slot.
             int64_t moeSrcRows = static_cast<int64_t>(params.problemShape.m()) * params.topK;
             if (moeSrcRows < static_cast<int64_t>(params.maxOutputSize)) {
                 moeSrcRows = static_cast<int64_t>(params.maxOutputSize);
@@ -2799,9 +2568,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // MXFP8 block-scale pull buffer: [moeSrcRows, Align32(Ceil(K/32))] int8 rows.
-            // Layout must match host CalcDispatchFFNCombineWorkspaceSize (after moeExpandedX,
-            // before moePerTokenScaleW). Unused by the int8 path.
+            // MXFP8 block-scale pull buffer [moeSrcRows, Align32(Ceil(K/32))]; must follow host layout.
             ptrMoeXScale8 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
@@ -2823,8 +2590,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // Prefill expert-balance plan tables: listCap = epr + S, slotCnt = S.
-            // Must mirror the host Calc / adaptor Compute workspace walks.
+            // Plan tables use listCap = epr + S, slotCnt = S; the walk must mirror host Calc/adaptor Compute.
             const uint32_t slots = BalanceSlotCnt(static_cast<uint32_t>(params.EP),
                                                   static_cast<uint32_t>(params.expertPerRank));
             uint32_t listCap = static_cast<uint32_t>(params.expertPerRank) + slots;
@@ -2885,8 +2651,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // GM planner scratch (cnt/srcPrefix rows + alloc + allocMe): the
-            // plan's O(R*E) arrays always live here, rows/blocks padded to 32B;
+            // GM planner scratch (cnt/srcPrefix, alloc, allocMe) holds the O(R*E) arrays, padded to 32B.
             {
                 const int64_t epr = params.expertPerRank;
                 const int64_t ep = static_cast<int64_t>(params.EP);
@@ -2928,9 +2693,7 @@ private:
         }
     };
 
-    // Initialize the zbal communication context from the EP group metadata.
-    // Must only be called on AIV cores — the zbal metadata at epMetaGM is
-    // mapped for AIV cores and may cause MTE OOB faults on AIC cores.
+    // Init zbal context from EP group metadata; call only on AIV cores, since epMetaGM may MTE-OOB on AIC cores.
     CATLASS_DEVICE void initZbalContext(GM_ADDR epMetaGM, const Params &params)
     {
         auto epComm = reinterpret_cast<__gm__ CommGroupInfo *>(epMetaGM);
@@ -2941,14 +2704,12 @@ private:
         epZbalContext_.localDeviceMemSize = epComm->localDeviceMemSize;
 
         uint64_t totalMetaSize = epComm->sizeForExchangeAddress;
-        // Follow fused_deep_moe EXEC_FLAG_DEEP_FUSE: no data window, entire exchange
-        // space is state window (used only for metadata exchange).
+        // Follow fused_deep_moe EXEC_FLAG_DEEP_FUSE: no data window; the whole exchange space is the state window.
         epZbalContext_.dataWindowSize = 0;
         epZbalContext_.stateWindowBase = epZbalContext_.dataWindowBase;
         epZbalContext_.stateWindowSize = totalMetaSize;
 
-        // Pre-compute adjusted bases so GetZbalDataAddr/GetZbalStateAddr
-        // skip the redundant peerGroupRank2WorldRank[curPe] GM read.
+        // Pre-compute adjusted bases so address helpers skip the peerGroupRank2WorldRank[curPe] GM read.
         ZbalContextCommitAddrs(&epZbalContext_);
 
         // Set up peermem layout now that we know the window size.

@@ -9,7 +9,6 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-/* Adapted from sgl-kernel-npu/csrc/deepep/ops/op_kernel/dispatch_ffn_combine_tiling.h */
 
 #ifndef ZBAL_KERNEL_DISPATCH_FFN_COMBINE_TILING_H
 #define ZBAL_KERNEL_DISPATCH_FFN_COMBINE_TILING_H
@@ -29,7 +28,6 @@ struct DispatchFFNCombineInfo {
     uint32_t isTransposeB;
     uint32_t isWeightNz;
     uint32_t aivNum;
-    uint32_t totalUbSize;
     uint32_t topK;
     uint32_t worldSize;
     uint32_t epRankId;

@@ -4,15 +4,7 @@
 #include "catlass/gemm/tile/copy_l0c_to_gm.hpp"
 
 namespace Catlass::Gemm::Tile {
-// Per-channel dequant copy for the dispatch_ffn_combine fixpipe path.
-// Deliberately an OWN class, not a CopyL0CToGm partial specialization: catlass v1.6.3 ships a
-// native specialization with the same pattern, and its scale supply
-// (SetFixPipeConfig + 3-arg Fixpipe) produced a numeric regression in this pipeline
-// (A5 int8 precision run: ~76% rows bad, p95 row rel ~0.34, L1 norm ~0.5% off, counts clean).
-// This class keeps the previously validated 4-arg Fixpipe-with-cbufWorkspace path so the int8
-// output stays bit-identical to the pre-catlass-upgrade baseline. The QuantMode table value
-// (VDEQF16 for int32->half PER_CHANNEL) is identical in both catlass pins, so only the scale
-// mechanism differs.
+// Own class: catlass's SetFixPipeConfig path regressed, so keep the 4-arg cbufWorkspace form (bit-identical int8).
 template <class ElementAccumulator_, class ElementDst_, bool ReluEnable_ = false>
 struct CopyL0CToGmFixpipeQuant {
     using ArchTag = Catlass::Arch::AtlasA2;

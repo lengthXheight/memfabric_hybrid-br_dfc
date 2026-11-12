@@ -162,10 +162,7 @@ __aicore__ inline void moe_init_routing_quant_v2(GM_ADDR x, GM_ADDR expertIdx, G
     }
 #ifdef __DAV_C310__
     else if (tilingKey == 13000 || tilingKey == 13010 || tilingKey == 14000 || tilingKey == 14010) {
-        // MX fp8 gather quant (e4m3/e5m2, non-full-load): the multi-core sort +
-        // srcToDst stages above produced the GM expandedRowIdx; this stage gathers
-        // x rows and MX-quantizes them into the same [payload|e8m0@256B] cols+512
-        // layout the full-load MX TU writes, lifting the M*topK full-load cap.
+// MX fp8 gather quant: gather x rows for expandedRowIdx, MX-quantize into the [payload|e8m0] cols+512 layout.
         TPipe gatherPipe;
         if (tilingKey == 13000 || tilingKey == 13010) {
             MoeV2GatherMxQuant<DTYPE_X, fp8_e4m3fn_t> gatherMxQuantOp;

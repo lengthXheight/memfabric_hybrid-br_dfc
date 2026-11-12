@@ -146,11 +146,7 @@ __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
                                 this->tokens_core_length * this->hidden_size);
 
     this->pipe.InitBuffer(tokens_inque, tiling_data->buffer_num, hidden_splited_length_align512 * sizeof(T1));
-    // Queue capacity must cover the largest split chunk this block reads.
-    // tokens_splited_length is 0 when outTokens < coreNum (remainder blocks
-    // then process their extra token through a 0-length split), so sizing by
-    // block_splited_length would create 0-byte queues; block_length (the
-    // block's actual token count after the remainder +1) always covers it.
+    // Size by block_length: tokens_splited_length is 0 when outTokens < coreNum and would create 0-byte queues.
     this->pipe.InitBuffer(indices_inque, 1, block_length * (sizeof(T2)));
     this->pipe.InitBuffer(outque, 1, hidden_splited_length_align512 * sizeof(T1));
 

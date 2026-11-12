@@ -19,9 +19,7 @@
 
 namespace ZbalCam {
 
-// Prefill dispatch stage: the multi-core moe pipeline (mrgsort one/multi-core
-// variants chosen by tilingKey). Counts go to the zbal exchange window for
-// cross-rank aggregation.
+// Prefill dispatch stage: the multi-core moe pipeline (mrgsort variant by tilingKey); counts go to the exchange window.
 struct PrefillDispatchStage {
     template <class ElementD2, class ParamsT, class WorkspaceInfoT>
     __aicore__ inline static void Run(ParamsT const &params, WorkspaceInfoT const &workspaceInfo,
@@ -41,23 +39,16 @@ struct PrefillDispatchStage {
 };
 
 struct PrefillPolicy {
-    // CountSource = cross-rank discovery: per-expert row counts are discovered
-    // each launch via PublishMetaSlice/CrossRankSync.
+    // CountSource: per-expert counts are discovered per launch via PublishMetaSlice/CrossRankSync.
     static constexpr bool kFixedSlotCount = false;
 
-    // WeightSource = Resident: weights stay in the caller's device buffers for
-    // the whole run. The Streamed variant lives in prefill_streamed.hpp.
+    // WeightSource Resident: weights stay in the caller's buffers for the whole run.
     static constexpr bool kStreamedWeights = false;
 
-    // ExpertListSource = plan-driven compute list: the balance planner
-    // (policy/prefill_planner.hpp) may replace the identity expert list and the
-    // pull layout when the launch enables it (balanceToken > 0). The identity path
-    // stays byte-identical to the un-balanced execution.
+    // ExpertListSource: the balance planner may replace the identity list and pull layout (balanceToken > 0).
     static constexpr bool kExpertBalance = true;
 
-    // Token pull slices every (expert group, source rank) segment over
-    // coreNum/EP lanes per source on every build and chip (see
-    // ResolvePullSlices).
+    // Every (expert group, source rank) pull segment is sliced over coreNum/EP lanes (ResolvePullSlices).
     static constexpr bool kMultiCorePull = true;
 
     using DispatchStage = PrefillDispatchStage;

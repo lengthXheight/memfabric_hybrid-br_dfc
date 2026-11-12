@@ -12,13 +12,7 @@
 #ifndef CATLASS_EPILOGUE_BLOCK_EPILOGUE_PER_TOKEN_SWIGLU_MX_HPP
 #define CATLASS_EPILOGUE_BLOCK_EPILOGUE_PER_TOKEN_SWIGLU_MX_HPP
 
-// MX fp8 variant of the SwiGLU+requant epilogue: the GMM1 fp32 accumulator
-// already carries the per-32-block e8m0 scales (merged by the MX LoadData/Mmad),
-// so the per-token scale1 multiply is dropped. The requant output feeds the MX
-// fp8 GMM2: payload rows are fp8 e4m3/e5m2 (quant:: pipeline, same helpers the
-// moe MX quantizer uses) and the per-32-block e8m0 tail lands in gmXScale2
-// [rows, Align32(Ceil(cols/32))] — no fp32 perTokenScale2 is produced. The int8
-// path keeps using EpilogueAtlasA2PerTokenDequantSwigluQuant untouched.
+// MX fp8 SwiGLU epilogue: GEMM1 fp32 accumulator already carries the per-32-block e8m0 scales; scale1 is not applied.
 
 #include "catlass/catlass.hpp"
 #include "catlass/arch/resource.hpp"
@@ -44,12 +38,7 @@ struct EpilogueAtlasA2SwigluQuantMx {
 
 }  // namespace Catlass::Epilogue
 
-// The specialization body calls the quant:: MicroAPI pipeline, which only
-// exists where __DAV_C310__ is defined (A5 vector capability; on the A3
-// toolchain quantize_functions.h compiles to an empty namespace and the fp8
-// payload typedefs collapse). The dispatch-policy tag above stays declared
-// everywhere - zbal_kernel_dispatch_ffn_combine.h names it in a conditional
-// type alias that never selects it on non-MX builds.
+// Body calls the quant:: MicroAPI pipeline, which needs __DAV_C310__; the dispatch tag stays declared everywhere.
 #ifdef __DAV_C310__
 
 namespace Catlass::Epilogue::Block {
@@ -91,8 +80,7 @@ public:
     CATLASS_DEVICE
     BlockEpilogue(Arch::Resource<ArchTag> const &resource, int32_t n, Params const &params = Params{}) : params(params)
     {
-        // Requant buffers sit at UB offset 0: the low-UB stale-read root causes
-        // are fixed (PACK_B16 256B destination alignment + early e8m0 delivery).
+        // Requant buffers at UB offset 0; PACK_B16 256B dest alignment + early e8m0 fixed the stale low-UB reads.
         size_t ubOffset = 0;
         int32_t eventVMTE2 = 0;
         int32_t eventMTE2V = 0;
@@ -112,20 +100,13 @@ public:
             ubQuantSrcList[i] = resource.ubBuf.template GetBufferByByte<half>(ubOffset);
             ubOffset += ChunkTileLen * sizeof(half);
             ubDList[i] = resource.ubBuf.template GetBufferByByte<ElementD>(ubOffset);
-            // Guard: the fp8 payload stores are free to round their last burst
-            // up to the 256B destination phase, which would otherwise land in
-            // the e8m0 row that follows and zero the blocks it covers.
+            // Guard: fp8 payload stores can round their last burst to 256B and zero the e8m0 row after; pad 512B.
             ubOffset += ChunkTileLen * sizeof(ElementD) + 512;
-            // The PACK_B16 packed e8m0 store needs a 256B-aligned destination:
-            // moe aligns its scale area the same way (scaleUBOffset_ = Ceil(cols,256)*256)
-            // and its packed bytes are proven correct, while ours sat at a 128B phase
-            // (44416 = 0xAD80) and delivered {0,128,127} instead of the e8m0 values.
+            // PACK_B16 e8m0 store needs a 256B-aligned dest (moe uses Ceil(cols,256)*256 and is proven).
             ubOffset = static_cast<uint32_t>(zbal::dfc::Align256(ubOffset));
             ubXScale2List[i] = resource.ubBuf.template GetBufferByByte<int8_t>(ubOffset);
             ubOffset += ((mxScaleNum + 15) / 16) * 32;  // uint16-writeable scale area (32B aligned)
-            // The quant:: MicroAPI vector loads/stores on these scratch areas
-            // need 32B-aligned UB addresses (the moe quantizer aligns its
-            // halfScale buffer the same way) — round each region up to 32B.
+            // MicroAPI accesses need 32B-aligned UB addresses; round each scratch up (moe aligns halfScale likewise).
             ubMaxExpList[i] = resource.ubBuf.template GetBufferByByte<uint16_t>(ubOffset);
             ubOffset += static_cast<uint32_t>(zbal::dfc::Align32(mxScaleNum * sizeof(uint16_t)));
             ubHalfScaleList[i] = resource.ubBuf.template GetBufferByByte<uint16_t>(ubOffset);
@@ -193,9 +174,7 @@ public:
         uint32_t mxScaleNum = (ChunkTileLen + 31) / 32;
         uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRowBytes(mxScaleNum));
 
-        // gmPermutedToken rows are 512B-padded: Gmm2OfficialMx reads its A rows
-        // at (ChunkTileLen+511)&~511 stride and the host ws layout reserves that
-        // much per row - a plain ChunkTileLen stride misplaces every row past 0.
+        // gmPermutedToken is 512B-padded: GMM2 reads A at Align512(ChunkTileLen) stride, plain stride misplaces rows.
         uint32_t permRowStride = static_cast<uint32_t>(zbal::dfc::Align512(ChunkTileLen));
         for (uint32_t loopIdx = loopStartIdx; loopIdx < loopStartIdx + tasksForIdx; ++loopIdx) {
             SwigluQuantRowMx(gmC[loopIdx * blockN], gmD[loopIdx * permRowStride],
@@ -204,10 +183,7 @@ public:
     }
 
 private:
-    // One token row: load gmC (half, already carries the GEMM1 MX scales), SwiGLU
-    // in fp32, then the quant:: MX pipeline (per-32-block amax exponent -> e8m0 +
-    // bf16 multipliers -> scaled saturating fp8 cast). Payload goes to gmD, the
-    // e8m0 tail to the gmXScale2 row.
+    // One token row: gmC (fp16 with MX scales) -> SwiGLU fp32 -> per-32 amax -> e8m0 + bf16 scales -> fp8 cast.
     CATLASS_DEVICE
     void SwigluQuantRowMx(AscendC::GlobalTensor<ElementC> const &gmRowC, AscendC::GlobalTensor<ElementD> const &gmRowD,
                           AscendC::GlobalTensor<int8_t> const &gmRowXScale2, uint32_t chunkLen, uint32_t mxScaleNum)
@@ -225,12 +201,7 @@ private:
 
         LayoutC layoutUbC{1, 2 * chunkLen};
 
-        // Reuse fence: must run BEFORE the first write into this stage's MTE3-read
-        // buffers (ubXScale2 via ComputeScale, ubD via ComputeFp8Data) - otherwise
-        // the next row using this stage clobbers them while the previous row's GM
-        // copies are still in the MTE3 queue, and the GM rows capture the NEXT
-        // row's bytes.  The int8 epilogue places this wait right before its first
-        // ubD write; ours needs it before the quant helpers.
+        // Fence before the first write into this stage's MTE3-read buffers, else GM rows capture the next row's bytes.
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[ubListId]);
 
         // Move C from GM workspace to UB
@@ -265,9 +236,7 @@ private:
         AscendC::Mul(ubSwChunkFp32, ubSwChunkFp32, ubCFp32[chunkLen], chunkLen);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // The quant:: MX helpers' proven source form in this epilogue context is
-        // a HALF row (fp32->bf16 casts no-op here even at 256-rounded counts:
-        // the bf16 extraction zeroes out, the half one computes).
+        // The quant:: MX helpers need a HALF source row (fp32->bf16 casts no-op here): half computes, bf16 zeroes out.
         AscendC::Cast(ubQuantSrc, ubSwChunkFp32, AscendC::RoundMode::CAST_RINT, chunkLen);
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -278,17 +247,14 @@ private:
         __ubuf__ uint16_t *mxScaleAddr = (__ubuf__ uint16_t *)ubXScale2.GetPhyAddr();
         quant::ComputeMaxExp(srcAddr, maxExpAddr, chunkLen);
         quant::ComputeScale<ElementD>(maxExpAddr, mxScaleAddr, halfScaleAddr, mxScaleNum);
-        // Drain all pipes before each MTE3 copy: V_MTE3 flags do not order the
-        // copies behind the MicroAPI quant stores, so a copy can read the
-        // pre-store UB (a stale e8m0 row next to a correct payload).
+        // Drain all pipes before each MTE3 copy: V_MTE3 flags do not order them behind the MicroAPI quant stores.
         AscendC::PipeBarrier<PIPE_ALL>();
         AscendC::DataCopy(gmRowXScale2, ubXScale2, scaleRowBytes);
         quant::ComputeFp8Data<half, ElementD, AscendC::RoundMode::CAST_TRUNC, AscendC::RoundMode::CAST_RINT>(
             srcAddr, halfScaleAddr, outAddr, chunkLen);
 
         AscendC::PipeBarrier<PIPE_ALL>();
-        // Payload row (chunkLen is a 32B multiple); the e8m0 tail row was
-        // already delivered above, right after ComputeScale.
+        // Payload row (chunkLen is a 32B multiple); the e8m0 tail row was already delivered right after ComputeScale.
         AscendC::DataCopy(gmRowD, ubD, chunkLen);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[ubListId]);
         ubListId = (ubListId + 1 < UB_STAGES) ? (ubListId + 1) : 0;

@@ -308,19 +308,51 @@ def aggregate_cross_rank(all_raw, num_iters):
             "p95": merged[int(n*0.95)], "per_rank": per_rank}
 
 
+def _bench_chunked(fn, kernel_name, num_iters, chunk):
+    """Measure num_iters launches as independent profiler sessions of <= chunk each.
+
+    One session carrying many launches SIGSEGVs on A5 after ~8-10 recorded
+    launches while short sessions are stable, so -i 100 becomes 20 sessions of 5.
+    Per-round averages are printed so drift across rounds stays visible.
+    Returns the raw per-launch durations (seconds) in chronological order.
+    """
+    if chunk <= 0 or num_iters <= chunk:
+        _, raw_s = bench_kineto(fn, kernel_names=kernel_name, num_tests=num_iters,
+                                suppress_kineto_output=True, barrier_comm_profiling=True,
+                                trace_path=None, return_raw=True)
+        return raw_s
+    raw_s = []
+    rounds = (num_iters + chunk - 1) // chunk
+    for r in range(rounds):
+        n = min(chunk, num_iters - r * chunk)
+        _, part = bench_kineto(fn, kernel_names=kernel_name, num_tests=n,
+                               suppress_kineto_output=True, barrier_comm_profiling=True,
+                               trace_path=None, return_raw=True)
+        part_us = [d * 1e6 for d in part]
+        raw_s.extend(part)
+        print(f"PROF_ROUND {kernel_name} round={r + 1}/{rounds} n={n} "
+              f"avg_us={sum(part_us) / len(part_us):.1f} min_us={min(part_us):.1f} "
+              f"max_us={max(part_us):.1f}", file=sys.stdout, flush=True)
+    return raw_s
+
+
 def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks):
-    """Warmup + bench_kineto → aggregated avg/min/max/p95 across all ranks."""
+    """Warmup + profiler-measured bench → aggregated avg/min/max/p95 across all ranks.
+
+    ZBAL_CMP_PROF_CHUNK caps the recorded launches per profiler session (default
+    5); set it to 0 to keep one session for the whole -i (a single long session is
+    what dies on A5, so 0 is for reproducing that, not for measuring).
+    """
     for i in range(num_warmups):
         fn()
         torch.npu.synchronize()
         if CMP_DEBUG:
             logging.info(f"[trace] {kernel_name}: warmup {i + 1}/{num_warmups} synced")
     dist.barrier()
+    chunk = int(os.environ.get("ZBAL_CMP_PROF_CHUNK", "5") or 0)
     if CMP_DEBUG:
-        logging.info(f"[trace] {kernel_name}: pre-bench barrier ok, entering bench_kineto")
-    avg_s, raw_s = bench_kineto(fn, kernel_names=kernel_name, num_tests=num_iters,
-                                suppress_kineto_output=True, barrier_comm_profiling=True,
-                                trace_path=None, return_raw=True)
+        logging.info(f"[trace] {kernel_name}: pre-bench barrier ok, chunk={chunk}")
+    raw_s = _bench_chunked(fn, kernel_name, num_iters, chunk)
     raw_us = [d * 1e6 for d in raw_s]
     # Gather unsorted (chronological order preserved) so we can pair iterations
     # across ranks by index.

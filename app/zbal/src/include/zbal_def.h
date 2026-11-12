@@ -146,8 +146,8 @@ typedef struct {
     void *data;                          /* base pointer of tensor data, default value is null */
     zbal_datatype_t dataType;            /* data type of tensor */
     uint16_t dim;                        /* dimension of the shape, default value is 0 */
+    uint16_t reserved[1];                /* fills the pad before shape[], keeps the struct at 64 bytes */
     uint32_t shape[ZBAL_MAX_TENSOR_DIM]; /* shape, default value is 0 */
-    uint16_t reserved[1];
 } zbal_tensor_info_t;
 
 typedef enum {
