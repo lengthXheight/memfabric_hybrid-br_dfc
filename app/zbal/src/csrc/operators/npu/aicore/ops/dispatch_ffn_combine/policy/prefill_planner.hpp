@@ -19,7 +19,6 @@
 
 namespace ZbalCam {
 
-constexpr uint32_t BALANCE_MIN_GAIN_ROWS = 256;
 constexpr uint32_t BALANCE_PLAN_MAGIC = 0x5A42414Cu;
 constexpr uint32_t BALANCE_ENTRY_WORDS = 4;
 constexpr uint32_t BALANCE_ENTRY_WORD_EXPERT = 0;
@@ -395,9 +394,9 @@ CATLASS_DEVICE void BalanceAllocStats(const BalancePlanScratch &scratch, AscendC
     }
 }
 
-// Keep only if billed receiver beats the busiest owner (BALANCE_MIN_GAIN_ROWS per foreign expert); finalLoad = loadAcc.
+// Keep only if billed receiver beats the busiest owner (one tk slab per foreign expert); finalLoad = loadAcc.
 CATLASS_DEVICE bool BalanceMigrationPaysOff(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
-                                            uint32_t R, int64_t maxOut)
+                                            uint32_t R, int64_t maxOut, int64_t tk)
 {
     for (uint32_t d = 0; d < R; d++) {
         ub.SetValue(L.finalLoad + d, ub(L.loadAcc + d));
@@ -414,7 +413,7 @@ CATLASS_DEVICE bool BalanceMigrationPaysOff(AscendC::LocalTensor<int32_t> &ub, c
     }
     int32_t billedMax = 0;
     for (uint32_t d = 0; d < R; d++) {
-        const int64_t billed = ub(L.loadAcc + d) + static_cast<int64_t>(ub(L.foreignAcc + d)) * BALANCE_MIN_GAIN_ROWS;
+        const int64_t billed = ub(L.loadAcc + d) + static_cast<int64_t>(ub(L.foreignAcc + d)) * tk;
         if (billed > billedMax) {
             billedMax = static_cast<int32_t>(billed);
         }
@@ -632,7 +631,7 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
 
     // Drop a migration set whose prefetch bill exceeds the critical-path saving.
     BalanceAllocStats(scratch, ub, L, R, epr);
-    if (!BalanceMigrationPaysOff(ub, L, R, maxOut)) {
+    if (!BalanceMigrationPaysOff(ub, L, R, maxOut, tk)) {
         BalanceResetIdentity(scratch, ub, L, R, epr);
     }
 
