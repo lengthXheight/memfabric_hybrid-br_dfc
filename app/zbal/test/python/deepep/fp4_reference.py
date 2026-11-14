@@ -1,9 +1,26 @@
-"""Test-only E2M1 codec. Production DFC accepts native packed weights, not a quantizer."""
+"""Test-only E2M1 codec. Production DFC accepts native packed weights, not a quantizer.
+
+Two implementations of the same codec live here. The numpy one is the bit-exact oracle kept for
+``--self-check-fp4``. The torch one runs the identical float32/integer steps elementwise on the
+tensor's own device, so a precision case no longer has to round-trip every weight element through
+the host: the numpy path costs one D2H copy plus ~117 MB of float32 work per expert, which is
+minutes at hundreds of experts, while the torch path is a single pass over the same bytes at device
+bandwidth. ``self_check_fp4`` proves the two agree bit for bit.
+"""
 
 import numpy as np
+import torch
 
 
 E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+# Round-to-nearest-even grid: mids[i] splits codes i and i+1, and a tie lands on the even code, which
+# is the lower one only when i is even.
+MIDS = (E2M1[:-1] + E2M1[1:]) / 2
+TIE_UP = np.array([bool(i % 2) for i in range(len(MIDS))])
+
+# Torch path budgets: keep the temporary float32 chunk near 256 MB instead of materializing the whole
+# expert bank (hundreds of experts x 117 MB at hidden 7168).
+FP4_CHUNK_BYTES = 256 << 20
 
 
 def encode_e2m1(values):
@@ -13,7 +30,7 @@ def encode_e2m1(values):
         raise ValueError("FP4 test weights must be finite")
     mag = np.abs(values)
     code = np.zeros(values.shape, dtype=np.uint8)
-    for lower, midpoint in enumerate((E2M1[:-1] + E2M1[1:]) / 2):
+    for lower, midpoint in enumerate(MIDS):
         code += ((mag > midpoint) | ((mag == midpoint) & (lower % 2 == 1))).astype(np.uint8)
     return code | (np.signbit(values).astype(np.uint8) << 3)
 
@@ -61,27 +78,161 @@ def quantize_fp4(values, axis):
     return payload, scales, np.moveaxis(deq.reshape(rows.shape), -1, axis).copy()
 
 
+def _contiguous(values):
+    return values if values.is_contiguous() else values.contiguous()
+
+
+def _negative(values):
+    """Sign bit predicate (true for -0.0) without depending on torch.signbit's device support."""
+    return _contiguous(values).view(torch.int32) < 0
+
+
+def _scale_from_exponent(exponent):
+    """2**exponent for exponent in [-127, 127], exact in float32 including the subnormal edge."""
+    biased = torch.bitwise_left_shift(exponent + 127, 23)
+    # exponent == -127 is subnormal (2**-127 = 2**22 * 2**-149): a lone mantissa bit, zero biased field.
+    # The shift is clamped so the discarded normal branch never asks for an out-of-range shift.
+    shift = torch.clamp(exponent + 149, 0, 22)
+    subnormal = torch.bitwise_left_shift(torch.ones_like(exponent), shift)
+    bits = torch.where(exponent >= -126, biased, subnormal)
+    return bits.view(torch.float32)
+
+
+def _encode_e2m1_t(values):
+    """Torch port of encode_e2m1 (round to nearest, ties to even, saturate at 6).
+
+    Bit work runs in int32 so the code does not depend on uint8 shift support on the device.
+    """
+    if not bool(torch.isfinite(values).all()):
+        raise ValueError("FP4 test weights must be finite")
+    mag = values.abs()
+    code = torch.zeros(mag.shape, dtype=torch.int32, device=values.device)
+    for lower, midpoint in enumerate(MIDS):
+        hit = mag > float(midpoint)
+        if TIE_UP[lower]:
+            hit = hit | (mag == float(midpoint))
+        code = code + hit.to(torch.int32)
+    sign = torch.bitwise_left_shift(_negative(values).to(torch.int32), 3)
+    return (code | sign).to(torch.uint8)
+
+
+def _decode_e2m1_t(codes):
+    """Torch port of decode_e2m1; -0.0 is preserved because the sign is applied after the table."""
+    wide = codes.to(torch.int32)
+    table = torch.tensor(E2M1, dtype=torch.float32, device=codes.device)
+    mag = table[torch.bitwise_and(wide, 7).to(torch.long)]
+    neg = torch.bitwise_and(wide, 8) != 0
+    return torch.where(neg, -mag, mag)
+
+
+def _pack_e2m1_t(codes):
+    wide = codes.to(torch.int32)
+    if wide.shape[-1] % 2 or int(wide.max()) > 15:
+        raise ValueError("FP4 codes require an even last dimension and values in [0,15]")
+    pair = wide.reshape(*wide.shape[:-1], wide.shape[-1] // 2, 2)
+    return (pair[..., 0] | torch.bitwise_left_shift(pair[..., 1], 4)).to(torch.uint8)
+
+
+def _unpack_e2m1_t(packed):
+    wide = packed.to(torch.int32)
+    lo = torch.bitwise_and(wide, 15)
+    hi = torch.bitwise_right_shift(wide, 4)
+    codes = torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    return _decode_e2m1_t(codes)
+
+
+def quantize_fp4_t(values, axis, need_deq=True):
+    """Torch port of quantize_fp4, same float32 steps, run on the tensor's device."""
+    if not bool(torch.isfinite(values).all()):
+        raise ValueError("MXFP4 weights contain nonfinite values")
+    rows = values.movedim(axis, -1)
+    k = rows.shape[-1]
+    if k == 0 or k % 64:
+        raise ValueError(f"DFC MXFP4 needs positive logical K divisible by 64, got {k}")
+    blocks = rows.reshape(*rows.shape[:-1], k // 32, 32)
+    maximum = blocks.abs().amax(dim=-1)
+    # floor(log2(max)) - 2 by exponent bits: reinterpreting the float32 avoids log2 rounding on device.
+    clamped = torch.clamp(maximum, min=2.0 ** -126)
+    exponent = torch.bitwise_and(torch.bitwise_right_shift(clamped.view(torch.int32), 23), 0xFF) - 129
+    exponent = torch.clamp(torch.where(maximum > 0, exponent, torch.zeros_like(exponent)), -127, 127)
+    scale = _scale_from_exponent(exponent)
+    codes = _encode_e2m1_t(blocks / scale.unsqueeze(-1))
+    payload = _pack_e2m1_t(codes.reshape(*rows.shape))
+    kb = k // 32
+    scales = torch.zeros((*rows.shape[:-1], (kb + 7) // 8 * 8), dtype=torch.uint8, device=values.device)
+    scales[..., :kb] = (exponent + 127).to(torch.uint8)
+    if not need_deq:
+        return payload, scales, None
+    deq = _unpack_e2m1_t(payload).reshape(blocks.shape) * scale.unsqueeze(-1)
+    return payload, scales, deq.reshape(*rows.shape).movedim(-1, axis)
+
+
+def _chunk_span(shape):
+    """Leading-dim items per chunk so one float32 temporary stays near FP4_CHUNK_BYTES."""
+    per_item = int(np.prod(shape[1:])) * 4
+    return max(1, FP4_CHUNK_BYTES // max(1, per_item))
+
+
 def fp4_roundtrip(mat, axis):
     """Return the independently decoded FP4 weights for the reference (outside timing)."""
-    import torch
-
-    _, _, deq = quantize_fp4(mat.detach().float().cpu().numpy(), axis)
-    return torch.from_numpy(deq).to(mat.device)
+    out = torch.empty(mat.shape, dtype=torch.float32, device=mat.device)
+    step = _chunk_span(mat.shape)
+    for start in range(0, mat.shape[0], step):
+        stop = min(start + step, mat.shape[0])
+        _, _, deq = quantize_fp4_t(mat[start:stop].detach().float(), axis)
+        out[start:stop] = deq
+    return out
 
 
 def prepare_w1_fp4(weights, channel_scales, check_exact=False):
-    import torch
+    """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts."""
+    nle, k, n = weights.shape
+    if k == 0 or k % 64:
+        raise ValueError(f"DFC MXFP4 needs positive logical K divisible by 64, got {k}")
+    kb_pad = ((k // 32) + 7) // 8 * 8
+    payload = torch.empty((nle, n, k // 2), dtype=torch.uint8, device=weights.device)
+    scales = torch.empty((nle, n * kb_pad), dtype=torch.uint8, device=weights.device)
+    step = _chunk_span((nle, k, n))
+    for start in range(0, nle, step):
+        stop = min(start + step, nle)
+        values = weights[start:stop].float() * channel_scales[start:stop].unsqueeze(1)
+        packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
+        payload[start:stop] = packed
+        scales[start:stop] = scale.reshape(stop - start, n * kb_pad)
+        if check_exact and not bool(torch.equal(deq, values)):
+            raise AssertionError(f"exact W4A8 table is not E2M1 invariant, experts {start}..{stop - 1}")
+    return payload.contiguous().view(torch.float4_e2m1fn_x2), scales.contiguous()
 
-    payloads, scales = [], []
-    for expert in range(weights.shape[0]):
-        values = (weights[expert].float() * channel_scales[expert].unsqueeze(0)).detach().cpu().numpy()
-        packed, scale, deq = quantize_fp4(values, 0)
-        if check_exact and not np.array_equal(deq, values):
-            raise AssertionError(f"exact W4A8 table is not E2M1 invariant, expert={expert}")
-        payloads.append(torch.from_numpy(packed).to(weights.device))
-        scales.append(torch.from_numpy(scale.flatten()).to(weights.device))
-    return (torch.stack(payloads).contiguous().view(torch.float4_e2m1fn_x2),
-            torch.stack(scales).contiguous())
+
+def _torch_oracle_check():
+    """Prove the torch codec matches the numpy oracle bit for bit (CPU torch, no device needed)."""
+    edges = np.array([0.0, -0.0, 0.25, -0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0, -100.0, 100.0], np.float32)
+    np.testing.assert_array_equal(_encode_e2m1_t(torch.from_numpy(edges)).numpy(), encode_e2m1(edges))
+    codes = np.arange(16, dtype=np.uint8)
+    cand = torch.from_numpy(codes)
+    np.testing.assert_array_equal(_pack_e2m1_t(cand).numpy(), pack_e2m1(codes))
+    np.testing.assert_array_equal(_unpack_e2m1_t(torch.from_numpy(pack_e2m1(codes))).numpy().view(np.uint32),
+                                  decode_e2m1(codes).view(np.uint32))
+    rng = np.random.default_rng(20261114)
+    cases = [((3, 256, 320), 1), ((2, 96, 64), 2)]
+    for shape, axis in cases:
+        raw = (rng.standard_normal(shape) * 0.37).astype(np.float32)
+        payload_np, scales_np, deq_np = quantize_fp4(raw, axis)
+        payload_t, scales_t, deq_t = quantize_fp4_t(torch.from_numpy(raw), axis)
+        np.testing.assert_array_equal(payload_t.numpy(), payload_np)
+        np.testing.assert_array_equal(scales_t.numpy(), scales_np)
+        np.testing.assert_array_equal(np.ascontiguousarray(deq_t.numpy()).view(np.uint32),
+                                      np.ascontiguousarray(deq_np).view(np.uint32))
+    # Sparse blocks drive the exponent to its clamp and the -127 subnormal scale.
+    tiny = np.zeros((2, 64, 64), dtype=np.float32)
+    tiny[0, 0, 0] = np.float32(2.0 ** -130)
+    tiny[1, 3, 7] = np.float32(1e-30)
+    payload_np, scales_np, deq_np = quantize_fp4(tiny, 1)
+    payload_t, scales_t, deq_t = quantize_fp4_t(torch.from_numpy(tiny), 1)
+    np.testing.assert_array_equal(payload_t.numpy(), payload_np)
+    np.testing.assert_array_equal(scales_t.numpy(), scales_np)
+    np.testing.assert_array_equal(np.ascontiguousarray(deq_t.numpy()).view(np.uint32),
+                                  np.ascontiguousarray(deq_np).view(np.uint32))
 
 
 def self_check_fp4():
@@ -108,6 +259,8 @@ def self_check_fp4():
         np.testing.assert_array_equal(scales[..., :k // 32], np.moveaxis(powers + 127, 1, -1).astype(np.uint8))
         assert not np.any(scales[..., k // 32:])
     print("FP4_FORMAT PASS codes=16 signed_zero=1 ties=7 saturation=2 layouts=4", flush=True)
+    _torch_oracle_check()
+    print("FP4_TORCH PASS edge=13 layouts=2 subnormal_scale=1", flush=True)
 
 
 if __name__ == "__main__":

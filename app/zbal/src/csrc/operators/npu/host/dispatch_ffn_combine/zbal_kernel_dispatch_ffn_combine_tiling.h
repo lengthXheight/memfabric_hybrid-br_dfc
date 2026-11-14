@@ -90,8 +90,7 @@ constexpr uint64_t DFC_STATE_META_SLOT_SIZE = 64;
 
 constexpr uint32_t DFC_MAX_EP = 128;
 
-// EP=128 dispatch needs flags in ids 0..8 (15 each); more collides with the C2V/V2C handshake and deadlocks.
-constexpr uint32_t DFC_MAX_DISPATCH_SETS = 9 * 15;
+// No flag-id group ceiling: the Dispatch->GMM1 and GMM2->Combine boundaries each reuse one id pair with a reverse ack.
 
 // get the max bytes needed for the state window
 constexpr uint64_t DfcStateWindowNeed(uint64_t ep, uint32_t experts)

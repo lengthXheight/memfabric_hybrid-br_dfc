@@ -269,9 +269,8 @@ int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1
                          "DFC EP/epr exceed, EP=" << d.ranks << ", epr=" << d.epr, -1);
     ZBAL_VALIDATE_RETURN(DfcStateWindowNeed(d.ranks, totalExperts) <= d.metaWindowBytes,
                          "DFC EP/E make meta exceed, EP=" << d.ranks << ", E=" << totalExperts, -1);
-    // ids 0..8 hold 135 dispatch sets (9/10 are the C2V/V2C handshake); overflow deadlocks the grid
-    const uint32_t groups = d.balanceToken > 0 ? d.epr + BalanceSlotCnt(d.ranks, d.epr) : d.epr;
-    ZBAL_VALIDATE_RETURN(groups + 1U <= DFC_MAX_DISPATCH_SETS, "DFC groups make flags exceed, groups=" << groups, -1);
+    // Every 0x2 channel now reuses a fixed id pair (reverse ack), so the group count is bounded by the plan-table UB
+    // budget and the expert caps above, not by the flag-id table. No extra check is needed here.
     return 0;
 }
 

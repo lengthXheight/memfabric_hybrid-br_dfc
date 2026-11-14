@@ -27,6 +27,7 @@
 |A3  |dfc   |4096 |256    |8 |7168  |4096   |8   |int8 |Y        |
 |A3  |dfc   |4096 |256    |16|7168  |4096   |8   |int8 |Y        |
 |A3  |dfc   |512  |896    |8 |3072  |3072   |16  |int8 |Y        |
+|A3  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |Y†       |
 |A5  |dfc   |512  |256    |8 |7168  |4096   |8   |e4m3 |Y        |
 |A5  |dfc   |8192 |256    |8 |7168  |4096   |8   |e4m3 |Y        |
 |A5  |dfc   |16384|256    |8 |7168  |4096   |8   |e4m3 |Y        |
@@ -44,6 +45,7 @@
 |A5  |dfc   |2048 |256    |8 |2048  |4096   |16  |int8 |Y        |
 |A5  |dfc   |1024 |256    |8 |4096  |1536   |16  |int8 |Y        |
 |A5  |dfc   |1024 |128    |8 |2048  |1536   |16  |int8 |Y        |
+|A5  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |Y†       |
 |A5  |dfc   |8192 |256    |8 |7168  |4096   |16  |e4m3 |Y        |
 |A5  |dfc   |2048 |256    |8 |2048  |4096   |16  |e4m3 |Y        |
 |A5  |dfc   |1024 |256    |8 |4096  |1536   |16  |e4m3 |Y        |
@@ -105,21 +107,29 @@
 
 |chip|kernel|token|experts|EP|hidden|ffn-dim|topk|quant|staged(us)|sgldfc(us) |sgl-ws(GiB)|dfc-bal(us)|dfc-ws(GiB)|gain[min(base)/dfc-1]|note|
 |----|------|-----|-------|--|------|-------|----|-----|----------|-----------|-----------|-----------|-----------|---------------------|----|
-|A3  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |9953.1    |Unsupported|-          |7154.0     |3.57       |39.1   |groups>135|
-|A3  |dfc   |4096 |896    |8 |3584  |3072   |16  |int8 |17749.9   |Unsupported|-          |10588.0    |4.48       |67.6   |groups>135|
-|A3  |dfc   |8192 |896    |8 |3584  |3072   |16  |int8 |34280.7   |Unsupported|-          |18213.2    |6.31       |88.2   |groups>135；OOM|
+|A3  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |9953.1    |Unsupported|-          |7082.7     |3.57       |40.5   |w1i2|
+|A3  |dfc   |4096 |896    |8 |3584  |3072   |16  |int8 |17749.9   |Unsupported|-          |10885.1    |4.48       |63.1   |w1i2|
+|A3  |dfc   |8192 |896    |8 |3584  |3072   |16  |int8 |34280.7   |Unsupported|-          |18965.7    |6.31       |80.7   |w1i2|
 |A3  |dfc   |2048 |896    |16|3584  |3072   |16  |int8 |13000.0   |Unsupported|-          |7536.4     |2.34       |72.5   |-|
 |A3  |dfc   |4096 |896    |16|3584  |3072   |16  |int8 |21330.1   |Unsupported|-          |11597.3    |3.25       |83.9   |-|
 |A3  |dfc   |8192 |896    |16|3584  |3072   |16  |int8 |42172.8   |Unsupported|-          |19841.2    |5.08       |112.6  |-|
-|A5  |dfc   |2048 |896    |8 |3584  |3072   |16  |e4m3 |6796.0    |Unsupported|-          |Unsupported|3.57       |-      |K%1024≠0；groups>135|
-|A5  |dfc   |4096 |896    |8 |3584  |3072   |16  |e4m3 |11828.5   |Unsupported|-          |Unsupported|4.48       |-      |K%1024≠0；groups>135|
-|A5  |dfc   |8192 |896    |8 |3584  |3072   |16  |e4m3 |22506.7   |Unsupported|-          |Unsupported|6.31       |-      |K%1024≠0；groups>135|
+|A5  |dfc   |2048 |896    |8 |3584  |3072   |16  |e4m3 |6796.0    |Unsupported|-          |Unsupported|3.57       |-      |K%1024≠0|
+|A5  |dfc   |4096 |896    |8 |3584  |3072   |16  |e4m3 |11828.5   |Unsupported|-          |Unsupported|4.48       |-      |K%1024≠0|
+|A5  |dfc   |8192 |896    |8 |3584  |3072   |16  |e4m3 |22506.7   |Unsupported|-          |Unsupported|6.31       |-      |K%1024≠0|
 |A5  |dfc   |2048 |896    |16|3584  |3072   |16  |e4m3 |11473.7   |Unsupported|-          |7016.4     |2.34       |63.5   |EP16 跳过|
 |A5  |dfc   |4096 |896    |16|3584  |3072   |16  |e4m3 |18284.4   |Unsupported|-          |10279.2    |3.25       |77.9   |EP16 跳过|
 |A5  |dfc   |8192 |896    |16|3584  |3072   |16  |e4m3 |36356.5   |Unsupported|-          |17753.4    |5.08       |104.8  |EP16 跳过|
-|A5  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |7161.5    |Unsupported|-          |Unsupported|3.57       |-      |groups>135|
-|A5  |dfc   |4096 |896    |8 |3584  |3072   |16  |int8 |12542.5   |Unsupported|-          |Unsupported|4.48       |-      |groups>135|
-|A5  |dfc   |8192 |896    |8 |3584  |3072   |16  |int8 |23106.6   |Unsupported|-          |Unsupported|6.31       |-      |groups>135|
+|A5  |dfc   |2048 |896    |8 |3584  |3072   |16  |int8 |7161.5    |Unsupported|-          |6901.6     |3.57       |-1.5   |-|
+|A5  |dfc   |4096 |896    |8 |3584  |3072   |16  |int8 |12542.5   |Unsupported|-          |8921.0     |4.48       |32.6   |-|
+|A5  |dfc   |8192 |896    |8 |3584  |3072   |16  |int8 |23106.6   |Unsupported|-          |14387.5    |6.31       |56.4   |-|
+
+#### w4a8 prefill（A5，FP4 权重 + MX e4m3 激活；t=1024 / hidden 7168 / ffn-dim 4096 / topk 8，2026-11-14 首测，专家数用来拉开 groups）
+
+|chip|kernel|token|experts|EP|hidden|ffn-dim|topk|quant|staged(us)|sgldfc(us) |sgl-ws(GiB)|dfc-bal(us)|dfc-ws(GiB)|gain[min(base)/dfc-1]|note|
+|----|------|-----|-------|--|------|-------|----|-----|----------|-----------|-----------|-----------|-----------|---------------------|----|
+|A5  |dfc   |1024 |256    |8 |7168  |4096   |8   |w4a8 |Unsupported|Unsupported|-          |6852.8     |-          |-      |g=64 w1i2|
+|A5  |dfc   |1024 |512    |8 |7168  |4096   |8   |w4a8 |Unsupported|Unsupported|-          |9113.9     |-          |-      |g=128 w1i2|
+|A5  |dfc   |1024 |896    |8 |7168  |4096   |8   |w4a8 |Unsupported|Unsupported|-          |13176.7    |-          |-      |g=224 w1i2|
 
 ## Decode
 
@@ -142,19 +152,16 @@
 |A5  |dfc   |1    |384    |8 |5120  |2304   |6   |e4m3 |Y        |Unsupported|Unsupported  |192.2  |-      |-|
 |A5  |dfc   |32   |384    |8 |5120  |2304   |6   |e4m3 |Y        |Unsupported|Unsupported  |570.1  |-      |-|
 |A5  |dfc   |32   |384    |8 |5120  |2304   |6   |e5m2 |Y        |Unsupported|Unsupported  |570.3  |-      |-|
-|A5  |dfc   |1    |256    |8 |7168  |4096   |8   |w4a8 |Y        |Unsupported|待测         |804.0  |-      |-|
+|A5  |dfc   |1    |256    |8 |7168  |4096   |8   |w4a8 |Y        |Unsupported|待测         |819.2  |-      |原 804.0（改造前）|
 |A5  |dfc   |1    |384    |8 |5120  |2304   |6   |w4a8 |Y        |Unsupported|待测         |663.0  |-      |-|
 |A5  |dfc   |32   |384    |8 |5120  |2304   |6   |w4a8 |Y        |Unsupported|待测         |2261.8 |-      |-|
 
-- w4a8 = FP4(E2M1) 权重 + MX e4m3 激活，仅 A5；decode 三行已于 2026-11-13 实测（t=1 h7168 804.0us、t=1 e384 663.0us、t=32 e384 2261.8us），精度均 PASS
-- 判定口径、列配方、待测/(o) 与全部勘误说明沉淀于记忆文件：dfc-precision-notes.md
-- sgl-fused 在 A3 不支持 experts/rank<=aivNum/2(epr=32/48 均 Unsupported)；A5 无 aivNum/2 限制，但有 ffn%1024 整除限制
-- staged = deep_ep.dispatch + npu_grouped_matmul_swiglu_quant_v2 + npu_grouped_matmul + deep_ep.combine；int8 全平台；A5 的 e4m3 也实测可用
-- sgldfc = dispatch_ffn_combine 外部基线，only A3 int8
-- sgl-ws = DispatchFFNCombine tiling workspace 计算值：公式与推导存记忆 dfc-sgl-ws-formula.md
-- sgl-fused = fused_deep_moe 外部基线
+- 量化列：`int8` / `e4m3` / `e5m2` = 权重与激活分型；`w4a8` = FP4(E2M1) 权重 + MX e4m3 激活（仅 A5）
+- `staged` = deep_ep.dispatch + npu_grouped_matmul_swiglu_quant_v2 + npu_grouped_matmul + deep_ep.combine；int8 全平台；A5 的 e4m3 也实测可用
+- `sgldfc` = dispatch_ffn_combine 外部基线，only A3 int8
+- `sgl-fused` = fused_deep_moe 外部基线；`sgl-ws` = DispatchFFNCombine tiling workspace 计算值（公式与推导存记忆 dfc-sgl-ws-formula.md）
+- `Unsupported` 的由来：sgl-fused 在 A3 不支持 experts/rank<=aivNum/2（epr=32/48 均不支持），A5 无 aivNum/2 限制但要求 ffn%1024==0；A5 fp8 要求 K%1024==0（Kimi K=3584 不满足，与 groups 无关）；staged / sgldfc 都不支持 w4a8
+- `Y†` = Kimi e896/EP8、hidden 3584、topk 16（balance on 时 groups=224）；`待测` = 该格暂无可用数值
+- 性能口径：prefill `--perf-routing normal -w 3 -i 5`、balance on(tk=256)，A3 池 32768 MB、A5 池 51200 MB（EM≥131072 用 61440）；decode `-w 5 -i 5`、`ZBAL_CMP_PROF_CHUNK=1`。note 列 `w1i2` = `-w 1 -i 2`（每进程 3 次发射），`g=N` = 本档 GMM 分组数（`groups = epr + BalanceSlotCnt(EP,epr)`，balance on 时 ≈2×epr）
 - all case test with normal mode
-- 2026-11-13 全量复测：A3=a31、A5=a51（A3 缺失项在 a30 复核），代码 HEAD `8e05d1078`。精度 75 例：74 例全 rank PASS；`Y*` 行（A3 EP16 t=2048 hidden=2048）15/16 rank PASS，1 rank max_row_rel=0.0603 略超 6e-2，a31/a30 可复现；A5 EP16 按要求未测
-- 性能口径：prefill `--perf-routing normal -w 3 -i 5`、balance on(tk=256)，A3 池 32768 MB、A5 池 51200 MB（EM≥131072 用 61440）；decode `-w 5 -i 5`、`ZBAL_CMP_PROF_CHUNK=1`。A3/A5 的 torch_npu profiler 在长会话（旧 -i 100 口径）或大 token prefill 下会 SIGABRT/SIGSEGV，故 decode 新值与旧表不可直接比较（旧表为 -i 100 口径）
-- A5 Kimi prefill 性能行记 `Unsupported`：A5 fp8 要求 K%1024==0，Kimi K=3584 不满足；且 e896/EP8 在 balance on 时 groups=224 > 135（DFC_MAX_DISPATCH_SETS）被 host 校验拒绝。A3 Kimi EP8 行沿用旧值，同样无法在当前代码上以 balance on 复测
-- 性能脚本的 kernel 前缀已改为 `Dfc`（入口改名后旧的 `dispatch_ffn_combine` 匹配不到任何 kernel）
+- 判定口径、列配方、待测、每行数据的实测口径、复测过程与全部勘误说明沉淀于记忆文件：dfc-precision-notes.md

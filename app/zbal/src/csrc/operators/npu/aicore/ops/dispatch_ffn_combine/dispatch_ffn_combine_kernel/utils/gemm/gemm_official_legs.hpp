@@ -45,7 +45,7 @@ struct Legs {
         Gemm::Block::BlockMmadTla<OffI8Dispatch, OffI8L1, OffI8L0, int8_t, int8_t, half, void, OffI8TileCopy>;
     static constexpr uint32_t OFFICIAL_INT8_TILE_M = 256;
     static constexpr uint32_t OFFICIAL_INT8_TILE_N = 256;
-    // GMM2 tile M128 x N256 x K512 (L0 K=128): keeps the 128x256 grid for AIV catch-up, halves L1->L0 steps.
+    // GMM2 tile M128 x N256 x K512 (L0 K=128): keeps the 128x256 grid the AIV combine mirrors, halves L1->L0 steps.
     using OffI8Gmm2L1 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<512>>;
     using OffI8Gmm2L0 = tla::Shape<tla::Int<128>, tla::Int<256>, tla::Int<128>>;
     using OffI8Gmm2Block =
@@ -111,12 +111,12 @@ struct Legs {
     }
 #endif // ZBAL_ASCEND_NPU_A5
 
-    // Per-group tile loop (GMM1/GMM2 int8); GMM2 hands AIV Combine its L1Shape partition, catchUpIdx adds catch-up.
+    // Per-group tile loop (GMM1/GMM2 int8); `isGmm2` marks the GMM2 pass whose combine reads C2 from another block.
     template <class OffBlockT>
     static CATLASS_DEVICE void Int8TileLoop(OffBlockT &offBlock, GemmCoord problemShape, __gm__ int8_t *aRows,
                                             __gm__ int8_t *bSlab, __gm__ uint64_t *qScale, __gm__ half *cSlab,
                                             bool bypassL2, uint32_t coreIdx, uint32_t coreNum,
-                                            uint32_t &startCoreIdx, int32_t *catchUpIdx, uint32_t catchUpGroup,
+                                            uint32_t &startCoreIdx, bool isGmm2,
                                             uint32_t tileM, uint32_t tileN, int32_t expertPerRank = 0)
     {
         const uint32_t mTotal = problemShape.m();
@@ -136,7 +136,7 @@ struct Legs {
         AscendC::GlobalTensor<half> ogmC;
         ogmC.SetGlobalBuffer(cSlab);
         // Combine reader sits on another block and sees only GM, so the fixpipe write bypasses this AIC's L2.
-        if (catchUpIdx != nullptr) {
+        if (isGmm2) {
             ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
         auto layoutA = tla::MakeLayout(tla::MakeShape(mTotal, kTotal), tla::MakeStride(kTotal, tla::Int<1>{}));
@@ -161,21 +161,12 @@ struct Legs {
             auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(actual.m(), actual.n()));
             offBlock(tbA, tbB, tbC, GemmCoord{actual.m(), actual.n(), kTotal}, {}, tbQ, 1.0f);
         }
-        if (catchUpIdx != nullptr && startLoopIdx < coreLoops) {
-            // Round-ordered: retire FIX + SyncAll per round; 15 rounds share one flag id, so later sets must not pass.
-            AscendC::PipeBarrier<PIPE_FIX>();
-            AscendC::SyncAll<true>();
-            for (; *catchUpIdx <= static_cast<int32_t>(catchUpGroup); (*catchUpIdx)++) {
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE +
-                                                         (*catchUpIdx) / CROSS_CORE_FLAG_MAX_SET_COUNT);
-            }
-        }
         startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
     }
 
-    // Official-path GEMM1 for int8 TUs: per-expert group loop, AIV pull wait and C2V granularity/final notifications.
+    // Official-path GEMM1 for int8 TUs: per-expert group loop, AIV pull wait, GMM1->SwiGLU granularity/final notify.
     static CATLASS_DEVICE void Gmm1OfficialInt8(Kernel &kernel, Params const &params, uint32_t coreIdx,
-                                                uint32_t coreNum, uint16_t &syncgmmIdx, uint32_t &syncGroupIdx)
+                                                uint32_t coreNum, uint32_t &syncGroupIdx)
     {
         static_assert(std::is_same_v<typename Kernel::ElementA, int8_t> &&
                           std::is_same_v<typename Kernel::ElementB, int8_t>,
@@ -199,7 +190,7 @@ struct Legs {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
             // wait current group dispatch done
-            kernel.Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
+            kernel.Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
             // A = pull-gathered dense-K rows; B = zN int8 slab + per-column u64 scale; C fp16 feeds the AIV SwiGLU.
             const uint32_t eid1 = kernel.PlanExpert(params, groupIdx);
             const int32_t slot1 = kernel.PlanSlot(params, groupIdx);
@@ -211,23 +202,23 @@ struct Legs {
                          reinterpret_cast<__gm__ int8_t *>(w1Base1) + slab1 * kTotal * nTotal,
                          reinterpret_cast<__gm__ uint64_t *>(s1Base1) + slab1 * nTotal,
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC) + gmGroupOffsetC,
-                         slot1 >= 0 || currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, nullptr,
-                         0, OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
+                         slot1 >= 0 || currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, false,
+                         OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
             AscendC::PipeBarrier<PIPE_ALL>();
             if ((groupIdx + 1) == gran1 && (groupIdx + 1 < groups1)) {
                 // notify swiglu to process first gran1 groups output
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
         }
 
         // already waited in preview for-loop, confirm again here
-        kernel.Gmm1WaitGroups(params, groups1 - 1, syncgmmIdx, syncGroupIdx);
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
+        kernel.Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
     }
 
-    // Official-path GEMM2 (int8 TUs): A rows are SwiGLU-requantized int8 (DENSE k2 stride); catch-up rides flag base 0.
+    // Official-path GEMM2 (int8 TUs): A rows are SwiGLU-requantized int8 (DENSE k2 stride); catches up the combine.
     static CATLASS_DEVICE void Gmm2OfficialInt8(Kernel &kernel, Params const &params)
     {
         static_assert(std::is_same_v<typename Kernel::ElementA, int8_t> &&
@@ -244,7 +235,6 @@ struct Legs {
         if (gran2 < groups2) {
             lastDequantExpertNum = groups2 - gran2;
         }
-        int32_t syncGroupIdx2 = 0;
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -270,8 +260,13 @@ struct Legs {
                          reinterpret_cast<__gm__ int8_t *>(w2Base2) + slab2 * kTotal * nTotal,
                          reinterpret_cast<__gm__ uint64_t *>(s2Base2) + slab2 * nTotal,
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC2) + gmGroupOffsetC,
-                         slot2 >= 0 || currentM <= L1Shape::M, kernel.coreIdx, kernel.coreNum, startCoreIdx,
-                         &syncGroupIdx2, groupIdx, L1Shape::M, L1Shape::N, params.expertPerRank);
+                         slot2 >= 0 || currentM <= L1Shape::M, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
+                         L1Shape::M, L1Shape::N, params.expertPerRank);
+            // Round-ordered: retire FIX + SyncAll per round, then emit exactly one round on the GMM2->Combine pair.
+            // Emitted unconditionally so the AIV combine's per-group waits stay 1:1 (participation must not gate).
+            AscendC::PipeBarrier<PIPE_FIX>();
+            AscendC::SyncAll<true>();
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(kernel.gmm2CombineFlag_);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

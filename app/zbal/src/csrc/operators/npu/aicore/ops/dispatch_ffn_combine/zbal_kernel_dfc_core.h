@@ -77,7 +77,7 @@ __aicore__ inline int64_t DfcAlign512(int64_t bytes)
     return static_cast<int64_t>(Align512(static_cast<uint64_t>(bytes)));
 }
 
-// Upper bound on the m extent of a single Mmad call; 128 is the shipped cadence after the GMM2 catch-up race fixes.
+// Upper bound on the m extent of a single Mmad call; 128 is the shipped cadence after the GMM2->Combine race fixes.
 constexpr uint32_t MMAD_SAFE_M = 128;
 
 // N2: number of leading groups whose GMM1 B1 weights are prefetched into L2
@@ -278,9 +278,9 @@ public:
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
-        // Phase fence for the two 0x2 channels sharing ids: else a fast core's catch-up set releases a stale-A wait.
+        // Each 0x2 channel owns its own id now, so this SyncAll only orders the AICs across the GMM1 -> GMM2 turn.
         AscendC::SyncAll<true>();
-        AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGV2C);
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_SWIGLU_GMM2_FLAG_ID);
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         GMM2(params);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
@@ -514,9 +514,9 @@ private:
         return 3 * get_block_idx() + 1 + get_subblockid();
     }
 
-    // Consumes flags up to targetGroup inclusive; no-op when already synced.
-    CATLASS_DEVICE void Gmm1WaitGroups(Params const &params, uint32_t targetGroup, uint16_t &syncgmmIdx,
-                                       uint32_t &syncGroupIdx)
+    // Consumes dispatch flags up to targetGroup inclusive; no-op when already synced. Every 15 waits the consumer acks
+    // on the reverse id so the producer's counter resets; one id therefore covers any group count.
+    CATLASS_DEVICE void Gmm1WaitGroups(Params const &params, uint32_t targetGroup, uint32_t &syncGroupIdx)
     {
         if (syncGroupIdx > targetGroup) {
             return;
@@ -524,39 +524,39 @@ private:
         // AIC starvation window: the wait returns only after this group's AIV pull (tokens + weight prefetch) landed.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
-            AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-            syncgmmIdx++;
+            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(dispatchGmm1Flag_);
         }
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
     }
 
     CATLASS_DEVICE void Gmm2WaitSwiglu(Params const &params)
     {
-        AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGV2C);
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_SWIGLU_GMM2_FLAG_ID);
     }
 
-    // No-op when the group's flags are already consumed.
-    CATLASS_DEVICE void Combine2WaitGroup(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
+    // AIC retires one GMM2->Combine round per group, so consume one round per group on the reusable id pair (no-op when
+    // the round is already consumed). The caller owns the round cursor, so w4a8 can retire rounds from its slab
+    // prologue (concurrent with GMM2) and leave Combine's waits as no-ops. The reverse ack is issued by this AIV side,
+    // hence PIPE_MTE3.
+    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
     {
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
         }
         for (; syncLoopIdx <= static_cast<int32_t>(targetGroup); syncLoopIdx++) {
-            int32_t flag_id = static_cast<int32_t>(ZBAL_CATCHUP_ID_BASE) + syncLoopIdx / CROSS_CORE_FLAG_MAX_SET_COUNT;
-            AscendC::CrossCoreWaitFlag<0x2>(flag_id);
+            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(gmm2CombineFlag_);
         }
     }
 
     CATLASS_DEVICE void SwigluWaitGmm1(Params const &params)
     {
-        AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGC2V);
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_GMM1_SWIGLU_FLAG_ID);
     }
 
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
     // Official MX fp8 GEMM1: BlockMmadTla handles load/Mmad/fixpipe; only the group loop and handshakes stay ours.
     CATLASS_DEVICE
-    void Gmm1OfficialMx(Params const &params, uint32_t coreIdx, uint32_t coreNum, uint16_t &syncgmmIdx,
-                        uint32_t &syncGroupIdx)
+    void Gmm1OfficialMx(Params const &params, uint32_t coreIdx, uint32_t coreNum, uint32_t &syncGroupIdx)
     {
         using OffArch = Arch::Ascend950;
         // Decode tracks the TU element type: GetL0Element maps e4m3/e5m2 to matching mx_fp8 types; never hardcode.
@@ -615,7 +615,7 @@ private:
             }
 
             // wait current group dispatch done
-            Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
+            Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
 
             // local slab for home experts, prefetch slot for foreign experts
             uint32_t kbRowB = static_cast<uint32_t>(MxScaleSlotRow(kTotal));
@@ -692,18 +692,18 @@ private:
 
             if ((groupIdx + 1) == gran1 && (groupIdx + 1 < groups1)) {
                 // notify swiglu to process first gran1 groups output
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
         }
 
         // already waited the last group, confirm again here
-        Gmm1WaitGroups(params, groups1 - 1, syncgmmIdx, syncGroupIdx);
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(SYNCFLAGC2V);
+        Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
     }
 
-    // Official GEMM2: SwiGLU fp8 rows in gmPermutedToken (512B stride) + e8m0 scales; one catch-up round per group.
+    // Official GEMM2: SwiGLU fp8 rows in gmPermutedToken + e8m0 scales; one GMM2->Combine round per group.
     CATLASS_DEVICE
     void Gmm2OfficialMx(Params const &params)
     {
@@ -776,8 +776,6 @@ private:
         }
         BlockScheduler blockScheduler;
         uint32_t startCoreIdx = 0;
-        // Catch-up counter (flag base 0): one round per group on id g/15; only cores owning >=1 L1 tile set.
-        int32_t syncGroupIdx2 = 0;
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -819,7 +817,7 @@ private:
             }
             AscendC::GlobalTensor<OffC> ogmC;
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC2) + gmGroupOffsetC);
-            // C must reach GM: another block's AIV reads it, and the catch-up flag can outrun an L2-resident write.
+            // C must reach GM: another block's AIV reads it, and the GMM2->Combine flag can outrun an L2 write.
             ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal),
                                         tla::MakeStride(permStride, Int<1>{}));
@@ -831,7 +829,6 @@ private:
             blockScheduler.Update(GemmCoord{currentM, nTotal, kTotal}, MakeCoord(L1TileShape::M, L1TileShape::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-            bool participated = startLoopIdx < coreLoops;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
                 GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
@@ -850,14 +847,10 @@ private:
                 }
             }
             // Catch-up round order: retire FIX and SyncAll all AICs per group so every g set precedes any g+1 set.
+            // One set per group unconditionally: the AIV combine waits the same rounds, so the pair stays 1:1.
             AscendC::PipeBarrier<PIPE_FIX>();
             AscendC::SyncAll<true>();
-            if (participated) {
-                for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
-                    AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(
-                        ZBAL_CATCHUP_ID_BASE + syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT);
-                }
-            }
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(gmm2CombineFlag_);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -890,15 +883,14 @@ private:
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
         // 3510 components (fp8: MX chain; int8: per-channel dequant); legacy BlockMmad is 2201-only, not compiled here.
         {
-            uint16_t syncgmmIdx = 0;
             uint32_t syncGroupIdx = 0;
-            AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-            syncgmmIdx++;
+            // Consumes the dispatch-start release; the per-group waits follow in Gmm1WaitGroups.
+            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(dispatchGmm1Flag_);
             AscendC::PipeBarrier<PIPE_ALL>();
             if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
-                Gmm1OfficialMx(params, coreIdx, coreNum, syncgmmIdx, syncGroupIdx);
+                Gmm1OfficialMx(params, coreIdx, coreNum, syncGroupIdx);
             } else {
-                OfficialLegs::Gmm1OfficialInt8(*this, params, coreIdx, coreNum, syncgmmIdx, syncGroupIdx);
+                OfficialLegs::Gmm1OfficialInt8(*this, params, coreIdx, coreNum, syncGroupIdx);
             }
         }
 #else
@@ -911,7 +903,6 @@ private:
         uint32_t syncGroupIdx = 0;
         int64_t preCurrentmSum = 0;
         int32_t syncLoopIdx = -1;
-        uint16_t syncgmmIdx = 0;
         // Warm L2 with the leading groups' B1 weights; shared weights (listLen == 1) and no expert balance only.
         const bool b1PrefetchOn = (params.listLen == 1) && !BalanceEnabled(params);
         if constexpr (DFC_B_PREFETCH_GROUP_CNT > 0) {
@@ -919,9 +910,8 @@ private:
                 PrefetchB1Weights(params, blockMmad);
             }
         }
-        AscendC::CrossCoreWaitFlag<0x2>(syncgmmIdx /
-                                        CROSS_CORE_FLAG_MAX_SET_COUNT);  // Wait for AIV to finish cumsum for matmul
-        syncgmmIdx++;
+        // Wait for AIV to finish cumsum for matmul; this is the dispatch-start release.
+        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(dispatchGmm1Flag_);
         AscendC::PipeBarrier<PIPE_ALL>();
 
         // First plan read on this core: drop any stale line first.
@@ -988,7 +978,7 @@ private:
             // Loop through the matmul of each groupIdx
 
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += loopStride) {
-                Gmm1WaitGroups(params, groupIdx, syncgmmIdx, syncGroupIdx);
+                Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
 
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
@@ -1060,7 +1050,7 @@ private:
                     blockMmad.SynchronizeBlock();
                 }
                 // Synchronization signal: GMM1 notifies SwiGLU [1]
-                blockMmad.Finalize(syncLoopIdx, SYNCFLAGC2V);
+                blockMmad.Finalize(syncLoopIdx, DFC_GMM1_SWIGLU_FLAG_ID);
             }
 
             preCurrentmSum += currentM;
@@ -1069,13 +1059,13 @@ private:
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
         }
 
-        Gmm1WaitGroups(params, groupsG1 - 1, syncgmmIdx, syncGroupIdx);
+        Gmm1WaitGroups(params, groupsG1 - 1, syncGroupIdx);
 
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
             blockMmad.SynchronizeBlock();
         }
         // Synchronization signal: GMM1 notifies SwiGLU [2]
-        blockMmad.Finalize(syncLoopIdx + 1, SYNCFLAGC2V);
+        blockMmad.Finalize(syncLoopIdx + 1, DFC_GMM1_SWIGLU_FLAG_ID);
 
 #endif
     }
@@ -1091,7 +1081,7 @@ private:
             OfficialLegs::Gmm2OfficialInt8(*this, params);
         }
 #else
-        // Total span is opened in operator()<AIC> before the V2C wait; work here is recorded per expert group.
+        // Total span is opened in operator()<AIC> before the SwiGLU->GMM2 wait; work here is recorded per expert group.
         BlockScheduler blockScheduler;
         BlockMmad2 blockMmad(resource);
 
@@ -1105,12 +1095,6 @@ private:
         int64_t gmGroupOffsetC = 0;
 
         uint32_t startCoreIdx = 0;
-
-        // Catch-up rounds are emitted per group at the loop bottom, mirroring the 3510 path's round cursor.
-        int32_t syncGroupIdx2 = 0;
-
-        // any tile owned since the last release
-        bool segParticipated = false;
         AscendC::PipeBarrier<PIPE_ALL>();
 
         int64_t preCurrentmSum = 0;
@@ -1231,22 +1215,12 @@ private:
                 }
             }
 
-            // Decode groups gain nothing from per-expert SyncAll, so release once per 0x2 flag-id segment instead.
-            segParticipated = segParticipated || (startLoopIdx < coreLoops);
-            const bool segmentEnd = ((groupIdx + 1) % CROSS_CORE_FLAG_MAX_SET_COUNT) == 0 || (groupIdx + 1 == groupsG2);
-            const bool releaseNow = currentM > L1TileShape::M || segmentEnd;
-            if (releaseNow) {
-                blockMmad.SynchronizeBlock();
-                AscendC::PipeBarrier<PIPE_FIX>();
-                AscendC::SyncAll<true>();
-                if (segParticipated) {
-                    for (; syncGroupIdx2 <= static_cast<int32_t>(groupIdx); syncGroupIdx2++) {
-                        const int32_t flagSeg = syncGroupIdx2 / CROSS_CORE_FLAG_MAX_SET_COUNT;
-                        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE + flagSeg);
-                    }
-                }
-                segParticipated = false;
-            }
+            // Release per group: one GMM2->Combine round each, 1:1 with the AIV combine's per-group wait. Batched
+            // release self-deadlocks: the burst still sits in the FIX queue when the 15th set parks on the ack.
+            blockMmad.SynchronizeBlock();
+            AscendC::PipeBarrier<PIPE_FIX>();
+            AscendC::SyncAll<true>();
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(gmm2CombineFlag_);
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
@@ -1843,8 +1817,7 @@ private:
     }
 
     // Plan-driven pull: gather rows into gmA/gmXScale8 by the plan tables.
-    CATLASS_DEVICE void DispatchPullBalanced(Params const &params, uint16_t &syncgmm1Idx, uint32_t &dequantSum1,
-                                             uint32_t &dequantSum2)
+    CATLASS_DEVICE void DispatchPullBalanced(Params const &params, uint32_t &dequantSum1, uint32_t &dequantSum2)
     {
         const uint32_t R = static_cast<uint32_t>(params.EP);
         const uint32_t groups = PlanGroupCount(params);
@@ -1909,8 +1882,7 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::SyncAll<true>();
-            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-            syncgmm1Idx++;
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(dispatchGmm1Flag_);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
@@ -2077,9 +2049,8 @@ private:
         }
 
         // Dispatch-start release: the per-core 0x2 counter needs both AIV subblocks to set, so every lane sets here.
-        uint16_t syncgmm1Idx = 0;
-        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-        syncgmm1Idx++;
+        // The reverse-ack count is per core, so each subblock tracks its own 15 and the AIC acks once per 15 waits.
+        Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(dispatchGmm1Flag_);
 
         uint32_t prevGroupSum1 = 0, dequantSum1 = 0, dequantSum2 = 0;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
@@ -2088,7 +2059,7 @@ private:
 
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
         if (BalanceEnabled(params)) {
-            DispatchPullBalanced(params, syncgmm1Idx, dequantSum1, dequantSum2);
+            DispatchPullBalanced(params, dequantSum1, dequantSum2);
         } else {
             for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
                 uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
@@ -2135,8 +2106,7 @@ private:
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AscendC::SyncAll<true>();
-                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(syncgmm1Idx / CROSS_CORE_FLAG_MAX_SET_COUNT);
-                syncgmm1Idx++;
+                Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(dispatchGmm1Flag_);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {
@@ -2203,7 +2173,7 @@ private:
 
         // Synchronous wait: SwiGLU waits for GMM1 [1].
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
-        AscendC::CrossCoreWaitFlag<0x2>(SYNCFLAGC2V);
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_GMM1_SWIGLU_FLAG_ID);
         AscendC::SyncAll<true>();
         if (dequantSum1 > 0) {
             uint32_t rowStartThisCore = 0;
@@ -2223,7 +2193,7 @@ private:
         }
         AscendC::SyncAll<true>();
         // Synchronization signal: SwiGLU notifies GMM2 [1]
-        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C);
+        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SWIGLU_GMM2_FLAG_ID);
 
         const uint32_t balGroups = BalanceEnabled(params) ? PlanGroupCount(params)
                                                           : static_cast<uint32_t>(params.expertPerRank);
@@ -2250,19 +2220,25 @@ private:
             }
             AscendC::SyncAll<true>();
             // Synchronization signal: SwiGLU notifies GMM2 [2]
-            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(SYNCFLAGV2C);
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SWIGLU_GMM2_FLAG_ID);
         }
 
         blockEpilogue1.Finalize();
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
+
+        // GMM2->Combine round cursor: w4a8 retires rounds here (right after each group's slab, before the next) so the
+        // ack lands within one group; a launch late (in Combine) the AIC parks on its 15th set and starves the slabs.
+        int32_t gmm2SyncIdx = 0;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
 
         if constexpr (kIsW4A8) {
+            const uint32_t groupsW2 = PlanGroupCount(params);
             uint32_t startCore = 0;
             uint32_t rowBase = 0;
-            for (uint32_t group = 0; group < PlanGroupCount(params); ++group) {
+            for (uint32_t group = 0; group < groupsW2; ++group) {
                 OfficialLegs::ProduceW4A8Weight(*this, params, group, true, rowBase, startCore);
                 rowBase += PlanGroupM(params, group);
+                CombineWaitGmm2Group(params, group, gmm2SyncIdx);
             }
             AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
         }
@@ -2272,7 +2248,7 @@ private:
 
         // combineGVA_[] was already derived from remoteMoeGva_[] + fixed offset; no publish/load round-trip needed.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
-        Combine(params, blockEpilogue2);
+        Combine(params, blockEpilogue2, gmm2SyncIdx);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
 
         // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
@@ -2366,11 +2342,12 @@ private:
         } while (true);
     }
 
+    // `syncLoopIdx` is the launch-wide GMM2->Combine round cursor: w4a8 advances it inside its slab prologue (see
+    // DispatchAndCombine) while GMM2 is still retiring rounds, so the waits below are no-ops for that TU.
     CATLASS_DEVICE
-    void Combine(Params const &params, BlockEpilogue2 &blockEpilogue)
+    void Combine(Params const &params, BlockEpilogue2 &blockEpilogue, int32_t &syncLoopIdx)
     {
         BlockScheduler blockScheduler;
-        int32_t syncLoopIdx = 0;
         uint32_t startCoreIdx = 0;
         uint32_t aicCoreNum = coreNum / 2;
         uint32_t aicCoreIdx = get_block_idx();
@@ -2387,6 +2364,9 @@ private:
                 currentExpertM = params.maxOutputSize - preSrcExpertSum;
             }
             GemmCoord inGroupProblemShape{currentExpertM, n2, k2};  // M N K
+            // Wait this group's GMM2 round before touching C2. The AIC emits one round per group unconditionally, so
+            // waiting here (once per group, even when this block owns no tile) keeps the flag pair exactly 1:1.
+            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
             // Match GMM2's L1TileShape2 grid; a coarser one leaves AIV tiles with no AIC setter, hanging their round.
             blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
@@ -2408,7 +2388,6 @@ private:
                     m_offset += (m_rows / 2) * m0;
                 }
 
-                Combine2WaitGroup(params, groupIdx, syncLoopIdx);
                 for (int32_t cur_row = 0; cur_row < aiv_m_rows; ++cur_row) {
                     GemmCoord realTileCoord{m_offset, blockCoord.n() * L1TileShape2::N, 1};
                     uint32_t actualm = m0;
@@ -2724,6 +2703,12 @@ private:
     uint32_t coreIdx;
     uint32_t coreNum;
     uint32_t crossRankFlagValue_{1};
+
+    // Per-group 0x2 handshakes, each on its own id pair (see const_args.hpp): Dispatch->GMM1 is AIV->AIC and
+    // GMM2->Combine is AIC->AIV. Per-core state, so the two AIV subblocks and the AIC each count their own depth.
+    using ReverseFlag = Arch::CrossCoreFlagWithReverse<DFC_FLAG_REVERSE_DEPTH>;
+    ReverseFlag dispatchGmm1Flag_{DFC_DISPATCH_GMM1_FLAG_ID, DFC_DISPATCH_GMM1_RV_FLAG_ID};
+    ReverseFlag gmm2CombineFlag_{DFC_GMM2_COMBINE_FLAG_ID, DFC_GMM2_COMBINE_RV_FLAG_ID};
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;

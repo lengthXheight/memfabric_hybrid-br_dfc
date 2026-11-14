@@ -301,7 +301,7 @@ public:
     }
 
     CATLASS_DEVICE
-    void Finalize(int32_t target, int32_t flag = 0)
+    void Finalize(int32_t target, int32_t flag)
     {
         if (ptrSoftFlagBase_ != nullptr) {
             if (target < 0) {
@@ -313,15 +313,11 @@ public:
             flagGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(ptrSoftFlagBase_) +
                                        (expertPerRank_ + AscendC::GetBlockIdx()) * FLAGSTRIDE);
             AscendC::DataCopy(flagGlobal, l1FTensor[target * 16], FLAGSTRIDE);
-        } else if (flag != 0) {
-            // GMM1-tail C2V notify to AIV SwiGLU: id = base + round offset on tag 0x2 (SwigluWaitGmm1 waits).
-            for (; syncGroupIdx <= target; syncGroupIdx++) {
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flag + syncGroupIdx / 15);
-            }
         } else {
-            // GMM2 combine catch-up ids sit behind dispatch and C2V segments (ZBAL_CATCHUP_ID_BASE in const_args.hpp).
+            // GMM1-tail notify to AIV SwiGLU (DFC_GMM1_SWIGLU_FLAG_ID): one set per pending round on that fixed id
+            // (SwigluWaitGmm1 waits). Two rounds per launch today, so the reverse depth is never reached.
             for (; syncGroupIdx <= target; syncGroupIdx++) {
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(ZBAL_CATCHUP_ID_BASE + syncGroupIdx / 15);
+                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(flag);
             }
         }
     }
