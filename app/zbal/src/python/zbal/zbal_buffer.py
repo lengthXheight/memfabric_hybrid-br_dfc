@@ -1,4 +1,3 @@
-import logging
 import os
 from typing import Callable, List, Optional, Tuple, Union
 import torch
@@ -9,38 +8,18 @@ from zbal.zbal import deepep_adaptor
 from zbal.zbal.deepep_adaptor import Config, EventHandle
 from .zbal_utils import EventOverlap
 
-_DEFAULT_BALANCE_TOKEN = 256
-_balance_token_warned = False
 
+def _world_comm_name() -> str:
+    """World comm name: created with the torch zbal group, rebuilt if missing; deepep looks it up by name."""
+    import zbal as _zbal
 
-def effective_balance_token(mode: str) -> int:
-    """Token the launch runs with (mirrors EnvHelper::EffectiveDfcBalanceToken): 256 by
-    default, 256 when the value is unparsable (Func::GetEnv falls back to its default),
-    0 when disabled, and always 0 on decode (balance is prefill-only)."""
-    if mode != "prefill":
-        return 0
-    raw = os.environ.get("ZBAL_DFC_BALANCE_TOKEN")
-    if raw is None:
-        return _DEFAULT_BALANCE_TOKEN
-    try:
-        token = int(raw)
-    except ValueError:
-        _warn_invalid_balance_token(raw)
-        return _DEFAULT_BALANCE_TOKEN
-    return token if token > 0 else 0
-
-
-def _warn_invalid_balance_token(raw: str) -> None:
-    """Warn once: the env is read on every launch, so per-call logging would spam."""
-    global _balance_token_warned
-    if _balance_token_warned:
-        return
-    _balance_token_warned = True
-    logging.warning(
-        "ZBAL_DFC_BALANCE_TOKEN=%r is not an integer; falling back to %d to match the C++ GetEnv default",
-        raw,
-        _DEFAULT_BALANCE_TOKEN,
-    )
+    comm = _zbal.backend.zbal_comm_get_global()
+    if not comm:
+        _zbal.create_world_comm(dist.get_world_size(), dist.get_rank())
+        comm = _zbal.backend.zbal_comm_get_global()
+    if not comm:
+        return ""
+    return _zbal.backend.zbal_comm_get_property(comm).name
 
 
 class Buffer:
@@ -89,23 +68,31 @@ class Buffer:
 
         # add clone group for deepep to keep meta isolated
         all_ranks = dist.get_process_group_ranks(group)
-        cloned_group = dist.new_group(all_ranks)
-
-        self.rank = cloned_group.rank()
-        self.group_size = cloned_group.size()
 
         self.num_nvl_bytes = num_nvl_bytes
         self.num_rdma_bytes = num_rdma_bytes
         self.low_latency_mode = low_latency_mode
-        try:
-            backend = cloned_group._get_backend(torch.device("npu", self.rank))
-            moe_all_to_all_group_name = backend.get_zbal_comm_name()
-            # warm up comm group since its lazy init
-            backend.init_zbal_comm_meta()
-            # dist.barrier(group=cloned_group)
-        except Exception as e:
-            print("get_hccl_comm_name failed", e)
-            moe_all_to_all_group_name = ""
+        if len(all_ranks) == dist.get_world_size():
+            # World-sized group reuses the world comm created with the pool: a new world group
+            # would get a different comm name, which the adaptor cannot look up.
+            self.rank = dist.get_rank()
+            self.group_size = dist.get_world_size()
+            moe_all_to_all_group_name = _world_comm_name()
+        else:
+            # Subgroup: request the zbal backend explicitly (new_group clones the host HCCL
+            # backend by default, which exposes no comm name).
+            cloned_group = dist.new_group(all_ranks, backend="zbal")
+            self.rank = cloned_group.rank()
+            self.group_size = cloned_group.size()
+            try:
+                backend = cloned_group._get_backend(torch.device("npu", self.rank))
+                moe_all_to_all_group_name = backend.get_zbal_comm_name()
+                # warm up comm group since its lazy init
+                backend.init_zbal_comm_meta()
+                # dist.barrier(group=cloned_group)
+            except Exception as e:
+                print("get_hccl_comm_name failed", e)
+                moe_all_to_all_group_name = ""
         self.runtime = deepep_adaptor.Buffer(
             self.rank,
             self.group_size,
@@ -195,8 +182,80 @@ class Buffer:
             num_max_dispatch_tokens_per_rank, hidden, num_ranks, num_experts
         )
 
+    @staticmethod
+    def get_dfc_workspace_size(
+        bs: int,
+        h: int,
+        ffn_dim: int,
+        num_local_experts: int,
+        ep_rank_size: int,
+        topk: int,
+        max_output_size: Optional[int] = None,
+        mode: str = "prefill",
+        quant_mode: int = 1,
+    ) -> int:
+        """
+        Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.
+
+        Mirrors the allocation the launch performs, so the result can be used to budget
+        the op's HBM slice instead of measuring the printed workspace line.
+
+        Arguments:
+            bs: number of input tokens, x.shape[0].
+            h: hidden size, x.shape[1] and the GMM2 output width.
+            ffn_dim: GMM1 output width (N), i.e. the ffn dim of the weights.
+            num_local_experts: weight1.shape[0] == num_experts // ep_rank_size.
+            ep_rank_size: number of ranks in the expert-parallel group.
+            topk: number of experts per token, topk_idx.shape[1].
+            max_output_size: reserved max output rows per rank; None (or a negative
+                value) means bs * topk.
+            mode: scenario selection, "prefill" (default) or "decode" — same meaning
+                as in dispatch_ffn_combine. Balance is prefill-only, and it changes
+                both the row capacity and the prefetch slot budget.
+            quant_mode: route whose payload widths size the row and slot buffers,
+                1 (default, int8/fp8 = 8 bit) or 6 (MXFP4 W4A8 = 4-bit weights).
+
+        Returns:
+            workspace bytes, a multiple of 2 MiB.
+        """
+        if mode not in ("prefill", "decode"):
+            raise ValueError(
+                f"get_dfc_workspace_size: mode must be 'prefill' or 'decode', got {mode!r}"
+            )
+        if max_output_size is None:
+            max_output_size = -1
+        return deepep_adaptor.get_dfc_workspace_size(
+            bs,
+            h,
+            ffn_dim,
+            num_local_experts,
+            ep_rank_size,
+            topk,
+            max_output_size,
+            1 if mode == "decode" else 0,
+            quant_mode,
+        )
+
     def get_send_token_idx(self) -> torch.Tensor:
         return self.runtime.get_send_token_idx()
+
+    def malloc_dfc_workspace(self, bytes_: int) -> None:
+        """
+        Allocate the resident dispatch_ffn_combine workspace; the first call fixes the size.
+
+        The workspace mapping is symmetric HBM (GB-scale); mapping and destroying it
+        per launch is far too slow, so the runtime keeps one resident buffer instead.
+        Call this before the KV cache split with
+        Buffer.get_dfc_workspace_size(...) so the HBM is accounted
+        for. A later launch needing more raises instead of resizing, so pass the
+        largest shape the Buffer will ever see.
+        """
+        self.runtime.malloc_dfc_workspace(bytes_)
+
+    @property
+    def dfc_workspace_bytes(self) -> int:
+        """Resident dfc workspace capacity in bytes (0 = not allocated yet)."""
+        return self.runtime.dfc_workspace_bytes()
 
     def get_dispatch_layout(
         self,

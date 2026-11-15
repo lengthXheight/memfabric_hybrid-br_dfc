@@ -270,7 +270,7 @@ static inline bool SmemBmCreateOptionCheck(const smem_bm_create_option_t *option
     SM_VALIDATE_RETURN(option != nullptr, "option is null", false);
     SM_VALIDATE_RETURN(!(option->maxDramSize == 0UL && option->maxHbmSize == 0UL), "maxMemorySize is 0", false);
     SM_VALIDATE_RETURN(option->localDRAMSize <= SMEM_LOCAL_DRAM_SIZE_MAX, "local DRAM size exceeded", false);
-    SM_VALIDATE_RETURN(option->localHBMSize <= SMEM_LOCAL_HBM_SIZE_MAX, "local HBM size exceeded", false);
+    SM_VALIDATE_RETURN(option->localHBMSize <= SMEM_LOCAL_HBM_SIZE_MAX, "HBM exceeds:" << option->localHBMSize, false);
     SM_VALIDATE_RETURN(option->maxDramSize >= option->localDRAMSize, "maxDramSize less than localMemorySize", false);
     SM_VALIDATE_RETURN(option->maxHbmSize >= option->localHBMSize, "maxHBMSize less than localMemorySize", false);
     SM_VALIDATE_RETURN(

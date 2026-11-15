@@ -1,4 +1,5 @@
 import ctypes
+import logging
 from pathlib import Path
 import os
 import torch
@@ -7,7 +8,8 @@ import torch.distributed as dist
 from torch.distributed import ReduceOp
 from zbal.zbal import ZBALBootstrapType, ZBALBootstrapOption
 from zbal.zbal import zbal_version, zbal_bootstrap, zbal_unbootstrap, zbal_comm_destroy_all
-from zbal.zbal.allocator import get_heap_stats
+from zbal.zbal import zbal_set_static_pool_mode
+from zbal.zbal.allocator import get_heap_stats, get_heap_peak
 from zbal import backend_lib_path
 
 # path of the loaded chip-variant backend .so, used by the pluggable allocator and ctypes symbol lookup
@@ -16,35 +18,50 @@ ZBAL_ENABLE_GRAPH = int(os.environ.get("ZBAL_ENABLE_GRAPH", 0)) == 1
 
 __version__ = zbal_version()
 
+# Allocator mode of this process: None = uninitialized, "takeover" = zbal_init,
+# "pool" = zbal_init_static_pool. One process picks exactly one.
+_init_mode = None
 
-def zbal_init(
+# Cached (pluggable allocator, MemPool) pair for pool mode, built on first use.
+_pool_allocator = None
+_static_pool = None
+
+# Name create_world_comm() gives the comm it creates; the deepep adaptor reuses comms by name.
+WORLD_COMM_NAME = "zbal_world"
+
+_POOL_ALIGN_BYTES = 2 * 1024 * 1024
+
+
+def _align_up_pool(bytes_: int) -> int:
+    return (bytes_ + _POOL_ALIGN_BYTES - 1) // _POOL_ALIGN_BYTES * _POOL_ALIGN_BYTES
+
+
+def _reject_mix_alloc_conf():
+    # Mix-alloc may hand out dma-heap pointers, while every pool tensor must land in the
+    # symmetric window (peers address it by published GVA), so pool mode rejects the mix.
+    conf = os.environ.get("ZBAL_NPU_ALLOC_CONF", "")
+    if "use_vmm_for_static_memory:True" in conf.replace(" ", ""):
+        raise RuntimeError("zbal pool mode is incompatible with ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True")
+
+
+def _zbal_init_common(
     world_size: int,
     device_id: int,
     rank_id: int,
     device_mem_size: int,
-    bootstrap_type: ZBALBootstrapType = ZBALBootstrapType.BOOT_BY_MEMFABRIC,
-    start_config_server: bool = False,
-    data_op_type: int = 0,
-    comm_meta_space_size: int = 1024,
-    comm_group_cap: int = 64,
-    flags: int = 0,
-    ip_port: str = "",
-):
+    take_over_allocator: bool,
+    bootstrap_type: ZBALBootstrapType,
+    start_config_server: bool,
+    data_op_type: int,
+    comm_meta_space_size: int,
+    comm_group_cap: int,
+    flags: int,
+    ip_port: str,
+) -> bool:
     '''
-    Initialize zbal library
-
-    :param world_size: size of ranks to init zbal
-    :param device_id: current device id
-    :param rank_id: current rank id
-    :param device_mem_size: used device mem per device
-    :param bootstrap_type: under memory bootstrap type, memfabric support only
-    :param start_config_server: whether to start config server
-    :param data_op_type: data operator type
-    :param comm_meta_space_size: collective communication meta space size, unit is KB
-    :param comm_group_cap: number of collective communication
-    :param flag: reserve flag
-    :param ip_port: bootstrap used ip port
-    :return: 0 if success else error code
+    Shared body of zbal_init / zbal_init_static_pool. The only behavioral switch is the
+    allocator take-over; everything else (memfabric lib discovery, ip_port
+    derivation, bootstrap options, world barrier) must stay identical.
     '''
 
     if device_id == 0:
@@ -63,8 +80,8 @@ def zbal_init(
         else:
             print(f"Can't find MEMFABRIC_HYBRID_LIBRARY_PATH env")
 
-    # init mem allocator, switch before set_device
-    if torch.npu.memory.get_allocator_backend() == 'native':
+    # take over the torch allocator before set_device (takeover mode only; pool mode keeps the native one)
+    if take_over_allocator and torch.npu.memory.get_allocator_backend() == 'native':
         switch_to_allocator()
     torch.npu.set_device(device_id)
     # set ip_port by torch_run parameters master_addr and master_port
@@ -98,11 +115,159 @@ def zbal_init(
     opt.commMetaSpaceSize = comm_meta_space_size
     opt.commGroupCap = comm_group_cap
     ret = zbal_bootstrap(opt)
-    # init world group meta (world group do not support lazy init)
+    # init world group meta (the world group does not support lazy init)
     if dist.group.WORLD is not None:
         dist.barrier(group=dist.group.WORLD)
 
     return ret == 0
+
+
+def _assert_init_mode(expected: str, entering: str):
+    global _init_mode
+    if _init_mode is not None and _init_mode != expected:
+        raise RuntimeError(
+            f"zbal already initialized in '{_init_mode}' mode; a process supports exactly one "
+            f"allocator mode (zbal_init vs zbal_init_static_pool are mutually exclusive)"
+        )
+    _init_mode = entering
+
+
+def zbal_init(
+    world_size: int,
+    device_id: int,
+    rank_id: int,
+    device_mem_size: int,
+    bootstrap_type: ZBALBootstrapType = ZBALBootstrapType.BOOT_BY_MEMFABRIC,
+    start_config_server: bool = False,
+    data_op_type: int = 0,
+    comm_meta_space_size: int = 1024,
+    comm_group_cap: int = 64,
+    flags: int = 0,
+    ip_port: str = "",
+):
+    '''
+    Initialize zbal library (torch allocator take-over mode; unchanged behavior)
+
+    :param world_size: size of ranks to init zbal
+    :param device_id: current device id
+    :param rank_id: current rank id
+    :param device_mem_size: used device mem per device
+    :param bootstrap_type: under memory bootstrap type, memfabric support only
+    :param start_config_server: whether to start config server
+    :param data_op_type: data operator type
+    :param comm_meta_space_size: collective communication meta space size, unit is KB
+    :param comm_group_cap: number of collective communication
+    :param flags: reserve flags
+    :param ip_port: bootstrap used ip port
+    :return: 0 if success else error code
+    '''
+    _assert_init_mode("takeover", "takeover")
+    return _zbal_init_common(
+        world_size,
+        device_id,
+        rank_id,
+        device_mem_size,
+        take_over_allocator=True,
+        bootstrap_type=bootstrap_type,
+        start_config_server=start_config_server,
+        data_op_type=data_op_type,
+        comm_meta_space_size=comm_meta_space_size,
+        comm_group_cap=comm_group_cap,
+        flags=flags,
+        ip_port=ip_port,
+    )
+
+
+def zbal_init_static_pool(
+    world_size: int,
+    device_id: int,
+    rank_id: int,
+    pool_bytes: int,
+    bootstrap_type: ZBALBootstrapType = ZBALBootstrapType.BOOT_BY_MEMFABRIC,
+    start_config_server: bool = False,
+    data_op_type: int = 0,
+    comm_meta_space_size: int = 1024,
+    comm_group_cap: int = 64,
+    flags: int = 0,
+    ip_port: str = "",
+) -> bool:
+    '''
+    Initialize zbal in pool-only mode: create the symmetric HBM pool WITHOUT
+    replacing the torch NPU allocator. The pool is meant for the dispatch_ffn_combine
+    workspace and (when balance is on) the MoE weights; everything else keeps using
+    the native allocator. Allocate inside the pool via zbal.get_static_pool()
+    scopes or Buffer.malloc_dfc_workspace().
+
+    The window is committed eagerly at bootstrap, so pool_bytes must be an upper
+    bound (weights + workspace + slack); it cannot grow later. Allocations are handed
+    out by the symmetric heap directly (no block cache, no size-class padding), which
+    is sound here because every pool tensor is allocated once and freed at load end or
+    teardown.
+
+    :param world_size: size of ranks to init zbal
+    :param device_id: current device id
+    :param rank_id: current rank id
+    :param pool_bytes: usable symmetric pool bytes (rounded up to 2 MiB); the
+        bootstrap deviceMemorySize adds comm meta on top, i.e.
+        comm_meta_space_size * 1024 * comm_group_cap + align2MiB(pool_bytes)
+    :param bootstrap_type: under memory bootstrap type, memfabric support only
+    :param start_config_server: whether to start config server
+    :param data_op_type: data operator type
+    :param comm_meta_space_size: collective communication meta space size, unit is KB
+    :param comm_group_cap: number of collective communication
+    :param flags: reserve flag
+    :param ip_port: bootstrap used ip port
+    :return: True if success
+    '''
+    _reject_mix_alloc_conf()
+    if pool_bytes <= 0:
+        raise ValueError(f"zbal_init_static_pool: pool_bytes must be positive, got {pool_bytes}")
+    _assert_init_mode("pool", "pool")
+    device_mem_size = comm_meta_space_size * 1024 * comm_group_cap + _align_up_pool(pool_bytes)
+    ok = _zbal_init_common(
+        world_size,
+        device_id,
+        rank_id,
+        device_mem_size,
+        take_over_allocator=False,
+        bootstrap_type=bootstrap_type,
+        start_config_server=start_config_server,
+        data_op_type=data_op_type,
+        comm_meta_space_size=comm_meta_space_size,
+        comm_group_cap=comm_group_cap,
+        flags=flags,
+        ip_port=ip_port,
+    )
+    if not ok:
+        # Let a later retry re-enter; bootstrap failed without side effects on torch.
+        global _init_mode
+        _init_mode = None
+        return ok
+    # Pool tensors are allocated once and freed at load end or teardown, so the pool allocator skips the
+    # block cache: one aligned slice per request, no size-class padding, release merges back at once.
+    zbal_set_static_pool_mode(True)
+    # The world comm is not created here: a torch zbal process group creates it on its own
+    # (world group), and zbal_comm_create refuses a second one. create_world_comm() covers
+    # the callers that never build a process group.
+    return ok
+
+
+def create_world_comm(world_size: int, rank_id: int) -> None:
+    """Create the global world comm that the deepep adaptor reuses by name.
+
+    Idempotent: returns immediately when this process already owns a world comm.
+    """
+    import zbal as _zbal
+
+    backend = getattr(_zbal, "backend", None)
+    if backend is None or not hasattr(backend, "zbal_create_world_comm"):
+        logging.warning("zbal_create_world_comm unavailable; skip world comm creation")
+        return
+    if backend.zbal_comm_get_global():
+        return
+    ret, comm = backend.zbal_create_world_comm(WORLD_COMM_NAME, int(world_size), int(rank_id))
+    if ret != 0 or not comm:
+        raise RuntimeError(f"zbal world comm create failed: ret={ret}, rank={rank_id}, size={world_size}")
 
 
 def zbal_uninit(flags: int = 0):
@@ -114,7 +279,7 @@ def zbal_uninit(flags: int = 0):
     # un-init comm
     zbal_comm_destroy_all(flags)
 
-    # un-init allocator
+    # allocator un-init: not implemented (zbal_sma_uninit is a no-op TODO)
 
     # un-init bootstrap
     zbal_unbootstrap(flags)
@@ -123,6 +288,11 @@ def zbal_uninit(flags: int = 0):
 
 
 def switch_to_allocator():
+    if _init_mode == "pool":
+        raise RuntimeError(
+            "switch_to_allocator() refused: zbal runs in pool-only mode and must not replace the "
+            "torch allocator (allocations inside the pool go through get_static_pool() scopes)"
+        )
     new_alloc = torch_npu.npu.memory.NPUPluggableAllocator(ZBAL_LIB, "zbal_pluggable_malloc", "zbal_pluggable_free")
     # Swap the current allocator
     torch_npu.npu.memory.change_current_allocator(new_alloc)
@@ -165,5 +335,75 @@ def zbal_get_symm_base_addr():
 
 
 def mem_get_info():
-    # this api is used to fulfill torch.npu.mem_get_info functions when sma take control of memory
+    # backs torch.npu.mem_get_info while sma owns the device memory
     return get_heap_stats()[1] - get_heap_stats()[0], get_heap_stats()[1]
+
+
+def get_static_pool():
+    '''
+    torch.npu.MemPool backed by the zbal symmetric pool (pool-only mode only).
+
+    Use as `with torch.npu.use_mem_pool(zbal.get_static_pool()):` so scoped
+    torch allocations (torch.empty / .contiguous() / npu_format_cast) land inside
+    the symmetric window; allocations outside the scope keep the native allocator.
+    Slices are handed out at 512 B granularity with no block cache or size-class
+    padding (pool_bytes itself is rounded up to 2 MiB at init).
+    The pool object is process-wide and cached; the context manager is not
+    reentrant, so take a fresh use_mem_pool(...) per `with`.
+    '''
+    global _pool_allocator, _static_pool
+    if _init_mode != "pool":
+        raise RuntimeError(
+            f"get_static_pool() requires pool-only mode (zbal_init_static_pool); current mode: {_init_mode!r}"
+        )
+    if _static_pool is None:
+        _pool_allocator = torch_npu.npu.memory.NPUPluggableAllocator(
+            ZBAL_LIB, "zbal_pluggable_malloc", "zbal_pluggable_free"
+        )
+        zbal_allocator = ctypes.CDLL(ZBAL_LIB)
+        init_fn = ctypes.cast(getattr(zbal_allocator, "zbal_pluggable_init"), ctypes.c_void_p).value
+        empty_fn = ctypes.cast(getattr(zbal_allocator, "zbal_pluggable_empty_cache"), ctypes.c_void_p).value
+        record_fn = ctypes.cast(getattr(zbal_allocator, "zbal_pluggable_record_stream"), ctypes.c_void_p).value
+        erase_fn = ctypes.cast(getattr(zbal_allocator, "zbal_pluggable_erase_stream"), ctypes.c_void_p).value
+        stats_fn = ctypes.cast(getattr(zbal_allocator, "zbal_pluggable_get_device_stats"), ctypes.c_void_p).value
+        inner = _pool_allocator.allocator()
+        inner.set_init_fn(init_fn)
+        inner.set_reset_fn(empty_fn)
+        inner.set_record_stream_fn(record_fn)
+        inner.set_erase_stream_fn(erase_fn)
+        inner.set_get_device_stats_fn(stats_fn)
+        # MemPool only accepts the inner _npu_NPUAllocator, not the Python wrapper.
+        _static_pool = torch.npu.MemPool(inner)
+    return _static_pool
+
+
+def static_pool_stats() -> tuple:
+    '''
+    Symmetric pool occupancy: (used_bytes, total_bytes). Pool allocations are
+    invisible to torch.npu.memory_allocated/mem_get_info, so size the KV cache
+    from these numbers in pool-only mode.
+    '''
+    return get_heap_stats(-1)
+
+
+def static_pool_peak() -> int:
+    '''
+    Peak symmetric-pool occupancy since init, in bytes.
+
+    Pool allocations bypass torch's accounting, so a load-time budget check compares
+    this against the reservation (``static_pool_stats()[1]``) instead of any device stat.
+    '''
+    return get_heap_peak(-1)
+
+
+def static_pool_alloc(num_bytes: int):
+    '''
+    One-off buffer (uint8, `num_bytes` bytes) allocated from the static pool.
+
+    This is a plain pooled allocation, not the dispatch_ffn_combine workspace: that one is
+    resident per Buffer and requested via Buffer.malloc_dfc_workspace().
+    '''
+    if num_bytes <= 0:
+        raise ValueError(f"static_pool_alloc: num_bytes must be positive, got {num_bytes}")
+    with torch.npu.use_mem_pool(get_static_pool()):
+        return torch.empty(num_bytes, dtype=torch.uint8, device="npu")

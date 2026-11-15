@@ -52,12 +52,12 @@ constexpr uint32_t UN128 = 128;
 constexpr uint32_t UN65536 = 65536;
 constexpr uint32_t UN16777216 = 16777216;
 
-constexpr uint32_t SMEM_DEFAUT_WAIT_TIME = 120;           // 120s
-constexpr uint64_t SMEM_1G_SIZE = 1ULL << 30;             // 1G
-constexpr uint64_t SMEM_LOCAL_HBM_SIZE_MAX = 64ULL << 30; // 64G
-constexpr uint64_t SMEM_LOCAL_DRAM_SIZE_MAX = 2ULL << 40; // 2T
-constexpr uint64_t HYBM_MAX_POOL_SIZE = 128ULL << 40;     // 128T, 910C暂时只做到128TB, 910B无此限制
-constexpr uint64_t HYBM_HBM_SIZE_ALIGNMENT = 1ULL << 30;  // 1GB
+constexpr uint32_t SMEM_DEFAUT_WAIT_TIME = 120;            // 120s
+constexpr uint64_t SMEM_1G_SIZE = 1ULL << 30;              // 1G
+constexpr uint64_t SMEM_LOCAL_HBM_SIZE_MAX = 128ULL << 30; // 128G, 单 rank 可贡献 HBM 的上限(对外 API 契约)，实际可分配量由驱动与连续 HBM 决定
+constexpr uint64_t SMEM_LOCAL_DRAM_SIZE_MAX = 2ULL << 40;  // 2T
+constexpr uint64_t HYBM_MAX_POOL_SIZE = 128ULL << 40;      // 128T, 910C暂时只做到128TB, 910B无此限制
+constexpr uint64_t HYBM_HBM_SIZE_ALIGNMENT = 1ULL << 30;   // 1GB
 
 constexpr uint32_t SMEM_GROUP_RETRY_TIME = 5U;
 constexpr uint32_t MF_GROUP_JOIN_DEFAULT_TIMEOUT = 900U; // 集群加入默认超时时间900s

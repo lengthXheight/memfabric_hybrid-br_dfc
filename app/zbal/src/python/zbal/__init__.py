@@ -112,6 +112,8 @@ from zbal.zbal import ZBALBootstrapType, zbal_set_logger_level
 from .zbal_module import zbal_init, zbal_uninit
 from .zbal_module import switch_to_allocator, zbal_get_symm_base_addr
 from .zbal_module import mem_get_info
+from .zbal_module import (zbal_init_static_pool, get_static_pool, static_pool_stats, static_pool_peak,
+                          static_pool_alloc, create_world_comm)
 from .zbal_module import __version__
 
 from .zbal_buffer import Buffer
@@ -125,6 +127,12 @@ __all__ = [
     "dump_snapshot",
     "get_heap_stats",
     "zbal_init",
+    "zbal_init_static_pool",
+    "get_static_pool",
+    "static_pool_stats",
+    "static_pool_peak",
+    "static_pool_alloc",
+    "create_world_comm",
     "zbal_uninit",
     "ZBALBootstrapType",
     "zbal_set_logger_level",

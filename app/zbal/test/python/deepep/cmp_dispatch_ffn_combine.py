@@ -16,8 +16,8 @@ runs second via init_dist("zbal").  Results merged into a single report.
 Usage:
   python cmp_dispatch_ffn_combine.py                                # DSv3-style
   python cmp_dispatch_ffn_combine.py -p 4 -t 32 --hidden 2048 --ffn-dim 1536 -e 64 -k 8
-  ZBAL_DFC_BALANCE_TOKEN=0 python cmp_dispatch_ffn_combine.py ...    # balance off (identity)
-  python cmp_dispatch_ffn_combine.py ...                            # balance on by default (tk=256)
+  ZBAL_DFC_BALANCE_TOKEN=128 python cmp_dispatch_ffn_combine.py ... # prefill balance threshold
+                                                                   # (unset -> 256, 0 = off)
 """
 
 import argparse
@@ -48,9 +48,147 @@ logging.basicConfig(level=logging.INFO,
 # ZBAL_CMP_HANG_TIMEOUT=<s>: faulthandler watchdog that dumps stacks and exits on a stuck rank.
 CMP_DEBUG = os.environ.get("ZBAL_CMP_DEBUG", "") not in ("", "0")
 
-# Expert-balance knobs are env-only - the single source of truth shared with the
-# C++ chain. Spawned ranks inherit the parent env, so module-level reads agree.
-BALANCE_TK = int(os.environ.get("ZBAL_DFC_BALANCE_TOKEN", "256") or 0)
+
+# Mirrors EnvHelper::EffectiveDfcBalanceToken: read as-is, 0 turns balance off and out-of-range
+# values fail the launch, so spawned ranks agree on the arm a run actually used.
+def _env_balance_token() -> int:
+    """Expert-balance knob; unset or unparsable falls back to the operator's 256 default."""
+    raw = os.environ.get("ZBAL_DFC_BALANCE_TOKEN")
+    if raw is None or raw == "":
+        return 256
+    try:
+        return int(raw)
+    except ValueError:
+        logging.warning(f"ZBAL_DFC_BALANCE_TOKEN={raw!r} is not an integer; using 256")
+        return 256
+
+
+BALANCE_TK = _env_balance_token()
+
+# Pool-only init (the harness's only mode): the window is eager-committed at bootstrap, so it
+# is sized from an exact ledger of what stays resident (windows + packed ABI tensors + slack);
+# ZBAL_POOL_BYTES overrides the total, ZBAL_POOL_EXTRA_MB the slack.
+POOL_SLACK_MIN = 32 << 20
+
+
+def _state_check_max_shape(args):
+    """Largest shape run_state_check feeds one Buffer (its resize=1 variant), else the base one."""
+    if not args.check_state:
+        return args.num_tokens, args.hidden, args.ffn_dim
+    step = args.num_experts // math.gcd(args.num_experts, args.num_topk)
+    return args.num_tokens + step, args.hidden + 64, args.ffn_dim + 128
+
+
+def _mx_scale_pad(k_dim):
+    """e8m0/e2m1 scale columns per row: K/32 blocks rounded up to the 8-byte k-tile granule."""
+    return ((k_dim + 31) // 32 + 7) // 8 * 8
+
+
+def _run_weight_layout(args):
+    """ABI the run itself packs (the state sweep is accounted for separately)."""
+    if args.w4a8:
+        return "w4a8"
+    return "fp8" if args.w1_fp8 is not None else "int8"
+
+
+def _pool_weight_layouts(args):
+    """ABIs whose packed tensors can sit in the pool at different times in this run."""
+    return ("int8", "fp8", "w4a8") if args.check_state else (_run_weight_layout(args),)
+
+
+def _packed_weight_bytes(layout, nle, h, ffn):
+    """Exact bytes one packed weight set occupies in the pool.
+
+    A set = w1 [nle, h, ffn] + w2 [nle, ffn/2, h] in one ABI: payload plus scale, raw
+    element bytes (the pool slices themselves only add 512 B rounding). Sources, fp32
+    weights and packing transients are native by design and never enter this budget.
+    """
+    g2 = ffn // 2
+    if layout == "int8":
+        return nle * h * ffn + nle * ffn * 8 + nle * g2 * h + nle * h * 8
+    if layout == "fp8":
+        return (nle * h * ffn + nle * ffn * _mx_scale_pad(h)
+                + nle * g2 * h + nle * h * _mx_scale_pad(g2))
+    if layout == "w4a8":
+        return (nle * ffn * (h // 2) + nle * ffn * _mx_scale_pad(h)
+                + nle * h * (g2 // 2) + nle * h * _mx_scale_pad(g2))
+    raise ValueError(f"packed-weight bytes: unknown layout {layout!r}")
+
+
+def _pool_slack(needed_bytes):
+    """Slack over the ledger: covers 512 B slice rounding and the 2 MiB budget granule."""
+    override = os.environ.get("ZBAL_POOL_EXTRA_MB")
+    if override:
+        return int(override) * 1024**2
+    return max(POOL_SLACK_MIN, needed_bytes // 100)
+
+
+def _pool_slice_bytes(tensor):
+    """Bytes one pool slice occupies: the static heap rounds every request up to 512 B."""
+    size = tensor.numel() * tensor.element_size()
+    return (size + 511) // 512 * 512
+
+
+def _pool_resident_bytes(ws_bytes, *tensors):
+    """Exact ledger of what should be live in the pool: resident workspace + slices."""
+    return ws_bytes + sum(_pool_slice_bytes(t) for t in tensors)
+
+
+def report_pool_stats(rank, tag, expected_bytes):
+    """Check the resident set against the exact ledger and print the pool's waste.
+
+    The ledger is exact by construction, so a material drift means something else
+    allocated inside the pool scope (the packing transients are native by design).
+    Waste is only printed: its floor is the fixed slack, not a fraction of the pool.
+    """
+    import zbal
+
+    used, total = zbal.static_pool_stats()
+    drift = used - expected_bytes
+    waste = total - used
+    print(f"POOLSTATS rank={rank} tag={tag} used={used} expected={expected_bytes} drift={drift} "
+          f"total={total} waste={waste} waste_ratio={(waste / total if total else 0.0):.2%}",
+          file=sys.stdout, flush=True)
+    if abs(drift) > max(64 << 20, expected_bytes // 20):
+        raise AssertionError(f"pool ledger drift {drift} B at {tag} (used={used}, expected={expected_bytes})")
+    if abs(drift) > max(4 << 20, expected_bytes // 100):
+        print(f"POOLWARN rank={rank} tag={tag} drift={drift} B exceeds 1% of expected={expected_bytes}",
+              file=sys.stdout, flush=True)
+
+
+def _dfc_pool_ctx(local_rank, args, bs, h, ffn, ne, tk, num_ranks, maxout):
+    """Size the pool-only symmetric window for one zbal-dfc run.
+
+    Exact ledger: the resident dfc workspace (16 MiB-aligned query, maxout-aware) plus the
+    packed ABI tensors alive at the same time plus slack. The state sweep re-packs all ABIs
+    while the run's own (base-shape) set is still alive, so both are counted there.
+    """
+    torch.npu.set_device(local_rank)
+    from zbal import Buffer
+
+    nle = ne // num_ranks
+    # int8/fp8 (8-bit payloads) size the slot slabs larger than W4A8 (4-bit), so the
+    # state-check sweep that also runs W4A8 is still covered by the 8-bit query; the same
+    # sweep runs decode (balance off, rows = maxOutputSize) next to prefill (rows = W(TK)),
+    # so both scenarios are queried and the larger wins.
+    quant_mode = 6 if (args.w4a8 and not args.check_state) else 1
+    modes = ("prefill", "decode") if args.check_state else (args.mode,)
+    ws_bytes = max(Buffer.get_dfc_workspace_size(
+        bs, h, ffn, nle, num_ranks, tk, max_output_size=maxout, mode=m, quant_mode=quant_mode) for m in modes)
+    weights_bytes = max(_packed_weight_bytes(layout, nle, h, ffn) for layout in _pool_weight_layouts(args))
+    if args.check_state:
+        weights_bytes += _packed_weight_bytes(_run_weight_layout(args), nle, args.hidden, args.ffn_dim)
+    slack = _pool_slack(ws_bytes + weights_bytes)
+    pool_bytes = ws_bytes + weights_bytes + slack
+    pool_bytes = int(os.environ.get("ZBAL_POOL_BYTES", str(pool_bytes)))
+    return {"ws_bytes": ws_bytes, "weights_bytes": weights_bytes, "slack": slack, "pool_bytes": pool_bytes}
+
+
+def _pool_weight_scope():
+    """Context steering scoped allocations into the zbal symmetric pool."""
+    import zbal
+
+    return torch.npu.use_mem_pool(zbal.get_static_pool())
 
 
 def _disarm_balance_for_decode(args):
@@ -149,63 +287,82 @@ def mx_quant_along(mat, fmt, axis):
     return payload, e, deq
 
 
-def _zn_swizzle_2d(bytes2d):
-    """ND [K, N] int8/uint8 -> catlass zN / CANN NZ fractal storage (same
-    element count). Physical order per catlass zN GetOffset: n-fractal OUTER
-    (stride K*32), k-fractal inner (stride 512), fractal itself 16k x 32n
-    row-major — matches the green int8 chain's npu_format_cast(, 29) bytes and
-    the kernel's CopyGmToL1<zN> block reads (blockLen 32B-units per col-fractal
-    slice). Requires K%16==0 and N%32==0 (all test configs satisfy this)."""
-    k, n = bytes2d.shape
+def _zn_swizzle_into(dst_flat, src2d):
+    """Write src's catlass zN / CANN NZ bytes into an equally sized destination.
+
+    Physical order per catlass zN GetOffset: n-fractal OUTER (stride K*32), k-fractal
+    inner (stride 512), fractal itself 16k x 32n row-major — matches the green int8
+    chain's npu_format_cast(, 29) bytes and the kernel's CopyGmToL1<zN> block reads.
+    Copying into a preallocated destination keeps the swizzle temporary at zero bytes,
+    so the pool only holds the final payload. Requires K%16==0 and N%32==0 (all test
+    configs satisfy this)."""
+    k, n = src2d.shape
     assert k % 16 == 0 and n % 32 == 0, f"zN swizzle needs K%16==0/N%32==0, got K={k} N={n}"
-    return bytes2d.view(k // 16, 16, n // 32, 32).permute(2, 0, 1, 3).contiguous().view(k, n)
+    dst_flat.view(n // 32, k // 16, 16, 32).copy_(src2d.view(k // 16, 16, n // 32, 32).permute(2, 0, 1, 3))
 
 
-def prepare_w1_fp8(w1_int8, s1_f, fmt, nd_payload=False):
-    """w1 logical [nle, K, N] int8 (+ per-channel scales s1_f [nle, N]) ->
-    (fp8 payload tensor, logical shape kept, zN storage; MX scale uint8 [nle,
-    kb*2*N] in the official [kbPair, N, 2] RowMajor-B layout the kernel's Nd2Nz
-    staging expects; fp32 dequant [nle, K, N] for the reference).  The
-    per-channel scale is folded into the fp8 values BEFORE quantization (e8m0
-    absorbs any magnitude) so the fp8 chain computes the same math as the int8
-    one; without it y1/y2 run ~1e5x larger and the fp16 gmC2 overflows."""
+def _zn_payload_into(dst, src):
+    """Fill a preallocated [nle, K, N] payload with each expert's zN bytes, one at a time."""
+    for l in range(src.shape[0]):
+        expert = src[l] if src[l].dtype is dst.dtype else src[l].to(dst.dtype)
+        _zn_swizzle_into(dst[l].reshape(-1), expert)
+    return dst
+
+
+def prepare_w1_fp8(w, s_f, fmt, nd_payload=False, check_exact=False, weight_scope=_pool_weight_scope):
+    """Pack logical [nle, K, N] weights into the MXFP8 ABI one expert at a time.
+
+    Returns (payload [nle, N, K], e8m0 scale [nle, N*kb_pad]). The ABI tensors are
+    allocated inside weight_scope (the symmetric pool) so peers can prefetch them by
+    GVA; the per-channel fold, the quantize temporaries and the dequant check stay
+    native and are O(one expert), so the pool peak is exactly the ABI size. The
+    per-channel scale is folded into the fp8 values BEFORE quantization (e8m0 absorbs
+    any magnitude) so the fp8 chain computes the same math as the int8 one; without it
+    y1/y2 run ~1e5x larger and the fp16 gmC2 overflows."""
     p = _FP8_PARAMS[fmt]
-    nle, k_dim, n_dim = w1_int8.shape
-    kb = (k_dim + 31) // 32
+    nle, k_dim, n_dim = w.shape
+    kb = _mx_scale_pad(k_dim)
     assert n_dim % 2 == 0 and k_dim % 64 == 0, "MX weight1 needs even N and K%64==0"
-    pays, sbs, deqs = [], [], []
+    with weight_scope():
+        payload = torch.empty((nle, n_dim, k_dim), dtype=p["dtype"], device=w.device)
+        mx_scale = torch.empty((nle, n_dim * kb), dtype=torch.uint8, device=w.device)
     for l in range(nle):
-        w_scaled = w1_int8[l].float() * s1_f[l].unsqueeze(0)  # fold per-channel scale
-        payload, e, deq = mx_quant_along(w_scaled, fmt, axis=0)  # blocks along K
+        w_scaled = w[l].float() * s_f[l].unsqueeze(0)  # fold per-channel scale
+        payload_l, e, deq = mx_quant_along(w_scaled, fmt, axis=0)  # blocks along K
+        if check_exact and not torch.equal(deq, w[l].float()):
+            raise AssertionError(f"exact fp8 value table is not quantization-invariant, expert {l}")
         if nd_payload:
             # Official LayoutTagB=ColumnMajor ND storage: [n, k] linear bytes.
-            pays.append(payload.t().contiguous().view(torch.uint8))
+            payload[l].copy_(payload_l.t())
         else:
-            sw = _zn_swizzle_2d(payload.view(torch.uint8))
-            pays.append(sw)
-        # B scale e8m0 packed per k-tile in the nN L1 byte order
-        # [kTile][nGroup][pair][16n][2]; plain DataCopy staging (no Nd2Nz),
-        # L1 K 256 -> capKb 8 -> 4 pairs per tile.
+            _zn_swizzle_into(payload[l].reshape(-1), payload_l)
+        # B scale e8m0 in the official ColumnMajor-isB GM layout [N, kbRow] with kb
+        # padded to k-tile capacity; staged via the Dn2Nz MxScaleB-ColumnMajor
+        # specialization, no repack.
         sb = (e + 127).clamp(0, 254).to(torch.uint8)  # [N, kb] biased e8m0 bytes
-        pairs = kb // 2
-        tile_pairs = 4  # kernel MX capacity: L1 K 256 -> capKb 8 -> 4 pairs per tile
-        tiles = (pairs + tile_pairs - 1) // tile_pairs
-        if pairs % tile_pairs != 0:
-            # Pad dead kb columns to full pair capacity so every k-tile stages whole.
-            pad_kb = tiles * tile_pairs * 2 - kb
-            sb = torch.nn.functional.pad(sb, (0, pad_kb))
-            pairs = tiles * tile_pairs
-        # Official ColumnMajor-isB GM layout: [N, kbRow] with kb padded to tile
-        # capacity; staged via the Dn2Nz MxScaleB-ColumnMajor specialization, no repack.
-        sbs.append(sb.contiguous().view(-1))
-        deqs.append(deq)
-    # [nle, N, K] view: the fp8 host/adaptor reads N from shape[1]; the zN bytes
-    # are a permutation of the K*N region - the kernel takes pointer + tiling only.
-    out_view = (nle, n_dim, k_dim)
-    w1_nz = torch.stack(pays).view(p["dtype"]).view(*out_view).contiguous()
-    s1_mx = torch.stack(sbs).contiguous()
-    w1_deq = torch.stack(deqs).contiguous()
-    return w1_nz, s1_mx, w1_deq
+        if kb > sb.shape[-1]:
+            sb = torch.nn.functional.pad(sb, (0, kb - sb.shape[-1]))
+        mx_scale[l].copy_(sb.reshape(-1))
+    return payload, mx_scale
+
+
+def prepare_w1_int8(w, s_f, weight_scope=_pool_weight_scope):
+    """int8 ABI: zN payload [nle, K, N] + per-channel int64 scale, both pool-resident."""
+    nle, k_dim, n_dim = w.shape
+    with weight_scope():
+        payload = torch.empty((nle, k_dim, n_dim), dtype=torch.int8, device=w.device)
+        scale = scale_from_float_to_int64(s_f).contiguous()
+    _zn_payload_into(payload, w)
+    return payload, scale
+
+
+def prepare_w1_fp4_pooled(w, s_f, check_exact=False, weight_scope=_pool_weight_scope):
+    """FP4 ABI: payload/scales allocated in the pool, packing stays chunked and native."""
+    nle, k_dim, n_dim = w.shape
+    with weight_scope():
+        payload = torch.empty((nle, n_dim, k_dim // 2), dtype=torch.uint8, device=w.device)
+        scales = torch.empty((nle, n_dim * _mx_scale_pad(k_dim)), dtype=torch.uint8, device=w.device)
+    return prepare_w1_fp4(w, s_f, check_exact=check_exact, payload=payload, scales=scales)
 
 
 def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
@@ -237,16 +394,14 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
               f"{bs * num_topk // num_experts} (+1 for first {bs * num_topk % num_experts} of own block)",
               file=sys.stdout, flush=True)
     esc = torch.rand((bs, num_topk), dtype=torch.float32, device="npu")
+    # x/eid/esc and the weight sources stay native (local-only); each packer allocates
+    # only its final ABI tensors inside the pool scope and keeps every transient O(one expert).
     g2_dim = ffn_dim // 2
     w1 = torch.randint(-16, 16, (nle, hidden, ffn_dim), dtype=torch.int8, device="npu")
     s1_f = torch.rand((nle, ffn_dim), dtype=torch.float32, device="npu") * 0.003 + 0.0015
     if os.environ.get("ZBAL_W1_EYE", "") not in ("", "0"):
-        # B-leg oracle: B[k, n] = delta(k, n - shift) (MX-exact on one nonzero).
-        # With the ONEHOT x, gmC row t must be 4.0 at column t+shift; the kmap fit
-        # returns best-k == t iff the whole GEMM path (A leg, B leg, scales, C
-        # write) is sound - a structural pattern independent of t convicts the
-        # staging. ZBAL_W1_EYE=<shift> shifts the diagonal. Downstream stages are
-        # meaningless under this override; only gmC probes matter.
+        # B-leg oracle: B[k, n] = delta(k, n - shift), so with the ONEHOT x gmC row t must
+        # be 4.0 at column t+shift. Only gmC probes matter under this override.
         v_shift = os.environ.get("ZBAL_W1_EYE", "1")
         eye_shift = int(v_shift) if v_shift.isdigit() else 0
         w1 = torch.zeros((nle, hidden, ffn_dim), dtype=torch.int8, device="npu")
@@ -256,26 +411,22 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
         s1_f = torch.ones((nle, ffn_dim), dtype=torch.float32, device="npu")
     w2 = torch.randint(-16, 16, (nle, g2_dim, hidden), dtype=torch.int8, device="npu")
     s2_f = torch.rand((nle, hidden), dtype=torch.float32, device="npu") * 0.003 + 0.0015
-    s1 = scale_from_float_to_int64(s1_f).contiguous()
-    s2 = scale_from_float_to_int64(s2_f).contiguous()
     if W4A8:
-        w1_nz, s1 = prepare_w1_fp4(w1, s1_f)
-        w2_nz, s2 = prepare_w1_fp4(w2, s2_f)
+        w1_nz, s1 = prepare_w1_fp4_pooled(w1, s1_f)
+        w2_nz, s2 = prepare_w1_fp4_pooled(w2, s2_f)
     elif W1_FP8_FMT is not None:
-        # The 3510 official Gmm1/Gmm2OfficialMx LayoutTagB=ColumnMajor expects
-        # ND [n, k] storage; ZBAL_FP8_ND_B=0 falls back to the zN packing (A/B check).
+        # LayoutTagB=ColumnMajor wants ND [n, k]; ZBAL_FP8_ND_B=0 falls back to zN packing.
         nd_b = os.environ.get("ZBAL_FP8_ND_B", "1") not in ("", "0")
-        w1_nz, s1, w1_deq_tmp = prepare_w1_fp8(w1, s1_f, W1_FP8_FMT, nd_payload=nd_b)
-        del w1_deq_tmp  # 3.75GB fp32 per rank; the reference dequantizes lazily
-        w2_nz, s2, _ = prepare_w1_fp8(w2, s2_f, W1_FP8_FMT, nd_payload=nd_b)
+        w1_nz, s1 = prepare_w1_fp8(w1, s1_f, W1_FP8_FMT, nd_payload=nd_b)
+        w2_nz, s2 = prepare_w1_fp8(w2, s2_f, W1_FP8_FMT, nd_payload=nd_b)
         # e8m0=255 census: 255 -> 2^128 -> fp16 inf on hardware (correlates with gmC tile inf).
         s1u = s1.view(torch.uint8)
         n255 = int((s1u == 255).sum())
         pos = (s1u == 255).nonzero().flatten()[:8].tolist()
         print(f"FP8P s1mx255: n={n255}/{s1u.numel()} first={pos}", file=sys.stdout, flush=True)
     else:
-        w1_nz = torch_npu.npu_format_cast(w1, 29)
-        w2_nz = torch_npu.npu_format_cast(w2, 29)
+        w1_nz, s1 = prepare_w1_int8(w1, s1_f)
+        w2_nz, s2 = prepare_w1_int8(w2, s2_f)
     return x, eid, esc, w1_nz, s1, s1_f, w2_nz, s2, s2_f, nle
 
 
@@ -336,7 +487,25 @@ def _bench_chunked(fn, kernel_name, num_iters, chunk):
     return raw_s
 
 
-def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks):
+_STATS_GLOO = None
+
+
+def _stats_gloo_group():
+    """CPU gloo subgroup for exchanging host-side stats.
+
+    zbal PG device collectives were built for the takeover mode where every
+    torch tensor lives in the symmetric window; in pool-only mode the helper
+    tensors all_gather_object allocates are native HBM and the gathered bytes
+    come back garbage (EOFError, absurd alloc sizes). gloo moves pure-CPU
+    pickle bytes and is unaffected. new_group is collective: every rank calls
+    kineto_stats the same number of times, so creation order matches."""
+    global _STATS_GLOO
+    if _STATS_GLOO is None:
+        _STATS_GLOO = dist.new_group(backend="gloo")
+    return _STATS_GLOO
+
+
+def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks, rank):
     """Warmup + profiler-measured bench → aggregated avg/min/max/p95 across all ranks.
 
     ZBAL_CMP_PROF_CHUNK caps the recorded launches per profiler session (default
@@ -354,10 +523,8 @@ def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks):
         logging.info(f"[trace] {kernel_name}: pre-bench barrier ok, chunk={chunk}")
     raw_s = _bench_chunked(fn, kernel_name, num_iters, chunk)
     raw_us = [d * 1e6 for d in raw_s]
-    # Gather unsorted (chronological order preserved) so we can pair iterations
-    # across ranks by index.
     all_raw = [None] * num_ranks
-    dist.all_gather_object(all_raw, raw_us)
+    dist.all_gather_object(all_raw, raw_us, group=_stats_gloo_group())
     return aggregate_cross_rank(all_raw, num_iters)
 
 
@@ -945,7 +1112,9 @@ def _exact_params():
 def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     """Special-tensor inputs and logical weights for the closed-form check.
     Returns (par, cols, eid, esc, x, w1, w2, amp) where amp[t] scales token t's
-    contribution (1 everywhere outside the mixed family)."""
+    contribution (1 everywhere outside the mixed family). Everything here is native:
+    the fp32 weight material is a load-time source, and _exact_pack streams it into
+    pool-resident ABI tensors one expert at a time."""
     nle, g2 = ne // num_ranks, ffn // 2
     par = _exact_params()
     cols = (1 + torch.arange(bs) * num_ranks + rank) % (h - 2)
@@ -992,8 +1161,7 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     d = torch.arange(g2, device="npu")
     w2[:, d, d] = par["diag"]
     if family == "mixed":
-        # Elementwise sign flip: a tensor-valued diagonal assignment would route
-        # through aclnnIndexPutImpl again (see the x construction note).
+        # Elementwise: a tensor-valued diagonal write routes through aclnnIndexPutImpl.
         signs = torch.where(torch.arange(h, device="npu") % 2 == 0, 1.0, -1.0)
         w2 = w2 * signs
     return par, cols, eid, esc, x, w1, w2, amp
@@ -1001,21 +1169,20 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
 
 def _exact_pack(w1, w2, nle, h, ffn):
     """Pack per op convention (int8 zN / fp8 ND+e8m0) and self-check that the
-    value table survives the packer's quantization bit-exactly."""
+    value table survives the packer's quantization bit-exactly. The ABI tensors are
+    the only pool residents; the fp32 sources and every packing transient stay native."""
+    ones1 = torch.ones((nle, ffn), device=w1.device)
+    ones2 = torch.ones((nle, h), device=w2.device)
     if W4A8:
-        w1p, s1 = prepare_w1_fp4(w1, torch.ones((nle, ffn), device=w1.device), check_exact=True)
-        w2p, s2 = prepare_w1_fp4(w2, torch.ones((nle, h), device=w2.device), check_exact=True)
+        w1p, s1 = prepare_w1_fp4_pooled(w1, ones1, check_exact=True)
+        w2p, s2 = prepare_w1_fp4_pooled(w2, ones2, check_exact=True)
         return w1p, s1, w2p, s2
     if W1_FP8_FMT is None:
-        w1p = torch_npu.npu_format_cast(w1.to(torch.int8), 29)
-        w2p = torch_npu.npu_format_cast(w2.to(torch.int8), 29)
-        s1 = scale_from_float_to_int64(torch.ones((nle, ffn), device="npu")).contiguous()
-        s2 = scale_from_float_to_int64(torch.ones((nle, h), device="npu")).contiguous()
+        w1p, s1 = prepare_w1_int8(w1, ones1)
+        w2p, s2 = prepare_w1_int8(w2, ones2)
         return w1p, s1, w2p, s2
-    w1p, s1, deq1 = prepare_w1_fp8(w1, torch.ones((nle, ffn), device="npu"), W1_FP8_FMT, nd_payload=True)
-    w2p, s2, deq2 = prepare_w1_fp8(w2, torch.ones((nle, h), device="npu"), W1_FP8_FMT, nd_payload=True)
-    if not (torch.equal(deq1, w1) and torch.equal(deq2, w2)):
-        raise AssertionError("exact fp8 value table is not quantization-invariant; construction bug")
+    w1p, s1 = prepare_w1_fp8(w1, ones1, W1_FP8_FMT, nd_payload=True, check_exact=True)
+    w2p, s2 = prepare_w1_fp8(w2, ones2, W1_FP8_FMT, nd_payload=True, check_exact=True)
     return w1p, s1, w2p, s2
 
 
@@ -1091,7 +1258,7 @@ def _exact_report_bad(rank, got, exp, cols, nle, g2, limit=4):
 
 
 
-def run_state_check(buf, rank, num_ranks, args):
+def run_state_check(buf, rank, num_ranks, args, pool_ctx):
     """Reuse one communicator across formats, dtypes, scenarios, shapes, and a rejected call."""
     global W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT
     original = W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT
@@ -1113,6 +1280,7 @@ def run_state_check(buf, rank, num_ranks, args):
             nle = ne // num_ranks
             par, cols, eid, esc, x, w1, w2, amp = _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk)
             w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn)
+            del w1, w2  # fp32 sources are dead once packed; keep one ABI set in the pool at a time
             expected = _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle)
             counts = _exact_expected_counts(bs, tk, ne, nle, num_ranks)
             counts = counts[rank * nle:(rank + 1) * nle].to(x.device)
@@ -1136,11 +1304,15 @@ def run_state_check(buf, rank, num_ranks, args):
                         raise AssertionError(f"state check failed: variant={index} repeat={repeat} capacity={capacity}")
             print(f"STATE rank={rank} variant={index} w4a8={W4A8} fp8={W1_FP8_FMT} x={X_DTYPE} "
                   f"mode={MODE} M={bs} K={h} N={ffn} swiglu_limit={SWIGLU_LIMIT} PASS", flush=True)
+            # Release this variant's pool set before the next variant allocates its own,
+            # so the pool only ever holds one ABI set during the sweep.
+            del w1p, s1, w2p, s2, call, expected, counts, got
+            torch.npu.empty_cache()
     finally:
         W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT = original
 
 
-def run_exact_check(rank, num_ranks, args, buf):
+def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
     """--check-exact flow: build special tensors, run the op, compare against
     the closed-form expectation with zero tolerance.  Fails with a nonzero
     exit code. W4A8 --check-precision also enforces its verdict."""
@@ -1161,7 +1333,20 @@ def run_exact_check(rank, num_ranks, args, buf):
         _routing_stat_line(f"exact-{pattern}", rank, eid, ne)
     if W1_FP8_FMT is not None and not torch.equal(mx_quant_along(x, W1_FP8_FMT, axis=1)[2], x):
         raise AssertionError("exact x value table is not MX-quantization-invariant; construction bug")
+    pack_base = torch.npu.memory_allocated()
+    reset_peak = getattr(torch.npu, "reset_peak_memory_stats", None)
+    if reset_peak is not None:
+        reset_peak()
     w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn)
+    # The packer streams one expert at a time, so the native peak must stay a few
+    # expert-sized temporaries above the source weights (an aggregated stack of any
+    # kind - the old pays/deqs path - would show up here as an nle-sized jump).
+    max_alloc = getattr(torch.npu, "max_memory_allocated", None)
+    if max_alloc is not None:
+        transient = max_alloc() - pack_base
+        one_expert = h * ffn * 4
+        print(f"EXACTPACK rank={rank} pack_transient_mib={transient / 2**20:.0f} "
+              f"one_expert_mib={one_expert / 2**20:.0f}", file=sys.stdout, flush=True)
     # The fp32 reference weights are dead once packed.  At t=16384 the
     # maxOutputSize workspace (~53 GiB) shares the exchange slice with the
     # test tensors, so the 4.2 GiB they hold decides whether the launch fits.
@@ -1177,8 +1362,12 @@ def run_exact_check(rank, num_ranks, args, buf):
     maxout = int(os.environ.get("ZBAL_EXACT_MAXOUT", str(bs * tk * num_ranks)))
     print(f"EXACTMAXOUT rank={rank} default={bs * tk * num_ranks} tight={tight} using={maxout}",
           file=sys.stdout, flush=True)
+    buf.malloc_dfc_workspace(pool_ctx["ws_bytes"])
+    print(f"POOLWS rank={rank} allocated={buf.dfc_workspace_bytes}", file=sys.stdout, flush=True)
+    report_pool_stats(rank, "exact-weights",
+                      _pool_resident_bytes(buf.dfc_workspace_bytes, w1p, s1, w2p, s2))
     if args.check_state:
-        run_state_check(buf, rank, num_ranks, args)
+        run_state_check(buf, rank, num_ranks, args, pool_ctx)
 
     def fn(synchronize_ranks=True):
         if synchronize_ranks:
@@ -1274,7 +1463,7 @@ def run_deep_ep(local_rank, num_local_ranks, args):
             num_max_dispatch_tokens_per_rank=max_out,
             num_experts=ne, quant_mode=1, fuse_mode=FuseMode.DISPATCH_FFN_COMBINE)
 
-    stats = kineto_stats(fn, "DispatchFFNCombine", args.num_warmups, args.num_iters, num_ranks)
+    stats = kineto_stats(fn, "DispatchFFNCombine", args.num_warmups, args.num_iters, num_ranks, rank)
     if args.single_backend:
         if rank == 0:
             print(f"RESULT backend=deep-ep avg_us={stats['avg']:.1f} min_us={stats['min']:.1f} max_us={stats['max']:.1f} p95_us={stats['p95']:.1f}",
@@ -1601,7 +1790,18 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         raise SystemExit(f"--mode decode only supports zbal-dfc, got {backend_name}")
     install_hang_watchdog()
     _t0 = time.time()
-    _, _, group = init_dist(local_rank, num_local_ranks, "zbal")
+    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
+    # The state-check sweep feeds one Buffer several shapes and the workspace is fixed at the
+    # first allocation, so both the pool and the reserve are sized for the largest variant.
+    ws_bs, ws_h, ws_ffn = _state_check_max_shape(args)
+    # Pool sizing must precede init_dist (the window is eager-committed at bootstrap);
+    # maxout is read from env so the reserved workspace and the pool agree on geometry.
+    maxout_env = "ZBAL_EXACT_MAXOUT" if args.check_exact else "ZBAL_CMP_MAXOUT"
+    maxout = int(os.environ.get(maxout_env, str(ws_bs * tk * num_ranks)))
+    pool_ctx = _dfc_pool_ctx(local_rank, args, ws_bs, ws_h, ws_ffn, ne, tk, num_ranks, maxout)
+    print(f"POOLCFG rank={rank} ws={pool_ctx['ws_bytes']} weights={pool_ctx['weights_bytes']} "
+          f"slack={pool_ctx['slack']} pool_bytes={pool_ctx['pool_bytes']}", file=sys.stdout, flush=True)
+    _, _, group = init_dist(local_rank, num_local_ranks, "zbal", pool_bytes=pool_ctx["pool_bytes"])
     from zbal import Buffer
     # Finish communicator initialization before per-rank CPU packing can delay bootstrap peers.
     buf = Buffer(group, num_nvl_bytes=0, num_rdma_bytes=0, low_latency_mode=False)
@@ -1611,13 +1811,9 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     if args.check_exact:
         if backend_name != "zbal-dfc":
             raise SystemExit(f"--check-exact only supports zbal-dfc, got {backend_name}")
-        return run_exact_check(rank, num_ranks, args, buf)
-    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
-    max_out = bs * tk * num_ranks
-    # Diagnostic override: the balance arm rewrites maxOutputSize to W(TK) in the
-    # adaptor, so pinning it here lets the balance-off arm run on the same
-    # geometry (isolates the workspace shape from the balance code path).
-    max_out = int(os.environ.get("ZBAL_CMP_MAXOUT", str(max_out)))
+        return run_exact_check(rank, num_ranks, args, buf, pool_ctx)
+    # ZBAL_CMP_MAXOUT pins maxOutputSize so the balance-off arm runs on the same geometry.
+    max_out = maxout
     tag = f"h{h}_f{ffn}_ep{num_ranks}_bs{bs}_e{ne}_k{tk}"
     logging.info(f"[rank {rank}] Config: {tag}  backend: {backend_name}")
 
@@ -1639,6 +1835,13 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
     if backend_name == "zbal-dfc":
+        # Allocate the resident workspace up front: the pool was sized for it, so a bad
+        # estimate fails fast here instead of at the first launch.
+        buf.malloc_dfc_workspace(pool_ctx["ws_bytes"])
+        logging.info(f"[rank {rank}] dfc resident workspace allocated "
+                     f"{pool_ctx['ws_bytes']} bytes, capacity={buf.dfc_workspace_bytes}")
+        report_pool_stats(rank, "perf-weights",
+                          _pool_resident_bytes(buf.dfc_workspace_bytes, w1_nz, s1, w2_nz, s2))
         if BALANCE_TK > 0:
             logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK}")
         n_calls = 0
@@ -1770,7 +1973,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         return
 
     logging.info(f"[rank {rank}] Benchmarking {backend_name}...")
-    result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks)
+    result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks, rank)
 
     if args.single_backend:
         if rank == 0:

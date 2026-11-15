@@ -70,6 +70,24 @@ public:
     ZResult Free(void *ptr) noexcept;
 
     /**
+     * @brief Allocate straight from the heap, bypassing the block cache (pool-only mode)
+     *
+     * @param devPtr         [in] ptr of memory pointer wanted to be allocated
+     * @param device         [in] device id
+     * @param size           [in] allocate size
+     * @return 0 if successful
+     */
+    ZResult AllocateStatic(void **devPtr, int device, size_t size) noexcept;
+
+    /**
+     * @brief Free a pointer returned by <i>AllocateStatic</i>; the owning heap is found by probing devices
+     *
+     * @param ptr          [in] memory pointer allocated by <i>AllocateStatic</i>
+     * @return 0 if successful
+     */
+    ZResult FreeStatic(void *ptr) noexcept;
+
+    /**
      * @brief free cached memory
      *
      * @param check_error  [in] assert when aclrt func error
@@ -218,6 +236,8 @@ ZBAL_API void *sma_get_base_addr(int device = -1);
 ZBAL_API void sma_init_heap(void *base_ptr, uint64_t local_mem_size);
 
 ZBAL_API void sma_get_heap_stats(size_t &in_used_size, size_t &total_size, int device = -1);
+
+ZBAL_API void sma_get_heap_peak(size_t &in_peak_size, int device = -1);
 }
 
 void sma_record_memory_history(std::optional<std::string> enabled, int64_t max_entries);

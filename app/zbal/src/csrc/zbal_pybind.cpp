@@ -155,6 +155,10 @@ void pybind11_functions(py::module_ &m)
     m.def("zbal_bootstrap", &zbal_bootstrap_wrapper);
     m.def("zbal_unbootstrap", &zbal_unbootstrap);
     m.def("zbal_set_logger_level", &zbal_set_logger_level);
+    m.def(
+        "zbal_set_static_pool_mode", [](bool enabled) {
+            zbal::sma::SMAConfig::set_static_pool_mode(enabled);
+        }, py::arg("enabled"), "Allocate the symmetric pool straight from the heap (pool-only mode).");
     m.def("zbal_version", &zbal_version);
 
     // communicator
@@ -169,6 +173,20 @@ void pybind11_functions(py::module_ &m)
     m.def("zbal_comm_destroy_all", &zbal_comm_destroy_all);
     m.def("zbal_comm_destroy",
           [](uintptr_t comm, uint32_t flags) { return zbal_comm_destroy(reinterpret_cast<zbal_comm_t>(comm), flags); });
+
+    // Pool-only mode init creates no communicator, and the deepep adaptor reuses communicators
+    // by name, so the world communicator is created explicitly from the Python side.
+    m.def("zbal_create_world_comm", [](const std::string &name, int worldSize, int rankId) {
+        zbal_comm_options_t options{};
+        options.name = const_cast<char *>(name.c_str());
+        options.backendType = ZBAL_ASCEND_NPU;
+        options.isWorldGroup = 1;
+        options.groupSize = static_cast<uint16_t>(worldSize);
+        options.groupRankId = static_cast<uint16_t>(rankId);
+        zbal_comm_t comm = nullptr;
+        auto ret = zbal_comm_create(&options, &comm);
+        return std::make_tuple(ret, reinterpret_cast<uintptr_t>(comm));
+    });
 }
 
 void pybind11_bootstrap(py::module_ &m)
@@ -209,6 +227,20 @@ void pybind11_allocator(pybind11::module_ &m)
         },
         pybind11::arg("device") = -1,
         "get heap stats, return (used_size, total_size), return zero if heap is not inited");
+
+    m.def(
+        "get_heap_peak",
+        [](int device) {
+            size_t in_peak_size = 0;
+            if (!zbal::sma::SMAConfig::use_sma_allocator()) {
+                // The dma heap keeps no high-water mark; pool-only mode always runs on sma.
+                return in_peak_size;
+            }
+            sma_get_heap_peak(in_peak_size, device);
+            return in_peak_size;
+        },
+        pybind11::arg("device") = -1,
+        "get peak heap usage in bytes since init, return zero if heap is not inited");
 
     m.def(
         "dump_snapshot",

@@ -53,6 +53,22 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
         .def("clean_low_latency_buffer", &zbal::adaptor::deep_ep::Buffer::clean_low_latency_buffer)
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
         .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine)
+        .def(
+            "malloc_dfc_workspace",
+            [](const zbal::adaptor::deep_ep::Buffer &self, int64_t bytes) { (void)self.EnsureDfcWorkspace(bytes); },
+            py::arg("bytes"),
+            "Allocate the resident dfc workspace (call before the KV cache split); the size is fixed.")
+        .def("dfc_workspace_bytes", &zbal::adaptor::deep_ep::Buffer::DfcWorkspaceBytes,
+             "Current resident dfc workspace capacity in bytes (0 = not allocated).")
 #endif
         ;
+
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    m.def("get_dfc_workspace_size", &zbal::adaptor::deep_ep::GetDfcWorkspaceSize,
+          py::arg("bs"), py::arg("h"), py::arg("ffn_dim"), py::arg("num_local_experts"), py::arg("ep_rank_size"),
+          py::arg("topk"), py::arg("max_output_size") = -1, py::arg("scenario_mode") = 0, py::arg("quant_mode") = 1,
+          "Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.\n"
+          "max_output_size < 0 means bs * topk; when balance is enabled the rows follow W(TK) as the launch does.\n"
+          "quant_mode selects the route whose payload widths size the row and slot buffers.");
+#endif
 }

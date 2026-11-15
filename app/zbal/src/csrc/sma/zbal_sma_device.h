@@ -140,6 +140,26 @@ public:
     {
         return mem_heap_pool_->getInUsedSize();
     };
+    inline uint64_t getHeapPeakUsedSize()
+    {
+        return mem_heap_pool_->getPeakUsedSize();
+    };
+
+    // Static pool mode: one slice straight from the heap, aligned and sized to the torch block size. No
+    // block cache and no size-class rounding, so the pool carries no per-allocation padding.
+    void *heapAllocateStatic(uint64_t size) noexcept
+    {
+        if (mem_heap_pool_ == nullptr || !mem_heap_pool_->isInitialized() || size == 0) {
+            return nullptr;
+        }
+        const uint64_t aligned = kMinBlockSize * ((size + kMinBlockSize - 1) / kMinBlockSize);
+        return mem_heap_pool_->alignedAllocate(kMinBlockSize, aligned);
+    }
+
+    inline int32_t heapReleaseStatic(void *ptr) noexcept
+    {
+        return (mem_heap_pool_ == nullptr) ? -1 : mem_heap_pool_->release(ptr);
+    }
 
     // attach observer functions
     void attachSnapShotObserver(TraceObserver trace_ob_func, SegmentObserver segment_ob_func);

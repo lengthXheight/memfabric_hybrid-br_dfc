@@ -16,8 +16,8 @@ import torch_npu
 logger = logging.getLogger(__name__)
 
 
-def register_zbal(local_rank, rank, world_size, ip, port):
-    from zbal import zbal_init, zbal_set_logger_level
+def register_zbal(local_rank, rank, world_size, ip, port, pool_bytes=None):
+    from zbal import zbal_init, zbal_init_static_pool, zbal_set_logger_level
 
     # 60 GB default exchange-memory slice (raised from 40 GB, 2026-10-15:
     # t=16384 base runs size the workspace by the maxOut worst case - fp8 needs
@@ -39,16 +39,25 @@ def register_zbal(local_rank, rank, world_size, ip, port):
     g_ip_port = f"tcp://{ip}:{os.getenv('ZBAL_STORE_PORT', '23350')}"
     zbal_set_logger_level(3)
 
-    zbal_init(world_size, local_rank, rank, device_mem_size=local_mem_size,
-              comm_meta_space_size=local_meta_size,
-              ip_port=g_ip_port)
+    if pool_bytes is not None:
+        # Pool-only mode: caller-sized symmetric pool, torch keeps its native allocator.
+        zbal_init_static_pool(world_size, local_rank, rank, pool_bytes,
+                       comm_meta_space_size=local_meta_size,
+                       ip_port=g_ip_port)
+    else:
+        zbal_init(world_size, local_rank, rank, device_mem_size=local_mem_size,
+                  comm_meta_space_size=local_meta_size,
+                  ip_port=g_ip_port)
     meta_addr = 0
 
     npu_tensor = torch.zeros(10, device="npu")
-    logging.info(f"rank[{rank}] register zbal, {meta_addr=} {local_mem_size=} {local_meta_size=} {npu_tensor=}")
+    mode = "pool" if pool_bytes is not None else "takeover"
+    logging.info(f"rank[{rank}] register zbal mode={mode} pool_bytes={pool_bytes} "
+                 f"slice={local_mem_size if pool_bytes is None else '-'} "
+                 f"{meta_addr=} {local_meta_size=} {npu_tensor=}")
 
 
-def init_dist(local_rank: int, num_local_ranks: int, backend="zbal"):
+def init_dist(local_rank: int, num_local_ranks: int, backend="zbal", pool_bytes=None):
     # NOTES: you may rewrite this function with your own cluster settings
     ip = os.getenv("MASTER_ADDR", "127.0.0.1")
     port = int(os.getenv("MASTER_PORT", "8365"))
@@ -58,7 +67,7 @@ def init_dist(local_rank: int, num_local_ranks: int, backend="zbal"):
     global_rank = node_rank * num_local_ranks + local_rank
     world_size = num_nodes * num_local_ranks
     if backend == "zbal":
-        register_zbal(local_rank, global_rank, world_size, ip, port)
+        register_zbal(local_rank, global_rank, world_size, ip, port, pool_bytes=pool_bytes)
 
     torch.npu.set_device(local_rank)
     device = torch.device(f"npu:{local_rank}")

@@ -11,6 +11,8 @@
  */
 
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/core/npu/NPUEvent.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
@@ -19,6 +21,9 @@
 #include "zbal_dfc_layout.h"
 #include "zbal_quant_route.h"
 #include "zbal_operations.h"
+#include "zbal_bootstrap.h"
+#include "zbal_mem_allocator.h"
+#include "zbal_sma_config.h"
 #include "dl_cann_api.h"
 #include "zbal_deepep.h"
 
@@ -30,6 +35,25 @@ constexpr uint32_t kMxBlockSize = 32;
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
 // Workspace size constant (must match the host-side kSystemNeedWorkspace)
 static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
+
+// Reported granularity: callers budget HBM in whole 2 MiB slices.
+static constexpr size_t kDfcWorkspaceAlignBytes = 2 * 1024 * 1024;
+
+// Balance-path row capacity W(TK): the max of the tail / expert / tail+expert branches below,
+// up to ~R times tighter than R*CAP. Identity survives only through the device payback gate.
+static int64_t DfcBalanceMaxOutputSize(int64_t cap, int64_t balanceToken, int64_t epRankSize,
+                                       int64_t numLocalExperts)
+{
+    const int64_t minTkCap = std::min(balanceToken, cap);
+    const int64_t tail = cap + (epRankSize - 1) * minTkCap;
+    const int64_t expertRaw = numLocalExperts * balanceToken;
+    const int64_t expertCap = epRankSize * cap;
+    const int64_t expertBranch = std::min(expertRaw, expertCap);
+    const int64_t tailPlusExpert = cap + (epRankSize - 1 + numLocalExperts) * minTkCap;
+    int64_t wtk = std::max(tail, expertBranch);
+    wtk = std::max(wtk, tailPlusExpert);
+    return wtk;
+}
 
 // Prefetch slot budget; lockstep with BalanceSlotCnt (device policy + host copy), uncapped on purpose.
 static uint32_t DfcBalanceSlotCnt(uint32_t R, uint32_t epr)
@@ -160,6 +184,110 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
         static_cast<size_t>(aicNum * 2) * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
 
     return kDfcSystemNeedWorkspace + cocWorkspace + initRoutingWorkspace;
+}
+
+// Every shape narrows to uint32 inside the size formula, so out-of-range values must fail here.
+static void CheckDfcWorkspaceShape(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLocalExperts,
+                                   int64_t epRankSize, int64_t topk)
+{
+    constexpr int64_t u32Max = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    auto reject = [&](const char *what) {
+        ZBAL_LOG_ERROR("dfc workspace shape: " << what << ", bs=" << bs << " h=" << h << " ffnDim=" << ffnDim
+                       << " numLocalExperts=" << numLocalExperts << " epRankSize=" << epRankSize << " topk=" << topk);
+        throw std::invalid_argument(std::string("dispatch_ffn_combine workspace: ") + what);
+    };
+    if (bs <= 0 || bs > u32Max) {
+        reject("bs must be in [1, UINT32_MAX]");
+    }
+    if (h <= 0 || h > u32Max) {
+        reject("h must be in [1, UINT32_MAX]");
+    }
+    if (ffnDim <= 0 || ffnDim > u32Max) {
+        reject("ffn_dim must be in [1, UINT32_MAX]");
+    }
+    if (numLocalExperts <= 0 || numLocalExperts > u32Max) {
+        reject("num_local_experts must be in [1, UINT32_MAX]");
+    }
+    if (epRankSize <= 0 || epRankSize > u32Max) {
+        reject("ep_rank_size must be in [1, UINT32_MAX]");
+    }
+    if (topk <= 0 || topk > u32Max) {
+        reject("topk must be in [1, UINT32_MAX]");
+    }
+    if (bs > u32Max / topk) {
+        reject("bs * topk must be in [1, UINT32_MAX]");
+    }
+}
+
+// Row capacity the workspace is sized for: with balance on the launch uses the W(TK) bound.
+static int64_t ResolveDfcWorkspaceRows(int64_t cap, int64_t maxOutputSize, int64_t balanceToken, int64_t epRankSize,
+                                       int64_t numLocalExperts, int64_t scenarioMode)
+{
+    constexpr int64_t u32Max = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+    if (balanceToken < 0 || balanceToken > 0xFFFF) {
+        ZBAL_LOG_ERROR("invalid balanceToken=" << balanceToken << " outside 1..65535"
+                       << ", scenarioMode=" << scenarioMode);
+        throw std::invalid_argument("dispatch_ffn_combine workspace: invalid ZBAL_DFC_BALANCE_TOKEN");
+    }
+    if (maxOutputSize < 0) {
+        maxOutputSize = cap;
+    }
+    if (balanceToken > 0) {
+        if (maxOutputSize < cap) {
+            ZBAL_LOG_ERROR("maxOutputSize=" << maxOutputSize << " does not cover bs*topk="
+                           << cap << ", balanceToken=" << balanceToken);
+            throw std::invalid_argument("dispatch_ffn_combine workspace: max_output_size must cover bs * topk "
+                                        "when balance is enabled");
+        }
+        maxOutputSize = DfcBalanceMaxOutputSize(cap, balanceToken, epRankSize, numLocalExperts);
+    }
+    if (maxOutputSize > u32Max) {
+        ZBAL_LOG_ERROR("rows=" << maxOutputSize << " exceed UINT32_MAX, cap=" << cap
+                       << " balanceToken=" << balanceToken << " numLocalExperts=" << numLocalExperts);
+        throw std::invalid_argument("dispatch_ffn_combine workspace: max_output_size must be in [1, UINT32_MAX]");
+    }
+    return maxOutputSize;
+}
+
+// The dl-op table loads on demand: a size-only caller (no Buffer yet) has not loaded it.
+static uint32_t QueryDfcAicNum(int64_t bs, int64_t h, int64_t ffnDim)
+{
+    uint32_t aicNum = 0;
+    auto ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aicNum);
+    if (ret == Z_DL_FUNCTION_UNLOAD) {
+        const auto loadRet = zbal_load_library();
+        if (loadRet != 0) {
+            ZBAL_LOG_ERROR("zbal_load_library failed, ret="
+                           << loadRet << ", check ASCEND_HOME_PATH, bs=" << bs << " h=" << h << " ffnDim=" << ffnDim);
+        }
+        ret = underapi::DlCannApi::AclrtGetAICCountInCurrentThread(&aicNum);
+    }
+    if (ret != 0 || aicNum == 0) {
+        ZBAL_LOG_ERROR("failed to get AIC core count, ret="
+                       << ret << ", aicNum=" << aicNum << ", bs=" << bs << " h=" << h << " ffnDim=" << ffnDim);
+        throw std::runtime_error("dispatch_ffn_combine workspace: failed to get AIC core count, ret=" +
+                                 std::to_string(ret) + ", need CANN initialized (ASCEND_HOME_PATH and a live device)");
+    }
+    return aicNum;
+}
+
+int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLocalExperts, int64_t epRankSize,
+                            int64_t topk, int64_t maxOutputSize, int64_t scenarioMode, int64_t quantMode)
+{
+    CheckDfcWorkspaceShape(bs, h, ffnDim, numLocalExperts, epRankSize, topk);
+    const int64_t cap = bs * topk;
+    const int64_t balanceToken = EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
+    const int64_t rows =
+        ResolveDfcWorkspaceRows(cap, maxOutputSize, balanceToken, epRankSize, numLocalExperts, scenarioMode);
+
+    const uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);
+
+    // Only the payload widths feed the size formula, so the weight dtype beyond that is irrelevant here.
+    const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKind::Other);
+    const size_t bytes = ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffnDim, numLocalExperts, epRankSize, topk, rows,
+                                                                aicNum, balanceToken, route);
+    return static_cast<int64_t>((bytes + kDfcWorkspaceAlignBytes - 1) / kDfcWorkspaceAlignBytes *
+                                kDfcWorkspaceAlignBytes);
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
@@ -825,6 +953,16 @@ Buffer::low_latency_combine(const at::Tensor &x, const at::Tensor &topk_idx, con
 }
 
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+// Peers address pooled memory by published GVA, so a pointer outside this rank's symmetric window
+// [mySMAGva, +smaSizeOfDevice) is a silent wrong-address bug rather than a visible failure.
+static bool InSymmetricWindow(const void *ptr)
+{
+    const auto &ext = ZBALInitState::Instance().ext_;
+    const auto base = reinterpret_cast<uintptr_t>(ext.mySMAGva);
+    const auto p = reinterpret_cast<uintptr_t>(ptr);
+    return base != 0 && ext.smaSizeOfDevice > 0 && p >= base && p < base + ext.smaSizeOfDevice;
+}
+
 std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
@@ -842,22 +980,9 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t topk = expert_ids.size(1);
 
     if (balance_tk > 0) {
-        // balance compute bound W(TK) instead of R*CAP, incl. the independently
-        // accumulating slicing leftovers:
-        // ==>> W(TK) = max(CAP + (R-1)*min(TK, CAP), min((E/R)*TK, R*CAP), CAP + (R-1+E/R)*min(TK, CAP))
-        // Up to ~R times tighter than R*CAP when min(TK, CAP) << CAP; the HBM saving is this operator's point,
-        // so every shape on the balance path uses it; identity survives only through the device payback gate.
         const int64_t cap = bs * topk;
-        const int64_t minTkCap = std::min(balance_tk, cap);
-        const int64_t tail = cap + (ep_rank_size - 1) * minTkCap;
-        const int64_t expertRaw = num_local_experts * balance_tk;
-        const int64_t expertCap = ep_rank_size * cap;
-        const int64_t expertBranch = std::min(expertRaw, expertCap);
-        const int64_t tailPlusExpert = cap + (ep_rank_size - 1 + num_local_experts) * minTkCap;
-        int64_t wtk = std::max(tail, expertBranch);
-        wtk = std::max(wtk, tailPlusExpert);
         TORCH_CHECK(max_output_size >= cap, "max_output_size (", max_output_size, ") must cover bs*topk (", cap, ")");
-        max_output_size = wtk;
+        max_output_size = DfcBalanceMaxOutputSize(cap, balance_tk, ep_rank_size, num_local_experts);
     }
 
     at::Tensor output = at::empty({bs, h}, x.options());
@@ -872,8 +997,28 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t ffn_dim = route.bWeightsNInDim1 ? weight1.size(1) : weight1.size(2);
     int64_t workspaceBytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
         bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance_tk, route));
+    // Resident workspace, sized once: a fresh >1GB symmetric map/unmap per launch is far too slow.
+    at::Tensor &workspace = EnsureDfcWorkspace(workspaceBytes);
+    workspaceBytes = dfcWorkspaceBytes_;
 
-    at::Tensor workspace = at::empty({workspaceBytes}, at::dtype(at::kChar).device(x.device()));
+    // Workspace and (balance-on) weights are peer-prefetched via these GVAs; mix-alloc (vmm) is exempt.
+    if (!zbal::sma::SMAConfig::use_vmm_for_static_memory()) {
+        const auto &state = ZBALInitState::Instance();
+        ZBAL_CHECK_S(InSymmetricWindow(workspace.data_ptr()),
+                     "dispatch_ffn_combine: workspace ptr=", workspace.data_ptr(), " outside symmetric pool [",
+                     state.ext_.mySMAGva, ", +", state.ext_.smaSizeOfDevice, " bytes)");
+        if (balance_tk > 0) {
+            const at::Tensor *weightTensors[4] = {&weight1, &scale1, &weight2, &scale2};
+            const char *weightNames[4] = {"weight1", "scale1", "weight2", "scale2"};
+            for (size_t w = 0; w < 4; w++) {
+                ZBAL_CHECK_S(InSymmetricWindow(weightTensors[w]->data_ptr()),
+                             "dispatch_ffn_combine: ", weightNames[w], " ptr=", weightTensors[w]->data_ptr(),
+                             " outside symmetric pool; allocate MoE weights from the zbal pool (the "
+                             "balanced prefill prefetches peers' weights through their GVAs)");
+            }
+        }
+    }
+
     auto x_info = transfer_tensor_info(x);
     auto weight1_info = transfer_tensor_info(weight1);
     auto weight2_info = transfer_tensor_info(weight2);
@@ -906,6 +1051,42 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     at_npu::native::OpCommand::RunOpApiV2("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine);
     ZBAL_CHECK_S(ret == 0, "DFC zbal_dispatch_ffn_combine failed, ret=", ret, ", bs=", bs);
     return {output, expert_token_nums};
+}
+
+at::Tensor &Buffer::EnsureDfcWorkspace(int64_t bytes) const
+{
+    ZBAL_CHECK_S(bytes > 0, "dfc workspace: bytes must be positive, got ", bytes, ", device=", device_id);
+    // Size is fixed by the first allocation: the launch shapes of a Buffer are expected to be
+    // known up front (prefill/decode buckets), so a later larger shape is a caller bug, not a
+    // reason to remap a GB-scale symmetric window mid-run.
+    if (dfcWorkspace_.defined()) {
+        ZBAL_CHECK_S(dfcWorkspaceBytes_ >= bytes,
+                     "dispatch_ffn_combine: resident workspace is fixed after the first allocation, capacity=",
+                     dfcWorkspaceBytes_, " bytes, required=", bytes, " bytes, device=", device_id,
+                     " (allocate the largest shape with Buffer.malloc_dfc_workspace() before the first launch)");
+        return dfcWorkspace_;
+    }
+
+    auto stream = c10_npu::getCurrentNPUStream().stream(false);
+    void *ptr = zbal_pluggable_malloc(static_cast<size_t>(bytes), device_id, stream);
+    ZBAL_CHECK_S(ptr != nullptr, "dispatch_ffn_combine: resident workspace alloc failed, bytes=", bytes,
+                 ", device=", device_id, " (symmetric pool exhausted? check static_pool_stats())");
+
+    const int32_t dev = device_id;
+    const size_t size = static_cast<size_t>(bytes);
+    const aclrtStream freeStream = stream;
+    dfcWorkspace_ = at::from_blob(
+        ptr, {bytes}, [dev, size, freeStream](void *p) { zbal_pluggable_free(p, size, dev, freeStream); },
+        at::TensorOptions().dtype(at::kChar).device(c10::Device(c10::DeviceType::PrivateUse1, dev)));
+    dfcWorkspaceBytes_ = bytes;
+    printf("[dispatch_ffn_combine] resident workspace %zu bytes, device=%d\n", size, device_id);
+    fflush(stdout);
+    return dfcWorkspace_;
+}
+
+int64_t Buffer::DfcWorkspaceBytes() const noexcept
+{
+    return dfcWorkspaceBytes_;
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 } // namespace deep_ep

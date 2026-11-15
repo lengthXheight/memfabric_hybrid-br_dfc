@@ -16,6 +16,8 @@
 #include "zbal_comm_group_id.h"
 #include "zbal_npu_communicator_aicpu.h"
 
+#include <cstdio>
+
 namespace zbal {
 namespace operators {
 CommunicatorPtr Communicator::gWorldCommunicator{nullptr};
@@ -158,9 +160,10 @@ ZResult Communicator::GetCommProperty(const zbal_comm_t comm, zbal_comm_property
     }
 
     const CommGroupInfo &groupInfo = outComm->GetMetaInfo();
-    property->name[0] = '\0'; // TODO
+    // The name must map back to this comm: the host framework (deepep adaptor) reuses it by name.
+    (void)std::snprintf(property->name, ZBAL_COMM_NAME_MAX, "%s", outComm->Name().c_str());
     property->backendType = ZBAL_ASCEND_NPU;
-    property->isWorldGroup = 0; // TODO
+    property->isWorldGroup = outComm->IsWorldGroup() ? 1 : 0;
     property->groupSize = groupInfo.groupSize;
     property->groupRankId = groupInfo.myGroupRank;
     property->symmetricMetaGva = groupInfo.myMetaGva;

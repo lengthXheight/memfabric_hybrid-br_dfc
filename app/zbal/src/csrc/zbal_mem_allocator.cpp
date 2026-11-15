@@ -73,8 +73,24 @@ inline DeviceStats agg_device_stats(const DeviceStats &dma, const DeviceStats &s
     return r;
 }
 
+// Size the per-device allocator vectors before any heap init: pool-only never runs the pluggable init_fn,
+// while takeover's later re-entry is a no-op because Initialize only grows the vector.
+static bool InitPerDeviceAllocators()
+{
+    const int32_t deviceCount = c10_npu::device_count();
+    if (deviceCount <= 0) {
+        ZBAL_LOG_ERROR("c10_npu::device_count() returned " << deviceCount << ", cannot size per-device allocators");
+        return false;
+    }
+    zbal_pluggable_init(deviceCount);
+    return true;
+}
+
 ZBAL_API int32_t zbal_sma_init(zbal_allocator_options_t *options, int32_t flags)
 {
+    if (!InitPerDeviceAllocators()) {
+        return zbal::Z_ERROR;
+    }
     if (zbal::sma::SMAConfig::use_vmm_for_static_memory()) {
         sma_init_heap(options->myGva, options->size);
     } else {

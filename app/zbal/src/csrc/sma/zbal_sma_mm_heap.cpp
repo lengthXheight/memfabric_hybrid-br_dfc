@@ -109,6 +109,12 @@ size_t SplitMemoryHeap::getInUsedSize() noexcept
     return used_bytes_;
 }
 
+size_t SplitMemoryHeap::getPeakUsedSize() noexcept
+{
+    SpinGuard guard(spinlock_);
+    return peak_bytes_;
+}
+
 size_t SplitMemoryHeap::getTotalSize() noexcept
 {
     SpinGuard guard(spinlock_);
@@ -192,6 +198,9 @@ void *SplitMemoryHeap::allocateLowToHigh(int start_idx, uint64_t alignment, uint
                 void *ptr = reinterpret_cast<void *>(aligned_addr);
                 allocated_records_[ptr] = req_size;
                 used_bytes_ += req_size;
+                if (used_bytes_ > peak_bytes_) {
+                    peak_bytes_ = used_bytes_;
+                }
                 return ptr;
             }
 
@@ -237,6 +246,9 @@ void *SplitMemoryHeap::allocateHighToLow(int start_idx, uint64_t alignment, uint
                 void *ptr = reinterpret_cast<void *>(aligned_start);
                 allocated_records_[ptr] = req_size;
                 used_bytes_ += req_size;
+                if (used_bytes_ > peak_bytes_) {
+                    peak_bytes_ = used_bytes_;
+                }
                 return ptr;
             }
             it = next_it;

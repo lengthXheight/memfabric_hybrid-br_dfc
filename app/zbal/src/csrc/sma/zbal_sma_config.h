@@ -47,6 +47,18 @@ public:
         return instance().use_vmm_for_static_memory_;
     }
 
+    // Set by zbal_init_static_pool at runtime (not from the env): the pool hands out each tensor once and frees
+    // only at load end or teardown, so allocation goes straight to the heap instead of the block cache.
+    static void set_static_pool_mode(bool enabled)
+    {
+        instance().static_pool_mode_ = enabled;
+    }
+
+    static bool static_pool_mode()
+    {
+        return instance().static_pool_mode_;
+    }
+
     static size_t small_heap_size()
     {
         return instance().small_heap_size_;
@@ -74,6 +86,7 @@ private:
     size_t segment_size_mb_;
     bool use_sma_allocator_;
     bool use_vmm_for_static_memory_;
+    bool static_pool_mode_{false};
     size_t small_heap_size_;
     size_t small_heap_threshold_;
 

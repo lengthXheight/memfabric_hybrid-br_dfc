@@ -43,6 +43,13 @@
 #include "zbal_pytorch_c10_dma.h"
 #include "zbal_pytorch_util.h"
 
+// 2.13 dropped MemPoolContext and lets each PrivatePool own its allocator, so this file covers both.
+#ifndef TORCH_NPU_VERSION_GE
+#include <torch/version.h>
+#define TORCH_NPU_VERSION_GE(major, minor) \
+    (TORCH_VERSION_MAJOR > (major) || (TORCH_VERSION_MAJOR == (major) && TORCH_VERSION_MINOR >= (minor)))
+#endif
+
 constexpr int ZBAL_DMA_NUM2 = 2;
 #ifndef ACL_IPC_HANDLE_SIZE
 #define ACL_IPC_HANDLE_SIZE 64
@@ -226,6 +233,10 @@ struct Block {
                             // garbage collection
     ExpandableSegment *expandable_segment_{nullptr};
     bool is_safe{true};
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // Set by recordHcclWorkForBlock; eraseStreamWithBlockPtr only erases its stream while this matches.
+    void *hccl_work_ptr{nullptr};
+#endif
     std::shared_ptr<c10::GatheredContext> context_when_allocated;
     // only set for the first block in the segment (when prev == null)
     // this records the frame information when aclMalloc was called
@@ -731,6 +742,12 @@ private:
 // NPU graphs helper
 struct PrivatePool {
     PrivatePool() : large_blocks(false, this), small_blocks(true, this) {}
+#if TORCH_NPU_VERSION_GE(2, 13)
+    explicit PrivatePool(std::shared_ptr<NPUAllocator> allocator)
+        : allocator_(std::move(allocator)), large_blocks(false, this), small_blocks(true, this)
+    {
+    }
+#endif
     PrivatePool(const PrivatePool &) = delete;
     PrivatePool(PrivatePool &&) = delete;
     PrivatePool &operator=(const PrivatePool &) = delete;
@@ -747,6 +764,15 @@ struct PrivatePool {
     // I'd rather not add more logic to it.
     BlockPool large_blocks;
     BlockPool small_blocks;
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // 2.13 keeps the pool's custom allocator here; 2.10 read it from MemPoolContext.
+    std::shared_ptr<NPUAllocator> allocator_;
+    bool use_on_oom{false};
+    NPUAllocator *allocator()
+    {
+        return allocator_.get();
+    }
+#endif
 };
 
 BlockState::BlockState(Block *block)
@@ -1624,6 +1650,21 @@ public:
         set_fraction = true;
     }
 
+#if TORCH_NPU_VERSION_GE(2, 13)
+    double getMemoryFraction()
+    {
+        if (allowed_memory_maximum == 0) {
+            return 1.0;
+        }
+        size_t device_free = 0;
+        size_t device_total = 0;
+        NPU_CHECK_ERROR_MOCK(DlCannApi::AclrtGetMemInfo(ACL_HBM_MEM, &device_free, &device_total));
+        TORCH_CHECK(device_total != 0, "getMemoryFraction: device total memory is zero",
+                    PTA_ERROR_MOCK(ErrCode::INTERNAL));
+        return static_cast<double>(allowed_memory_maximum) / static_cast<double>(device_total);
+    }
+#endif
+
     /* * returns cached blocks to the system allocator * */
     void emptyCache(int device, bool check_error, bool free_physical)
     {
@@ -2057,10 +2098,48 @@ public:
 
     // See Note [Interaction with NPU graph capture]
 
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // Called by c10_npu::MemPool: the allocator belongs to the pool, and an existing pool must not be rebound.
+    void create_or_incref_pool(MempoolId_t mempool_id, std::shared_ptr<NPUAllocator> allocator)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = graph_pools.find(mempool_id);
+        if (it == graph_pools.end()) {
+            graph_pools.emplace(mempool_id, std::make_unique<PrivatePool>(std::move(allocator)));
+        } else {
+            TORCH_CHECK(!allocator, "create_or_incref_pool: pool already exists, cannot rebind allocator, id=(",
+                        mempool_id.first, ",", mempool_id.second, ")", PTA_ERROR_MOCK(ErrCode::PARAM));
+            TORCH_INTERNAL_ASSERT(it->second->use_count > 0);
+            it->second->use_count++;
+        }
+    }
+
+    int getPoolUseCount(MempoolId_t mempool_id)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = graph_pools.find(mempool_id);
+        return it == graph_pools.end() ? 0 : it->second->use_count;
+    }
+
+    void setUseOnOOM(MempoolId_t mempool_id, bool use_on_oom)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = graph_pools.find(mempool_id);
+        if (it != graph_pools.end()) {
+            // Only recorded: this allocator does not fall back to other pools on OOM yet.
+            it->second->use_on_oom = use_on_oom;
+        }
+    }
+#endif
+
     // Called by NPUGraph::capture_begin
     void beginAllocateToPool(MempoolId_t mempool_id, std::function<bool(aclrtStream)> filter)
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);
+#if TORCH_NPU_VERSION_GE(2, 13)
+        // 2.13 binds the allocator in c10_npu::MemPool; only the capture filter is registered here.
+        create_or_incref_pool(mempool_id, nullptr);
+#else
         auto it = graph_pools.find(mempool_id);
         if (it == graph_pools.end()) {
             // mempool_id does not reference an existing pool. Make a new pool for
@@ -2073,6 +2152,7 @@ public:
             TORCH_INTERNAL_ASSERT(it->second->use_count > 0);
             it->second->use_count++;
         }
+#endif
         for (auto it2 = captures_underway.begin(); it2 != captures_underway.end(); ++it2) {
             TORCH_CHECK(it2->first != mempool_id, "beginAllocateToPool: already recording to mempool_id");
         }
@@ -2601,11 +2681,21 @@ private:
             }
             return bool(p.block);
         } else {
+#if TORCH_NPU_VERSION_GE(2, 13)
+            // 2.13 has no MemPoolContext: the allocator is owned by the pool the block belongs to.
+            auto *pool_allocator =
+                p.pool->owner_PrivatePool ? p.pool->owner_PrivatePool->allocator() : nullptr;
+            if (pool_allocator != nullptr) {
+                ptr = pool_allocator->raw_alloc(size);
+                p.err = ptr ? ACL_ERROR_NONE : zbal::Z_ERROR_ALLOC;
+            } else {
+#else
             auto active_pool = MemPoolContext::getActiveMemPool();
             if (active_pool && active_pool->allocator() && p.pool->owner_PrivatePool) {
                 ptr = active_pool->allocator()->raw_alloc(size);
                 p.err = ptr ? ACL_ERROR_NONE : zbal::Z_ERROR_ALLOC;
             } else {
+#endif
                 auto policy = zbal::underapi::aclrtMemMallocPolicy::ACL_MEM_MALLOC_HUGE_FIRST;
                 if (IsMallocPage1GMem(p.pool->is_small)) {
                     policy = zbal::underapi::aclrtMemMallocPolicy::ACL_MEM_MALLOC_HUGE1G_ONLY;
@@ -2750,7 +2840,16 @@ private:
         record_trace(TraceEntry::SEGMENT_FREE, int64_t(block->ptr), block->size, block->stream, block->device,
                      context ? context : block->context_when_segment_allocated);
 
+#if TORCH_NPU_VERSION_GE(2, 13)
+        // A block taken from the pool's own allocator has to go back to that allocator.
+        auto *pool_release_allocator =
+            block->pool->owner_PrivatePool ? block->pool->owner_PrivatePool->allocator() : nullptr;
+        if (pool_release_allocator != nullptr) {
+            pool_release_allocator->raw_delete((void *)block->ptr);
+        } else if (symm_addrs.count((void *)block->ptr)) {
+#else
         if (symm_addrs.count((void *)block->ptr)) {
+#endif
             symm_addrs.erase((void *)block->ptr);
             TORCH_CHECK(zbal::adaptor::HeapRelease((void *)block->ptr, mem_heap_pool_) == ACL_ERROR_NONE,
                         "mm heap free failed.");
@@ -3062,6 +3161,11 @@ private:
 
     // allocated blocks by device pointer
     ska::flat_hash_map<void *, Block *> allocated_blocks;
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // This fork only records the callbacks: no trace-tracker or throw-on-malloc-oom path yet.
+    std::vector<OomRejectionObserver> oom_rejection_observers_;
+    std::vector<AllocatorTraceTracker> trace_trackers_;
+#endif
 
     void add_allocated_block(Block *block)
     {
@@ -3085,6 +3189,53 @@ public:
         }
         return block;
     }
+
+#if TORCH_NPU_VERSION_GE(2, 13)
+    double getMemoryFraction(int device) override
+    {
+        assertValidDevice(device);
+        return device_allocator[device]->getMemoryFraction();
+    }
+
+    void *getBlockPtr(const c10::DataPtr &ptr) override
+    {
+        if (!ptr.get()) {
+            return nullptr;
+        }
+        return static_cast<void *>(get_allocated_block(ptr.get()));
+    }
+
+    void eraseStreamWithBlockPtr(void *block_ptr, c10_npu::NPUStream stream, void *work_ptr) override
+    {
+        auto *block = static_cast<Block *>(block_ptr);
+        TORCH_CHECK(block != nullptr, "eraseStreamWithBlockPtr: invalid block pointer", PTA_ERROR_MOCK(ErrCode::PARAM));
+        TORCH_CHECK(work_ptr != nullptr, "eraseStreamWithBlockPtr: invalid hccl work pointer",
+                    PTA_ERROR_MOCK(ErrCode::PARAM));
+        // Another stream may reuse the block before the HCCL op completes, so a stream/work mismatch keeps it.
+        if (block->stream != c10_npu::getCurrentNPUStream(block->device).stream(false) ||
+            block->hccl_work_ptr != work_ptr) {
+            return;
+        }
+        device_allocator[block->device]->eraseStream(block, stream);
+    }
+
+    void recordHcclWorkForBlock(void *block_ptr, void *work_ptr) override
+    {
+        auto *block = static_cast<Block *>(block_ptr);
+        TORCH_CHECK(block != nullptr, "recordHcclWorkForBlock: invalid block pointer", PTA_ERROR_MOCK(ErrCode::PARAM));
+        block->hccl_work_ptr = work_ptr;
+    }
+
+    void attachOomRejectionObserver(OomRejectionObserver observer) override
+    {
+        oom_rejection_observers_.emplace_back(std::move(observer));
+    }
+
+    void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) override
+    {
+        trace_trackers_.emplace_back(std::move(tracker));
+    }
+#endif
 
     void init(int device_count) override
     {
@@ -3282,7 +3433,21 @@ public:
         return device_allocator[block->device]->shareIpcHandle(block);
     }
 
-    void recordStream(void *ptr, c10_npu::NPUStream stream) override
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // 2.13 moved these two entry points to DataPtr; the void* forms stay as the internal helpers below.
+    void recordStream(const c10::DataPtr &ptr, c10_npu::NPUStream stream) override
+    {
+        recordStream(ptr.get(), stream);
+    }
+
+    void eraseStream(const c10::DataPtr &ptr, c10_npu::NPUStream stream) override
+    {
+        eraseStream(ptr.get(), stream);
+    }
+#endif
+
+    // Not an override on 2.13, where the interface takes DataPtr; it still implements the 2.10 signature.
+    void recordStream(void *ptr, c10_npu::NPUStream stream)
     {
         // Empty tensor's storage().data() might be a null ptr. As there is no
         // blocks associated with those tensors, it is fine to do nothing here.
@@ -3330,8 +3495,15 @@ public:
         device_allocator[block->device]->eraseStream(block, stream);
     }
 
+#if TORCH_NPU_VERSION_GE(2, 13)
+    SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0}) override
+    {
+        // This fork snapshots every pool; a pool-scoped view is not supported yet.
+        (void)mempool_id;
+#else
     SnapshotInfo snapshot() override
     {
+#endif
         SnapshotInfo result;
         int count = static_cast<int>(device_allocator.size());
         for (int i = 0; i < count; i++) {
@@ -3400,6 +3572,27 @@ public:
         assertValidDevice(device);
         device_allocator[device]->releasePool(std::move(mempool_id));
     }
+
+#if TORCH_NPU_VERSION_GE(2, 13)
+    void createOrIncrefPool(c10::DeviceIndex device, MempoolId_t mempool_id,
+                            std::shared_ptr<NPUAllocator> allocator = nullptr) override
+    {
+        assertValidDevice(device);
+        device_allocator[device]->create_or_incref_pool(std::move(mempool_id), std::move(allocator));
+    }
+
+    int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) override
+    {
+        assertValidDevice(device);
+        return device_allocator[device]->getPoolUseCount(mempool_id);
+    }
+
+    void setUseOnOOM(c10::DeviceIndex device, MempoolId_t mempool_id, bool use_on_oom) override
+    {
+        assertValidDevice(device);
+        device_allocator[device]->setUseOnOOM(mempool_id, use_on_oom);
+    }
+#endif
 
     c10::DataPtr allocate(size_t size) override
     {

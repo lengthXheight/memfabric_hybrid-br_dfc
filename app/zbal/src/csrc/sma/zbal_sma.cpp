@@ -148,6 +148,42 @@ ZResult SecondaryMemoryAllocator::Free(void *ptr) noexcept
     return Z_OK;
 }
 
+ZResult SecondaryMemoryAllocator::AllocateStatic(void **devPtr, int device, size_t size) noexcept
+{
+    assertValidDevice(device);
+    void *ptr = device_allocator_[device]->heapAllocateStatic(size);
+    if (ptr == nullptr) {
+        // torch_npu reports such a failure as "device out of memory" with the device-wide free
+        // count, so log the pool's own numbers: that is what actually ran out.
+        size_t used = 0;
+        size_t total = 0;
+        if (device_allocator_[device]->isHeapInited()) {
+            GetHeapState(used, total, device);
+        }
+        ZBAL_LOG_ERROR("pool heap allocation failed, device="
+                       << device << ", size=" << size << " bytes, used=" << used << " bytes, capacity=" << total
+                       << " bytes (heap not initialized or pool exhausted)");
+        return Z_ERROR_ALLOC;
+    }
+    *devPtr = ptr;
+    return Z_OK;
+}
+
+ZResult SecondaryMemoryAllocator::FreeStatic(void *ptr) noexcept
+{
+    if (ptr == nullptr) {
+        return Z_INVALID_PTR;
+    }
+    // The pluggable free path carries no device and the heaps are per device, so probe them.
+    for (auto &allocator : device_allocator_) {
+        if (allocator != nullptr && allocator->heapReleaseStatic(ptr) == 0) {
+            return Z_OK;
+        }
+    }
+    ZBAL_LOG_ERROR("pointer " << ptr << " does not belong to any pool heap");
+    return Z_INVALID_PTR;
+}
+
 ZResult SecondaryMemoryAllocator::EmptyCache(bool check_error)
 {
     ZBAL_LOG_DEBUG("Begin empty cache with check_error = " << check_error);
@@ -298,6 +334,14 @@ ZBAL_API void *sma_malloc(size_t size, int device, aclrtStream stream)
     if (size == 0) {
         return ptr;
     }
+    if (zbal::sma::SMAConfig::static_pool_mode()) {
+        // Pool-only mode: each pool tensor is allocated once and freed at load end or teardown, so there is
+        // no reuse to cache; hand out one aligned heap slice and skip the size-class padding.
+        if (zbal::sma::SecondaryMemoryAllocator::GetInstance()->AllocateStatic(&ptr, device, size) != zbal::Z_OK) {
+            return nullptr;
+        }
+        return ptr;
+    }
     // torch_npu reads a null return as its own out-of-memory condition, so a failed pool allocation must stay
     // null here instead of being reported as a successful (null) pointer.
     zbal::ZResult result = zbal::sma::SecondaryMemoryAllocator::GetInstance()->Allocate(&ptr, device, size, stream);
@@ -314,6 +358,10 @@ ZBAL_API void sma_free(void *ptr, size_t size, int device, aclrtStream stream)
     (void)size;
     (void)device;
     (void)stream;
+    if (zbal::sma::SMAConfig::static_pool_mode()) {
+        (void)zbal::sma::SecondaryMemoryAllocator::GetInstance()->FreeStatic(ptr);
+        return;
+    }
     zbal::sma::SecondaryMemoryAllocator::GetInstance()->Free(ptr);
 }
 
@@ -324,16 +372,25 @@ ZBAL_API void sma_init(int device_count)
 
 ZBAL_API void sma_empty_cache(bool check_error)
 {
+    if (zbal::sma::SMAConfig::static_pool_mode()) {
+        return; // nothing is cached in pool-only mode
+    }
     zbal::sma::SecondaryMemoryAllocator::GetInstance()->EmptyCache(check_error);
 }
 
 ZBAL_API void sma_record_stream(void *ptr, c10_npu::NPUStream stream)
 {
+    if (zbal::sma::SMAConfig::static_pool_mode()) {
+        return; // pool slices are never recycled, so a cross-stream use needs no dependency record
+    }
     zbal::sma::SecondaryMemoryAllocator::GetInstance()->RecordStream(ptr, stream);
 }
 
 ZBAL_API void sma_erase_stream(void *ptr, c10_npu::NPUStream stream)
 {
+    if (zbal::sma::SMAConfig::static_pool_mode()) {
+        return; // mirrors sma_record_stream: no records exist to erase
+    }
     zbal::sma::SecondaryMemoryAllocator::GetInstance()->EraseStream(ptr, stream);
 }
 
@@ -400,6 +457,23 @@ ZBAL_API void sma_get_heap_stats(size_t &in_used_size, size_t &total_size, int d
         zbal::sma::SecondaryMemoryAllocator::GetInstance()->GetHeapState(in_used_size, total_size, device_i);
     } else {
         ZBAL_LOG_ERROR("heap on target device is not inited, no stats now");
+    }
+}
+
+ZBAL_API void sma_get_heap_peak(size_t &in_peak_size, int device)
+{
+    int device_i = 0;
+    if (device < 0)
+        c10_npu::GetDevice(&device_i);
+    else
+        device_i = device;
+
+    if (static_cast<size_t>(device_i) < zbal::sma::SecondaryMemoryAllocator::GetInstance()->device_allocator_.size() &&
+        zbal::sma::SecondaryMemoryAllocator::GetInstance()->device_allocator_[device_i]->isHeapInited()) {
+        in_peak_size =
+            zbal::sma::SecondaryMemoryAllocator::GetInstance()->device_allocator_[device_i]->getHeapPeakUsedSize();
+    } else {
+        ZBAL_LOG_ERROR("heap on target device is not inited, no peak stats now");
     }
 }
 } // extern C

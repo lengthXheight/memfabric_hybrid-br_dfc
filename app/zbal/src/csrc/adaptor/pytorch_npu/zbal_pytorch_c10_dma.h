@@ -30,6 +30,13 @@
 #include <mutex>
 #include <atomic>
 
+// torch_npu 2.13 changed the allocator interface this file mirrors, so both revisions have to be declared.
+#ifndef TORCH_NPU_VERSION_GE
+#include <torch/version.h>
+#define TORCH_NPU_VERSION_GE(major, minor) \
+    (TORCH_VERSION_MAJOR > (major) || (TORCH_VERSION_MAJOR == (major) && TORCH_VERSION_MINOR >= (minor)))
+#endif
+
 std::string format_size(uint64_t size);
 
 namespace c10_npu {
@@ -208,6 +215,12 @@ enum struct RecordContext {
 using OutOfMemoryObserver =
     std::function<void(int64_t device, int64_t allocated, int64_t device_total, int64_t device_free)>;
 
+#if TORCH_NPU_VERSION_GE(2, 13)
+using OomRejectionObserver =
+    std::function<void(int64_t device, size_t alloc_size, size_t total_allocated, size_t device_total)>;
+using AllocatorTraceTracker = std::function<void(const TraceEntry &)>;
+#endif
+
 struct ShareableHandle {
     ptrdiff_t offset;
     std::string handle;
@@ -232,7 +245,27 @@ public:
     virtual DeviceStats getDeviceStats(int device) = 0;
     virtual void resetAccumulatedStats(int device) = 0;
     virtual void resetPeakStats(int device) = 0;
+#if TORCH_NPU_VERSION_GE(2, 13)
+    virtual SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0}) = 0;
+#else
     virtual SnapshotInfo snapshot() = 0;
+#endif
+
+#if TORCH_NPU_VERSION_GE(2, 13)
+    // torch_npu 2.13 additions: the pool owns its allocator, plus the new bookkeeping entry points.
+    virtual double getMemoryFraction(int device) = 0;
+    virtual void recordStream(const c10::DataPtr &ptr, c10_npu::NPUStream stream) = 0;
+    virtual void eraseStream(const c10::DataPtr &ptr, c10_npu::NPUStream stream) = 0;
+    virtual void eraseStreamWithBlockPtr(void *block_ptr, c10_npu::NPUStream stream, void *work_ptr) = 0;
+    virtual void *getBlockPtr(const c10::DataPtr &ptr) = 0;
+    virtual void recordHcclWorkForBlock(void *block_ptr, void *work_ptr) = 0;
+    virtual void attachOomRejectionObserver(OomRejectionObserver observer) = 0;
+    virtual void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) = 0;
+    virtual void createOrIncrefPool(c10::DeviceIndex device, MempoolId_t mempool_id,
+                                    std::shared_ptr<NPUAllocator> allocator = nullptr) = 0;
+    virtual int getPoolUseCount(c10::DeviceIndex device, MempoolId_t mempool_id) = 0;
+    virtual void setUseOnOOM(c10::DeviceIndex device, MempoolId_t mempool_id, bool use_on_oom) = 0;
+#endif
 
     // CUDAGraph interactions
     virtual void beginAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id,

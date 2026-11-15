@@ -184,14 +184,23 @@ def fp4_roundtrip(mat, axis):
     return out
 
 
-def prepare_w1_fp4(weights, channel_scales, check_exact=False):
-    """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts."""
+def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None):
+    """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts.
+
+    ``payload``/``scales`` may be preallocated by the caller (e.g. inside the symmetric
+    pool scope), so this function's own temporary stays the chunk-sized float32 view.
+    """
     nle, k, n = weights.shape
     if k == 0 or k % 64:
         raise ValueError(f"DFC MXFP4 needs positive logical K divisible by 64, got {k}")
     kb_pad = ((k // 32) + 7) // 8 * 8
-    payload = torch.empty((nle, n, k // 2), dtype=torch.uint8, device=weights.device)
-    scales = torch.empty((nle, n * kb_pad), dtype=torch.uint8, device=weights.device)
+    if payload is None:
+        payload = torch.empty((nle, n, k // 2), dtype=torch.uint8, device=weights.device)
+    if scales is None:
+        scales = torch.empty((nle, n * kb_pad), dtype=torch.uint8, device=weights.device)
+    if tuple(payload.shape) != (nle, n, k // 2) or tuple(scales.shape) != (nle, n * kb_pad):
+        raise ValueError(f"prepare_w1_fp4: out buffer shape mismatch, got payload={tuple(payload.shape)} "
+                         f"scales={tuple(scales.shape)}, expected ({nle}, {n}, {k // 2})/({nle}, {n * kb_pad})")
     step = _chunk_span((nle, k, n))
     for start in range(0, nle, step):
         stop = min(start + step, nle)

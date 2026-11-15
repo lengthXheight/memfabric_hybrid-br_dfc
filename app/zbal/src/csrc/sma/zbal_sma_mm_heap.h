@@ -42,6 +42,8 @@ public:
 
     virtual size_t getInUsedSize() noexcept = 0;
 
+    virtual size_t getPeakUsedSize() noexcept = 0;
+
     virtual int32_t release(void *address) noexcept = 0;
 
     virtual bool allocatedSize(void *address, uint64_t &size) const noexcept = 0;
@@ -79,11 +81,13 @@ public:
     bool allocatedSize(void *address, uint64_t &size) const noexcept override;
     size_t getTotalSize() noexcept override;
     size_t getInUsedSize() noexcept override;
+    size_t getPeakUsedSize() noexcept override;
 
 private:
     // Configuration
     uint64_t split_threshold_;
     size_t used_bytes_{0};
+    size_t peak_bytes_{0};
 
     // Locking: POSIX Spinlock
     mutable pthread_spinlock_t spinlock_{};
