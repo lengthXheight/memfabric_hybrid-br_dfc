@@ -569,18 +569,16 @@ private:
         const uint32_t nTotal = params.problemShape.n();
         const uint32_t kTotal = params.problemShape.k();
         const uint32_t kb = (kTotal + 31) / 32;
-        // Scale strides per zbal_dfc_layout.h: 4-bit rows pad to 32B; 8-bit scales pack 2/group, 4-bit 8/group.
+        // python pads each scale row to 32B.
         const uint32_t kbRow = static_cast<uint32_t>(Align32(kb));
-        const uint32_t kbPairRow = static_cast<uint32_t>(Align2(kb));
         const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
-        // MakeMxScaleLayout equivalent: A stride rows RoundUp(kb,2), pairs (1,2); B is the ColumnMajor twin over cols.
         auto layoutScaleA = tla::MakeLayout(
             tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-            tla::MakeStride(kIsW4A8 ? kbRow : kbPairRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
             tla::MakeShape(static_cast<uint32_t>(1), kb));
         auto layoutScaleB = tla::MakeLayout(
             tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
-            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kIsW4A8 ? kbGroupRow : kbPairRow),
+            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
             tla::MakeShape(kb, nTotal));
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
@@ -658,7 +656,7 @@ private:
                                         tla::MakeStride(kTotal, Int<1>{}));
             auto layScaleA = tla::MakeLayout(
                 tla::MakeShape(currentM, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-                tla::MakeStride(kIsW4A8 ? kbRow : kbPairRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+                tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
                 tla::MakeShape(currentM, kb));
             auto layC = tla::MakeLayout<OffC, TagC>(currentM, nTotal);
             auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});

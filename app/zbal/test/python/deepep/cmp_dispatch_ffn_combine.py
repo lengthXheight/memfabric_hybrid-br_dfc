@@ -1059,9 +1059,9 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
 #   - x[t] one-hot at column p_t (amplitude AMP): MX quantization round-trips
 #     exactly and GEMM1's A leg reads exactly one weight row p_t.
 #   - w1 gate half (< ffn/2) constant GATE: silu of it is exact in fp32.
-#   - w1 up half carries u=1 only at column g2 + (p*nle + gl) % g2: the output
-#     position q encodes BOTH the A-leg row p and the owner's local expert gl,
-#     so a wrong A row / expert / routing lands at a decodable position.
+#   - w1 up half carries u=1 only at column g2 + (p % m)*nle + gl, m = g2//nle:
+#     the output position q encodes p mod m and the owner's local expert gl, so
+#     a wrong A row / expert / routing lands at a decodable position.
 #   - w2 diagonal (DIAG), s1 = s2 = 1, esc = 0.25, uniform round-robin routing
 #     (slot s of rank r -> expert (s + r*nle) % E):
 #     out[t] = 0.25 * UNIT * (#pairs of token t whose q equals the column).
@@ -1156,7 +1156,7 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     if W4A8 and SWIGLU_LIMIT == 10.0:
         # bf16 default dtype again: keep the value in w1's dtype so the index_put passes aclnn.
         up = torch.where(gg % 2 == 0, up, -up).to(w1.dtype)
-    w1[gg, pp, g2 + (pp * nle + gg) % g2] = up
+    w1[gg, pp, g2 + (pp % (g2 // nle)) * nle + gg] = up
     w2 = torch.zeros((nle, g2, h), dtype=torch.float32, device="npu")
     d = torch.arange(g2, device="npu")
     w2[:, d, d] = par["diag"]
@@ -1193,14 +1193,15 @@ def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, c
     sat family's secondary hot at AMP/2. Base-family values stay bit-identical
     to the constant-weight form (esc=0.25 and amp=1 multiply by exact ones)."""
     g2 = ffn // 2
+    m = g2 // nle
     gl = eid.to(torch.int64) % nle
     wt = (0.25 * par["unit"]) * (esc / 0.25) * amp.unsqueeze(1)
-    qq = (cols.unsqueeze(1) * nle + gl) % g2
+    qq = (cols.unsqueeze(1) % m) * nle + gl
     if col_sign:
         wt = wt * torch.where(qq % 2 == 0, 1.0, -1.0)
     pairs = [(qq, wt)]
     if cols2 is not None:
-        qq2 = (cols2.unsqueeze(1) * nle + gl) % g2
+        qq2 = (cols2.unsqueeze(1) % m) * nle + gl
         wt2 = (0.25 * par["unit"] * 0.5) * (esc / 0.25) * amp.unsqueeze(1)
         if col_sign:
             wt2 = wt2 * torch.where(qq2 % 2 == 0, 1.0, -1.0)
@@ -1318,9 +1319,7 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
     exit code. W4A8 --check-precision also enforces its verdict."""
     bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     nle, g2 = ne // num_ranks, ffn // 2
-    # g2%nle is the position-encoding geometry; expert counts are bincount-
-    # derived, so no bs*topk%E divisibility is required.
-    assert g2 % nle == 0, "exact check needs g2%nle==0"
+    assert g2 >= nle, "exact check needs g2>=nle (position encoding)"
     pattern = args.perf_routing
     par, cols, eid, esc, x, w1, w2, amp = _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk,
                                                           args.exact_family)

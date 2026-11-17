@@ -105,8 +105,8 @@
 |A3  |8192 |896    |8 |3584  |3072   |16  |int8 |34280.7   |Unsupported|-          |18938.6    |6.31       |81.0   |w1i2|
 |A3  |4096 |896    |16|3584  |3072   |16  |int8 |21330.1   |Unsupported|-          |11753.4    |3.27       |81.5   |较旧测慢1.3%|
 |A3  |8192 |896    |16|3584  |3072   |16  |int8 |42172.8   |Unsupported|-          |20227.4    |5.09       |108.5  |较旧测慢1.9%|
-|A5  |4096 |896    |8 |3584  |3072   |16  |e4m3 |11828.5   |Unsupported|-          |Unsupported|4.48       |-      |K%1024≠0|
-|A5  |8192 |896    |8 |3584  |3072   |16  |e4m3 |22506.7   |Unsupported|-          |Unsupported|6.31       |-      |K%1024≠0|
+|A5  |4096 |896    |8 |3584  |3072   |16  |e4m3 |11828.5   |Unsupported|-          |8091.1     |4.48       |46.2   |-|
+|A5  |8192 |896    |8 |3584  |3072   |16  |e4m3 |22506.7   |Unsupported|-          |14004.5    |6.31       |60.7   |-|
 |A5  |4096 |896    |16|3584  |3072   |16  |e4m3 |18284.4   |Unsupported|-          |10279.2    |3.25       |77.9   |EP16 跳过|
 |A5  |8192 |896    |16|3584  |3072   |16  |e4m3 |36356.5   |Unsupported|-          |17753.4    |5.08       |104.8  |EP16 跳过|
 |A5  |4096 |896    |8 |3584  |3072   |16  |int8 |12542.5   |Unsupported|-          |8942.6     |4.48       |40.3   |较旧测慢0.24%(噪声内)|
@@ -143,7 +143,7 @@
 - `staged` = deep_ep.dispatch + npu_grouped_matmul_swiglu_quant_v2 + npu_grouped_matmul + deep_ep.combine；int8 全平台；A5 的 e4m3 也实测可用
 - `sgldfc` = dispatch_ffn_combine 外部基线，only A3 int8
 - `sgl-fused` = fused_deep_moe 外部基线；`sgl-ws` = DispatchFFNCombine tiling workspace 计算值（公式与推导存记忆 dfc-sgl-ws-formula.md）
-- `Unsupported` 的由来：sgl-fused 在 A3 不支持 experts/rank<=aivNum/2（epr=32/48 均不支持），A5 无 aivNum/2 限制但要求 ffn%1024==0；A5 fp8 要求 K%1024==0（Kimi K=3584 不满足，与 groups 无关）；staged / sgldfc 都不支持 w4a8
+- `Unsupported` 的由来：sgl-fused 在 A3 不支持 experts/rank<=aivNum/2（epr=32/48 均不支持），A5 无 aivNum/2 限制但要求 ffn%1024==0；staged / sgldfc 都不支持 w4a8
 - `Y†` = Kimi e896/EP8、hidden 3584、topk 16（balance on 时 groups=224）；`待测` = 该格暂无可用数值
 - 性能口径：prefill `--perf-routing normal -w 3 -i 5`、balance on(tk=256)，A3 池 32768 MB、A5 池 51200 MB（EM≥131072 用 61440）；decode `-w 5 -i 5`、`ZBAL_CMP_PROF_CHUNK=1`。decode 表 `dfc(us)` 列 = 2026-11-15 在 a31(A3)/a51(A5) 复测的 avg_us（rand 路由）。note 列 `w1i2` = `-w 1 -i 2`（每进程 3 次发射），`g=N` = 本档 GMM 分组数（`groups = epr + BalanceSlotCnt(EP,epr)`，balance on 时 ≈2×epr）
 - `较旧测慢X%` = 2026-11-15 复测相对表内上一次值的变慢幅度（prefill 复测行不设 `ZBAL_POOL_BYTES`、用自动精确池；decode 复测沿用表内池口径）；`(噪声内)` = 幅度 <0.5%（同 run 的 avg/min 差 ≤0.6%），`(待查)` = 幅度较大且原因未定位；`ws X→Y` = 复测的 workspace 相对旧值变大

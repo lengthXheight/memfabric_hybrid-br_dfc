@@ -275,16 +275,12 @@ int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1
 }
 
 #if defined(ZBAL_ASCEND_NPU_A5)
-// A5 fp8 scale rows are (2, kb/2) chunks with kb = K/32, so kb must be even (K%64==0; GMM2 over N/2: N%128==0);
-// K%1024 keeps the 32B-padded e8m0 row stride equal to kb.
+// A5 fp8 scale rows are (2, kb/2) chunks with kb = K/32, so kb must be even (K%64==0; GMM2 over N/2: N%128==0).
 int32_t ValidateMx8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2, const DfcDims &d)
 {
     ZBAL_VALIDATE_RETURN(d.k % 64 == 0 && d.n % 128 == 0,
                          "DFC fp8 weights require K%64==0 and N%128==0, K=" << d.k << ", N=" << d.n
                              << ", w1 dtype=" << w1.dataType, -1);
-    ZBAL_VALIDATE_RETURN(d.k % 1024 == 0,
-                         "DFC A5 fp8 weights require K%1024==0, K=" << d.k << ", N=" << d.n
-                             << ", pick a hidden dim that is a multiple of 1024", -1);
     ZBAL_VALIDATE_RETURN(w2.dataType == w1.dataType,
                          "DFC fp8 weight2 must match the weight1 flavor, w1=" << w1.dataType
                              << ", w2=" << w2.dataType, -1);
