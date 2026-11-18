@@ -119,6 +119,14 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t permutedStride = Align512(PayloadBytes(k2, route.aPayloadBits));
     size_t ptrPermutedTokenSize = Align512(maxOutputSizeU * permutedStride);
 
+    // C2 aliases C: the device gates the aliased GMM2 groups behind SwiGLU, so one max region suffices.
+    size_t cRegionSize = ptrCSize > ptrC2Size ? ptrCSize : ptrC2Size;
+    // SwiGLU requant rows alias the dispatch-pulled A only while one permuted row (512B-padded stride) stays
+    // within the A row stride; must match the host CalcDispatchFFNCombineWorkspaceSize test and the device walk.
+    const bool permutedAliasesA = permutedStride <= static_cast<size_t>(PayloadBytes(K, route.aPayloadBits));
+    size_t aMaxSize = ptrASize > ptrPermutedTokenSize ? ptrASize : ptrPermutedTokenSize;
+    size_t aRegionSize = permutedAliasesA ? aMaxSize : ptrASize + ptrPermutedTokenSize;
+
     // MXFP8 GMM2 block-scale rows: [maxOutputSize, Align32(Ceil(k2/32))]
     size_t xScale2Row = zbal::dfc::MxScaleTensorRow(k2);
     size_t xScale2Size = Align512(maxOutputSizeU * xScale2Row);
@@ -172,8 +180,8 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     }
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
-                          perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size + ptrASize +
-                          ptrPermutedTokenSize + xScale2Size + eprCumsumSize + softFlagBaseSize +
+                          perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize + xScale2Size +
+                          eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +

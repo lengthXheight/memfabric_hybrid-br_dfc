@@ -230,11 +230,8 @@ struct Legs {
         const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
         const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
         const uint32_t groups2 = kernel.PlanGroupCount(params);
-        const uint32_t gran2 = groups2 - 1;
-        uint32_t lastDequantExpertNum = groups2;
-        if (gran2 < groups2) {
-            lastDequantExpertNum = groups2 - gran2;
-        }
+        // Second SwiGLU signal lands where C2 first reaches the last live C rows, not at a fixed group index.
+        const uint32_t waitAt = kernel.Gmm2WaitGroup(params, groups2);
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -246,8 +243,8 @@ struct Legs {
             } else if (preCurrentmSum + currentM > params.maxOutputSize) {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
-            // wait second swiglu done in last-2 gmm2 group
-            if (groups2 > lastDequantExpertNum && groupIdx + 1 == groups2 - lastDequantExpertNum) {
+            // wait second swiglu done before this group can overwrite the last live C rows
+            if (groupIdx == waitAt) {
                 kernel.Gmm2WaitSwiglu(params);
             }
             const uint32_t eid2 = kernel.PlanExpert(params, groupIdx);

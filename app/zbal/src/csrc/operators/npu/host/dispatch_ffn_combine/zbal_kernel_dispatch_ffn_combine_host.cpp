@@ -360,6 +360,13 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     // Moe local workspace: quantized tokens + per-token quant scales.
     const uint64_t aRowBytes = zbal::dfc::PayloadBytes(K, route.aPayloadBits);
     size_t moeExpandedXSize = zbal::dfc::Align512(moeSrcRows * (aRowBytes + 512));
+    // C2 aliases C: the device gates the aliased GMM2 groups behind SwiGLU, so one max region suffices.
+    const size_t cRegionSize = ptrCSize > ptrC2Size ? ptrCSize : ptrC2Size;
+    // SwiGLU requant rows alias the dispatch-pulled A only while one permuted row (512B-padded stride) stays
+    // within the A row stride; otherwise a later group's live A rows would be clobbered.
+    const bool permutedAliasesA = permutedStride <= static_cast<size_t>(aRowBytes);
+    const size_t aMaxSize = ptrASize > ptrPermutedTokenSize ? ptrASize : ptrPermutedTokenSize;
+    const size_t aRegionSize = permutedAliasesA ? aMaxSize : ptrASize + ptrPermutedTokenSize;
     // MXFP8 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
     size_t mxScaleRow = zbal::dfc::MxScaleTensorRow(K);
     size_t moeXScale8Size = zbal::dfc::Align512(moeSrcRows * mxScaleRow);
@@ -395,8 +402,8 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
         planGmScratchSize = srcPrefixSize + allocSize + allocMeSize;
     }
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
-                          tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + ptrCSize + ptrC2Size +
-                          ptrASize + ptrPermutedTokenSize + xScale2Size + eprCumsumSize + softFlagBaseSize +
+                          tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize +
+                          xScale2Size + eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +

@@ -534,6 +534,49 @@ private:
         AscendC::CrossCoreWaitFlag<0x2>(DFC_SWIGLU_GMM2_FLAG_ID);
     }
 
+    // Rows of group g as the GMM2 loops see them: PlanGroupM truncated at maxOutputSize.
+    CATLASS_DEVICE uint32_t Gmm2GroupRows(Params const &params, uint32_t g, int64_t done) const
+    {
+        if (done >= static_cast<int64_t>(params.maxOutputSize)) {
+            return 0;
+        }
+        const int64_t rows = static_cast<int64_t>(PlanGroupM(params, g));
+        if (done + rows > static_cast<int64_t>(params.maxOutputSize)) {
+            return static_cast<uint32_t>(static_cast<int64_t>(params.maxOutputSize) - done);
+        }
+        return static_cast<uint32_t>(rows);
+    }
+
+    // First GMM2 group whose C2 rows reach the last group's C rows, which SwiGLU reads until its second signal.
+    // C2 aliases C: C rows are problemShape.n() wide and C2 rows problemShape.k() wide, so only the latter being
+    // larger can overlap; otherwise (or with one group) the single wait sits at the last group.
+    CATLASS_DEVICE uint32_t Gmm2WaitGroup(Params const &params, uint32_t groups) const
+    {
+        if (groups < 2) {
+            return groups;
+        }
+        const int64_t cRow = static_cast<int64_t>(params.problemShape.n()) * static_cast<int64_t>(sizeof(ElementC));
+        const int64_t c2Row = static_cast<int64_t>(params.problemShape.k()) * static_cast<int64_t>(sizeof(ElementC));
+        if (c2Row <= cRow) {
+            return groups - 1;
+        }
+        int64_t total = 0;
+        int64_t lastRows = 0;
+        for (uint32_t g = 0; g < groups; ++g) {
+            lastRows = static_cast<int64_t>(Gmm2GroupRows(params, g, total));
+            total += lastRows;
+        }
+        const int64_t liveBase = total - lastRows;
+        int64_t prefix = 0;
+        for (uint32_t g = 0; g + 1 < groups; ++g) {
+            prefix += static_cast<int64_t>(Gmm2GroupRows(params, g, prefix));
+            if (prefix * c2Row > liveBase * cRow) {
+                return g;
+            }
+        }
+        return groups - 1;
+    }
+
     // AIC retires one GMM2->Combine round per group, so consume one round per group on the reusable id pair (no-op when
     // the round is already consumed). The caller owns the round cursor, so w4a8 can retire rounds from its slab
     // prologue (concurrent with GMM2) and leave Combine's waits as no-ops. The reverse ack is issued by this AIV side,
@@ -767,11 +810,8 @@ private:
         int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * pairsB;
 
         const uint32_t groups2 = PlanGroupCount(params);
-        const uint32_t gran2 = groups2 - 1;
-        uint32_t lastDequantExpertNum = groups2;
-        if (gran2 < groups2) {
-            lastDequantExpertNum = groups2 - gran2;
-        }
+        // Second SwiGLU signal lands where C2 first reaches the last live C rows, not at a fixed group index.
+        const uint32_t waitAt = Gmm2WaitGroup(params, groups2);
         BlockScheduler blockScheduler;
         uint32_t startCoreIdx = 0;
         int64_t gmGroupOffsetA = 0;
@@ -785,8 +825,8 @@ private:
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
 
-            // wait second swiglu done
-            if (groups2 > lastDequantExpertNum && groupIdx + 1 == groups2 - lastDequantExpertNum) {
+            // wait second swiglu done before this group can overwrite the last live C rows
+            if (groupIdx == waitAt) {
                 Gmm2WaitSwiglu(params);
             }
 
@@ -1097,12 +1137,8 @@ private:
 
         int64_t preCurrentmSum = 0;
         const uint32_t groupsG2 = PlanGroupCount(params);
-        const uint32_t granG2 = groupsG2 - 1;
-        uint32_t lastDequantExpertNum = groupsG2;
-
-        if (granG2 < groupsG2) {
-            lastDequantExpertNum = groupsG2 - granG2;
-        }
+        // Second SwiGLU signal lands where C2 first reaches the last live C rows, not at a fixed group index.
+        const uint32_t waitAt = Gmm2WaitGroup(params, groupsG2);
 
         AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -1144,7 +1180,8 @@ private:
             // Determine the starting loopIdx of the current core under the current groupIdx
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
             // Loop through the matmul of each groupIdx
-            if (groupsG2 > lastDequantExpertNum && groupIdx + 1 == groupsG2 - lastDequantExpertNum) {
+            // wait second swiglu done before this group can overwrite the last live C rows
+            if (groupIdx == waitAt) {
                 Gmm2WaitSwiglu(params);
             }
 
@@ -2484,29 +2521,34 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
+            // C2 aliases C: only the base is shared, each buffer keeps its own group walk (C strides by N, C2 by K);
+            // Gmm2WaitGroup holds back the groups whose C2 writes would reach the C rows SwiGLU still reads.
             ptrC = params.ptrWorkspace + workspaceOffset;
+            ptrC2 = ptrC;
             {
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
-                workspaceOffset += DfcAlign512(sz);
+                int64_t cBytes = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
+                int64_t c2Bytes = static_cast<int64_t>(params.maxOutputSize) * n2 * sizeof(ElementC);
+                int64_t cRegion = cBytes > c2Bytes ? cBytes : c2Bytes;
+                workspaceOffset += DfcAlign512(cRegion);
             }
-            ptrC2 = params.ptrWorkspace + workspaceOffset;
-            {
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * n2 * sizeof(ElementC);
-                workspaceOffset += DfcAlign512(sz);
-            }
+            // Permuted rows alias A only when Align512(N/2) <= K; host and adaptor apply the same test.
             ptrA = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
-                workspaceOffset += DfcAlign512(sz);
-            }
-            ptrPermutedToken = params.ptrWorkspace + workspaceOffset;
-            {
+                int64_t aBytes = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
                 int64_t permutedStride = DfcAlign512(k2);
-                int64_t sz = static_cast<int64_t>(params.maxOutputSize) * permutedStride;
-                workspaceOffset += DfcAlign512(sz);
+                int64_t permutedBytes = static_cast<int64_t>(params.maxOutputSize) * permutedStride;
+                // Alias A only when Align512(ffn) <= hidden (ffn = n()/2, hidden = k()); else keep two regions.
+                const bool aliasA = permutedStride <= static_cast<int64_t>(params.problemShape.k());
+                if (aliasA) {
+                    ptrPermutedToken = ptrA;
+                    workspaceOffset += DfcAlign512(aBytes > permutedBytes ? aBytes : permutedBytes);
+                } else {
+                    ptrPermutedToken = params.ptrWorkspace + workspaceOffset + DfcAlign512(aBytes);
+                    workspaceOffset += DfcAlign512(aBytes) + DfcAlign512(permutedBytes);
+                }
             }
 
-            // MXFP8 GMM2 e8m0 rows must mirror the host workspace calc right after ptrPermutedToken; unused by int8.
+            // MXFP8 GMM2 e8m0 rows must mirror the host workspace calc right after the A region; unused by int8.
             ptrXScale2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t scaleBytes = (static_cast<int64_t>(k2) + 31) / 32;
