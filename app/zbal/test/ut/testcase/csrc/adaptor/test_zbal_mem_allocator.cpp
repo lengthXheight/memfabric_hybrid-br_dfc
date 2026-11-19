@@ -15,12 +15,14 @@
 #include <algorithm>
 #include <atomic>
 #include <functional>
+#include <stdexcept>
 
 #include "zbal_mem_allocator.h"
 #include "zbal_test_constants.h"
 
 #undef ZBAL_SMA_CONFIG_H
 #define private public
+#include "dl_cann_api.h"
 #include "zbal_sma_config.h"
 #undef private
 
@@ -55,6 +57,8 @@ public:
     void parseArgs(const char *env);
 };
 
+bool checkConfigExpandableSegments();
+
 inline void resetExpandableSegmentsForTest()
 {
     const char *env = getenv("PYTORCH_NPU_ALLOC_CONF");
@@ -78,6 +82,13 @@ protected:
     {
         gGVASpaceInited = false;
         zbal::sma::SMAConfig::instance().use_vmm_for_static_memory_ = false;
+        zbal::sma::SMAConfig::instance().static_pool_mode_ = false;
+        // The expandable_segments flag and its reserve probe are process-global; restore both so the
+        // following suites see the default config.
+        zbal::underapi::DlCannApi::pAclrtReserveMemAddress = nullptr;
+        setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:False", 1);
+        c10_npu::dma::resetExpandableSegmentsForTest();
+        unsetenv("PYTORCH_NPU_ALLOC_CONF");
     }
 
     void SetVmmMode()
@@ -246,4 +257,36 @@ TEST_F(TestMemAllocator, GetSymmBaseAddr)
     zbal::sma::SMAConfig::instance().use_vmm_for_static_memory_ = true;
     EXPECT_NE(zbal_get_symm_base_addr(), nullptr);
     zbal::sma::SMAConfig::instance().use_vmm_for_static_memory_ = false;
+}
+
+namespace {
+// parseExpandableSegments only keeps the flag on when the driver probe succeeds; the host UT has no CANN
+// runtime loaded, so stub the probe to make expandable_segments:True observable.
+int StubReserveMemAddress(void **ptr, size_t size, size_t /*alignment*/, void * /*expectPtr*/, uint64_t /*flags*/)
+{
+    *ptr = size != 0 ? reinterpret_cast<void *>(0x400000000000ULL) : nullptr;
+    return 0;
+}
+} // namespace
+
+TEST_F(TestMemAllocator, StaticPoolModeAllowsExpandableSegments)
+{
+    // Pool-only mode keeps the native torch allocator, which owns expandable_segments; only the pool
+    // pluggable allocator is used here, so it must not reject the config. Takeover mode still does.
+    zbal::underapi::DlCannApi::pAclrtReserveMemAddress = StubReserveMemAddress;
+    setenv(kAllocConfEnv, "expandable_segments:True", 1);
+    c10_npu::dma::resetExpandableSegmentsForTest();
+    ASSERT_TRUE(c10_npu::dma::checkConfigExpandableSegments());
+
+    // A fake window is enough: the heap keeps its metadata outside the range, so no memory is touched.
+    zbal_allocator_options_t opts = {};
+    opts.myGva = reinterpret_cast<void *>(0x300000000000ULL);
+    opts.size = ZBAL_UT_SIZE_1MB;
+    ASSERT_EQ(zbal_sma_init(&opts, 0), ZResultErrorCode::Z_OK);
+    EXPECT_THROW(zbal_pluggable_malloc(ZBAL_UT_SIZE_1KB, 0, nullptr), std::runtime_error);
+
+    zbal::sma::SMAConfig::set_static_pool_mode(true);
+    void *ptr = zbal_pluggable_malloc(ZBAL_UT_SIZE_1KB, 0, nullptr);
+    ASSERT_NE(ptr, nullptr);
+    zbal_pluggable_free(ptr, ZBAL_UT_SIZE_1KB, 0, nullptr);
 }

@@ -263,6 +263,10 @@ extra_link_args = [] if is_debug_mode else ["-Wl,-s"]
 # A5 links the FKL side build; the side build itself runs on A5 only.
 _fkl_linked = dispatch_ffn_combine_enabled
 
+# Quantization-agnostic FKL kernel lib (fp8/int8/W4A8); CMake target, soname, -l name and wheel path must agree.
+FKL_KERNEL_LIB = "zbal_dfc_kernel"
+FKL_KERNEL_SO = f"lib{FKL_KERNEL_LIB}.so"
+
 
 def _variant_library_dirs(chip):
     dirs = [*base_library_dirs, f"{zbal_root}/output/{chip.lower()}"]
@@ -274,14 +278,14 @@ def _variant_library_dirs(chip):
 def _variant_libraries(chip):
     libs = list(libraries)
     if chip == "A5" and _fkl_linked:
-        libs.append("zbal_dfc_fp8")
+        libs.append(FKL_KERNEL_LIB)
     return libs
 
 
 def _variant_link_args(chip):
     args = list(extra_link_args)
     if chip == "A5" and _fkl_linked:
-        # The wheel packs libzbal_dfc_fp8.so at zbal/kernels/, so resolve it relative to the module.
+        # The wheel packs the FKL kernel .so at zbal/kernels/, so resolve it relative to the module.
         args.append("-Wl,-rpath,$ORIGIN/kernels")
     return args
 
@@ -418,11 +422,9 @@ class CustomBuildExtension(BuildExtension):
             logger.info(f"{tag} copy {x} to {dst}")
 
     def _stage_fkl_kernels(self, root_dir, chip, tag):
-        # A5 fp8/int8/W4A8 live in libzbal_dfc_fp8.so (bisheng -xasc side build, app/zbal/fkl);
-        # it is packed at zbal/kernels/ and the A5 extension links it.
+        # A5 dfc kernels: bisheng -xasc side build (app/zbal/fkl), packed at zbal/kernels/ and linked by the A5 ext.
         if chip != "A5" or not dispatch_ffn_combine_enabled:
-            logger.info(f"{tag} fkl fp8 kernel build skipped (chip={chip}, "
-                        f"build_dfc={dispatch_ffn_combine_enabled})")
+            logger.info(f"{tag} fkl dfc kernel build skipped (chip={chip}, " f"build_dfc={dispatch_ffn_combine_enabled})")
             return
         src_dir = os.path.join(f"{root_dir}", "fkl")
         build_dir = os.path.join(f"{root_dir}", "build", "fkl")
@@ -432,27 +434,27 @@ class CustomBuildExtension(BuildExtension):
         if cfg.returncode != 0:
             logger.error(f"{tag} fkl cmake configure failed ret code {cfg.returncode}, src {src_dir}, "
                          f"ascend home {ascend_home}")
-            raise RuntimeError("fkl fp8 kernel cmake configure failed")
+            raise RuntimeError("fkl dfc kernel cmake configure failed")
         build = subprocess.run(["cmake", "--build", build_dir, "--parallel", "16"], env=fkl_env)
         if build.returncode != 0:
             logger.error(f"{tag} fkl cmake build failed ret code {build.returncode}, build dir {build_dir}")
-            raise RuntimeError("fkl fp8 kernel build failed")
-        so_path = os.path.join(build_dir, "libzbal_dfc_fp8.so")
+            raise RuntimeError("fkl dfc kernel build failed")
+        so_path = os.path.join(build_dir, FKL_KERNEL_SO)
         if not os.path.isfile(so_path):
-            logger.error(f"{tag} fkl fp8 kernel .so missing after build, expected {so_path}")
-            raise RuntimeError("fkl fp8 kernel build incomplete")
+            logger.error(f"{tag} fkl dfc kernel .so missing after build, expected {so_path}")
+            raise RuntimeError("fkl dfc kernel build incomplete")
         self._fkl_stage = so_path
 
     def _pack_staged_fkl_kernels(self):
         # build_py has already run when build_ext gets here, so the fkl kernel
         # .so is appended straight into the wheel staging tree (bdist_wheel
-        # packs whatever sits under build_lib): zbal/kernels/libzbal_dfc_fp8.so.
+        # packs whatever sits under build_lib): zbal/kernels/libzbal_dfc_kernel.so.
         if self._fkl_stage is None:
             return
         kernels_dir = os.path.join(self.build_lib, "zbal", "kernels")
         os.makedirs(kernels_dir, exist_ok=True)
-        shutil.copy2(self._fkl_stage, os.path.join(kernels_dir, "libzbal_dfc_fp8.so"))
-        logger.info(f"packed fkl fp8 kernel: {self._fkl_stage} -> {kernels_dir}")
+        shutil.copy2(self._fkl_stage, os.path.join(kernels_dir, FKL_KERNEL_SO))
+        logger.info(f"packed fkl dfc kernel: {self._fkl_stage} -> {kernels_dir}")
 
     def run(self):
         self.build_base_zbal()

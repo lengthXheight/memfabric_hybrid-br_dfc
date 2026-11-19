@@ -206,7 +206,7 @@ setup(
             "_kernel/acc_offload/operators/*",
             "_kernel/acc_offload/launch/*",
         ],
-        "zbal": ["zbal*.so", "VERSION"],
+        "zbal": ["zbal*.so", "VERSION", "kernels/*.so"],
     },
     entry_points={
         "console_scripts": [

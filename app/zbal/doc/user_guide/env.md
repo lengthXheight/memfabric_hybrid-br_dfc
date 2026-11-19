@@ -49,6 +49,8 @@
 
 注意：`expandable_segments` 与 `max_split_size_mb` / `garbage_collection_threshold` 互斥，不能同时启用。
 
+注意：接管模式（`zbal_init`）下 `expandable_segments:True` 必须与 `ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True`（mix alloc）一起使用；静态池模式（`zbal_init_static_pool`）保留原生 torch 分配器，该配置只作用于池外张量，池内分配不受影响。
+
 ### ZBAL_NPU_ALLOC_CONF
 
 格式：`key1:value1,key2:value2,...`

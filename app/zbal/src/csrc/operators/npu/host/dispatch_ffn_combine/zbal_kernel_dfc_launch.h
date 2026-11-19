@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <acl/acl_rt.h>
 
-// A5 launch ABI of the FKL side build (libzbal_dfc_fp8.so): the kernel TUs define these entries,
+// A5 launch ABI of the FKL side build (libzbal_dfc_kernel.so): the kernel TUs define these entries,
 // the host launcher references them and the A5 extension links the .so. Both sides include this
 // header, so a signature drift is a compile error rather than a wrong-typed call at runtime.
 extern "C" {

@@ -1,8 +1,7 @@
-# FKL side build of the dispatch_ffn_combine fp8/int8/W4A8 kernels: bisheng -xasc compiles each TU
-# single-source into a plain .so, packed at zbal/kernels/ and linked by the A5 extension (driven by setup.py).
+# A5 dfc kernel side build (bisheng -xasc; all A5 flavors: fp8 e4m3/e5m2, int8, W4A8), packed at zbal/kernels/.
 # Standalone (needs ASCEND_HOME_PATH): cmake -S app/zbal/fkl -B <build_dir> && cmake --build <build_dir>
 cmake_minimum_required(VERSION 3.18)
-project(zbal_dfc_fp8 CXX)
+project(zbal_dfc_kernel CXX)
 
 set(ASCEND_HOME "$ENV{ASCEND_HOME_PATH}")
 if(NOT ASCEND_HOME OR NOT EXISTS "${ASCEND_HOME}/include")
@@ -56,13 +55,13 @@ set_source_files_properties(${fp8_tus} ${int8_tus} ${w4a8_tus} PROPERTIES
     LANGUAGE CXX
     COMPILE_FLAGS "--npu-arch=dav-3510 -xasc -Wno-macro-redefined -Wno-ignored-attributes -Wno-unused-value")
 
-add_library(zbal_dfc_fp8 SHARED ${fp8_tus} ${int8_tus} ${w4a8_tus})
+add_library(zbal_dfc_kernel SHARED ${fp8_tus} ${int8_tus} ${w4a8_tus})
 
 # NEEDED then records the bare file name; the wheel loads the .so from zbal/kernels/ via $ORIGIN.
-target_link_options(zbal_dfc_fp8 PRIVATE "-Wl,-soname,libzbal_dfc_fp8.so")
+target_link_options(zbal_dfc_kernel PRIVATE "-Wl,-soname,libzbal_dfc_kernel.so")
 
 # Includes: catlass, dfc kernel/tiling/host headers, and the CANN runtime headers for -xasc.
-target_include_directories(zbal_dfc_fp8 PRIVATE
+target_include_directories(zbal_dfc_kernel PRIVATE
     ${CATLASS_DIR}/include
     ${ZBAL_ROOT}/src/include
     ${ZBAL_ROOT}/src/csrc
@@ -80,13 +79,13 @@ target_include_directories(zbal_dfc_fp8 PRIVATE
 
 # ZBAL_ASC_BUILD=1: -xasc infers the task type (TUs gate out KERNEL_TASK_TYPE_DEFAULT); ZBAL_OPC_BUILD stays
 # undefined to export the in-TU launch glue; ZBAL_DTYPE_ENUM_NATIVE suppresses the TUs' legacy DT_* shim.
-target_compile_definitions(zbal_dfc_fp8 PRIVATE
+target_compile_definitions(zbal_dfc_kernel PRIVATE
     ASCENDC_DUMP=0 ZBAL_ASCEND_NPU_A5 ZBAL_ASC_BUILD=1 ZBAL_DTYPE_ENUM_NATIVE=1)
 
 # Target form on purpose: link_directories() only applies to targets created after it.
-target_link_directories(zbal_dfc_fp8 PRIVATE ${ASCEND_HOME}/lib64 ${ASCEND_HOME}/${SYSTEM_PREFIX}/devlib)
-target_link_libraries(zbal_dfc_fp8 PRIVATE
+target_link_directories(zbal_dfc_kernel PRIVATE ${ASCEND_HOME}/lib64 ${ASCEND_HOME}/${SYSTEM_PREFIX}/devlib)
+target_link_libraries(zbal_dfc_kernel PRIVATE
     ascendc_runtime runtime profapi mmpa ascend_dump c_sec error_manager ascendcl
     tiling_api nnopbase platform dl)
 
-set_target_properties(zbal_dfc_fp8 PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set_target_properties(zbal_dfc_kernel PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

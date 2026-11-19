@@ -56,7 +56,7 @@ int32_t ZBALOpDfcLaunchInt8Fp16Decode(uint8_t *xAddr, uint8_t *weight1Addr, uint
                                                  uint8_t *workspaceAddr, uint8_t *tilingDevAddr, uint8_t *epMetaAddr,
                                                  uint32_t execFlag, uint32_t srcDataType, uint32_t aicNum,
                                                  aclrtStream stream);
-// fp8 TUs run only from libzbal_dfc_fp8.so: the merged image has no valid MX codegen on A5.
+// All A5 quantization flavors (int8/fp8/W4A8) run only from libzbal_dfc_kernel.so; the merged image has no MX.
 
 using namespace ZbalCam;
 using namespace zbal;

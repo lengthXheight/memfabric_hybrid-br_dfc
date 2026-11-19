@@ -23,6 +23,13 @@
 bool gGVASpaceInited = false;
 ska::flat_hash_set<void *> gDmaBlocks;
 
+// expandable_segments: honored by the native allocator (pool-only) or the VMM DMA leg (takeover); else rejected.
+static bool ExpandableSegmentsAllowed()
+{
+    return zbal::sma::SMAConfig::use_vmm_for_static_memory() || zbal::sma::SMAConfig::static_pool_mode() ||
+           !c10_npu::dma::checkConfigExpandableSegments();
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -130,8 +137,8 @@ ZBAL_API void *zbal_pluggable_malloc(size_t size, int32_t device, aclrtStream st
 {
     ZBAL_ASSERT_S(zbal::sma::SMAConfig::use_vmm_for_static_memory() || gGVASpaceInited,
                   "gva space not inited, can not allocate memory.", zbal::Z_ERROR);
-    ZBAL_ASSERT_S(zbal::sma::SMAConfig::use_vmm_for_static_memory() || !c10_npu::dma::checkConfigExpandableSegments(),
-                  "expandable_segments can only be used together with use_vmm_for_static_memory", zbal::Z_ERROR);
+    ZBAL_ASSERT_S(ExpandableSegmentsAllowed(),
+                  "expandable_segments requires use_vmm_for_static_memory or static pool mode", zbal::Z_ERROR);
     if (zbal::sma::SMAConfig::use_vmm_for_static_memory()) {
         if (!gGVASpaceInited) {
             auto ptr = dma_malloc(size, device, stream);
