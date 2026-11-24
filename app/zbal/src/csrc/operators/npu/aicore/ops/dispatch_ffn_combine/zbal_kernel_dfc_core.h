@@ -640,6 +640,16 @@ private:
             AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(8);
             AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(24);
         }
+        const uint32_t b1PrefetchDepth = B1PrefetchDepth(params);
+        if constexpr (!kIsW4A8 && DFC_B_PREFETCH_GROUP_CNT > 0) {
+            static_assert(OffBlock::L1_USED_SIZE + 512 <= DFC_B_PREFETCH_L1_OFFSET,
+                          "DFC B1 prefetch scratch overlaps block staging");
+            static_assert(DFC_B_PREFETCH_L1_OFFSET + 2 * DFC_B_PREFETCH_CHUNK_BYTES <= OffArch::L1_SIZE,
+                          "DFC B1 prefetch scratch exceeds L1");
+        }
+        if (b1PrefetchDepth > 0) {
+            PrefetchB1WeightsOfficial(params, b1PrefetchDepth);
+        }
 
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -657,6 +667,7 @@ private:
 
             // wait current group dispatch done
             Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+            const bool groupPrefetched = groupIdx < b1PrefetchDepth;
 
             // local slab for home experts, prefetch slot for foreign experts
             uint32_t kbRowB = static_cast<uint32_t>(MxScaleSlotRow(kTotal));
@@ -670,7 +681,7 @@ private:
                 int64_t perExpertB = static_cast<int64_t>(kTotal) * nTotal;
                 const uint64_t w1Base1 = PlanWeightBase(params, slot1, 0);
                 ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(w1Base1) + slab1 * perExpertB);
-                if (currentM <= L1TileShape::M) {
+                if (currentM <= L1TileShape::M && !groupPrefetched) {
                     ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 }
             }
@@ -893,6 +904,80 @@ private:
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
+        }
+    }
+
+    static constexpr int32_t DFC_B_PREFETCH_L2_BUDGET_MB = 32;
+    static constexpr int64_t DFC_B_PREFETCH_L2_BUDGET_BYTES =
+        static_cast<int64_t>(DFC_B_PREFETCH_L2_BUDGET_MB) * 1024 * 1024;
+    // Scratch L1 window for the GM->L1 stream that warms L2. Two chunks below the 512 KB L1 ceiling.
+    static constexpr uint32_t DFC_B_PREFETCH_L1_OFFSET = 400 * 1024;
+    static constexpr uint32_t DFC_B_PREFETCH_CHUNK_BYTES = 32 * 1024;
+
+    // Leading-group depth for the official prefetch: 0 for W4A8 (no packed B1 slab), for non-shared or balanced
+    // weights, and for empty slabs; otherwise min(expertPerRank, DFC_B_PREFETCH_GROUP_CNT) clamped by
+    // DFC_B_PREFETCH_L2_BUDGET_BYTES / W1 slab bytes, always keeping the single leading group.
+    CATLASS_DEVICE uint32_t B1PrefetchDepth(Params const &params) const
+    {
+        if constexpr (kIsW4A8) {
+            return 0;
+        }
+        const uint32_t perRank = static_cast<uint32_t>(params.expertPerRank);
+        if (params.listLen != 1 || BalanceEnabled(params) || perRank == 0) {
+            return 0;
+        }
+        const int64_t slabBytes = static_cast<int64_t>(
+            W1SlabBytes(params.problemShape.k(), params.problemShape.n(), kBWeightBits));
+        if (slabBytes <= 0) {
+            return 0;
+        }
+        const uint32_t groupCap = static_cast<uint32_t>(DFC_B_PREFETCH_GROUP_CNT);
+        const uint32_t cap = perRank < groupCap ? perRank : groupCap;
+        const uint32_t byBudget = static_cast<uint32_t>(DFC_B_PREFETCH_L2_BUDGET_BYTES / slabBytes);
+        const uint32_t depth = byBudget < cap ? byBudget : cap;
+        return depth > 0 ? depth : 1;
+    }
+
+    CATLASS_DEVICE void PrefetchB1WeightsOfficial(Params const &params, uint32_t groups)
+    {
+        AscendC::LocalTensor<int8_t> scratch =
+            resource.l1Buf.template GetBufferByByte<int8_t>(DFC_B_PREFETCH_L1_OFFSET);
+        const int64_t slabBytes = static_cast<int64_t>(params.problemShape.k()) *
+                                  static_cast<int64_t>(params.problemShape.n());
+        const int64_t sliceBytes = DfcAlign512((slabBytes + coreNum - 1) / coreNum);
+        const int64_t begin = static_cast<int64_t>(coreIdx) * sliceBytes;
+        if (begin >= slabBytes) {
+            return;
+        }
+        const int64_t end = (begin + sliceBytes > slabBytes) ? slabBytes : begin + sliceBytes;
+
+        uint32_t launched = 0;
+        for (uint32_t g = 0; g < groups; ++g) {
+            const uint32_t eid = PlanExpert(params, g);
+            const int32_t slot = PlanSlot(params, g);
+            const uint64_t slabIdx = static_cast<uint64_t>(PlanSlabIdx(params, eid, slot));
+            const uint64_t slabBase = PlanWeightBase(params, slot, 0) + slabIdx * static_cast<uint64_t>(slabBytes);
+            AscendC::GlobalTensor<int8_t> gmSrc;
+            gmSrc.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(slabBase) + begin);
+            for (int64_t pos = 0; pos < end - begin; pos += DFC_B_PREFETCH_CHUNK_BYTES) {
+                const int64_t left = (end - begin) - pos;
+                const uint32_t chunk = static_cast<uint32_t>(
+                    left > static_cast<int64_t>(DFC_B_PREFETCH_CHUNK_BYTES) ? DFC_B_PREFETCH_CHUNK_BYTES : left);
+                // Two chunks ping-pong through the scratch: a new MTE2 read starts while the previous one lands.
+                const uint32_t stage = launched % 2;
+                if (launched >= 2) {
+                    // Reuse of this scratch chunk: wait until the previous MTE2 read into it landed.
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(stage);
+                }
+                AscendC::DataCopy(scratch[stage * DFC_B_PREFETCH_CHUNK_BYTES], gmSrc[static_cast<uint32_t>(pos)],
+                                  chunk);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(stage);
+                ++launched;
+            }
+        }
+        const uint32_t usedStages = (launched < 2) ? launched : 2;
+        for (uint32_t stage = 0; stage < usedStages; ++stage) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(stage);
         }
     }
 #endif  // CATLASS_ARCH 3510
