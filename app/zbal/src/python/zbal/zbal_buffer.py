@@ -207,8 +207,11 @@ class Buffer:
             num_local_experts: weight1.shape[0] == num_experts // ep_rank_size.
             ep_rank_size: number of ranks in the expert-parallel group.
             topk: number of experts per token, topk_idx.shape[1].
-            max_output_size: reserved max output rows per rank; None (or a negative
-                value) means bs * topk.
+            max_output_size: reserved max output rows. With expert balance on (prefill) this
+                is the group-wide row bound — tokens x topk x ep_rank_size, the same value
+                on every rank — and the operator reserves 1.5x its per-rank mean so the
+                hottest rank fits without truncation. Balance off: rows per rank; None (or a
+                negative value) means bs * topk.
             mode: scenario selection, "prefill" (default) or "decode" — same meaning
                 as in dispatch_ffn_combine. Balance is prefill-only, and it changes
                 both the row capacity and the prefetch slot budget.
@@ -780,7 +783,10 @@ class Buffer:
             weight2: GMM2 expert weight, same flavor as weight1.
             scale2: GMM2 weight scale, same flavors as scale1.
             topk_weights: per-token expert weights.
-            max_output_size: reserved max number of output tokens per rank.
+            max_output_size: reserved max output rows. With expert balance on (prefill) this
+                is the group-wide row bound — tokens x topk x ep_rank_size, identical on every
+                rank — and the plan keeps every rank under 1.5x its per-rank mean; balance off
+                it is the per-rank row count.
             num_experts: total number of MoE experts.
             quant_mode: 1 = INT8 (default), 6 = W4A8; FP8 is selected by weight dtype.
             swiglu_limit: W4A8-only SwiGLU clamp, 0 disables it.

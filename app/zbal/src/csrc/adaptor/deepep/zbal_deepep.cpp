@@ -12,8 +12,10 @@
 
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <torch_npu/csrc/core/npu/NPUGraphsUtils.h>
 #include <torch_npu/csrc/core/npu/NPUEvent.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Event.h>
@@ -39,30 +41,31 @@ static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 // Reported granularity: callers budget HBM in whole 2 MiB slices.
 static constexpr size_t kDfcWorkspaceAlignBytes = 2 * 1024 * 1024;
 
-// Balance-path row capacity W(TK): the max of the tail / expert / tail+expert branches below,
-// up to ~R times tighter than R*CAP. Identity survives only through the device payback gate.
-static int64_t DfcBalanceMaxOutputSize(int64_t cap, int64_t balanceToken, int64_t epRankSize,
-                                       int64_t numLocalExperts)
+// Balance-path row capacity: the ceiling the plan is allowed to use is 1.5x the mean rows per rank, so the
+// hottest rank fits before any forced migration has to run. rowBound is the caller's group-wide row budget
+// (tokens x topk x EP); each rank's mean is that over EP.
+static constexpr int64_t kDfcBalanceRowsPermille = 1500;
+
+// Balance-path row capacity W = ceil(kDfcBalanceRowsPermille * rowBound / (1000 * EP)).
+static int64_t DfcBalanceMaxOutputSize(int64_t rowBound, int64_t epRankSize)
 {
-    const int64_t minTkCap = std::min(balanceToken, cap);
-    const int64_t tail = cap + (epRankSize - 1) * minTkCap;
-    const int64_t expertRaw = numLocalExperts * balanceToken;
-    const int64_t expertCap = epRankSize * cap;
-    const int64_t expertBranch = std::min(expertRaw, expertCap);
-    const int64_t tailPlusExpert = cap + (epRankSize - 1 + numLocalExperts) * minTkCap;
-    int64_t wtk = std::max(tail, expertBranch);
-    wtk = std::max(wtk, tailPlusExpert);
-    return wtk;
+    const int64_t num = rowBound * kDfcBalanceRowsPermille;
+    const int64_t den = 1000 * epRankSize;
+    return (num + den - 1) / den;
 }
 
-// Prefetch slot budget; lockstep with BalanceSlotCnt (device policy + host copy), uncapped on purpose.
-static uint32_t DfcBalanceSlotCnt(uint32_t R, uint32_t epr)
+// Prefetch slot budget: the provable worst case for one receiver. With n movers each shedding an equal share of a
+// receiver's room and equal-sized experts, that receiver ends up holding n * ceil(epr / (n + 1)) foreign experts;
+// the maximum over n = 1..EP-1 is 30 at EP=8/epr=32, well above the one-slot-per-peer value of EP-1 = 7. Lockstep
+// with the host copy, which also hands the value to the device through the tiling.
+static uint32_t DfcBalanceSlotCnt(uint32_t rankCount, uint32_t expertPerRank)
 {
-    uint32_t slots = epr;
-    if (R > 1 && slots < R - 1) {
-        slots = R - 1;
+    uint32_t best = 0;
+    for (uint32_t n = 1; n < rankCount; ++n) {
+        const uint32_t need = n * ((expertPerRank + n) / (n + 1));
+        best = need > best ? need : best;
     }
-    return slots;
+    return best > 0 ? best : 1U;
 }
 
 // 32B window padding, lockstep with BalanceWindowInts in policy/prefill_planner.hpp.
@@ -88,7 +91,7 @@ static zbal::quant::WeightKind WeightKindOfTorch(at::ScalarType scalarType)
 
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
-                                                     int64_t maxOutputSize, uint32_t aicNum, int64_t balanceToken,
+                                                     int64_t maxOutputSize, uint32_t aicNum, bool balance,
                                                      const zbal::quant::Route &route)
 {
     using zbal::dfc::Align128;
@@ -164,7 +167,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
     // 32B block, and the 512B-rounded slot is unchanged either way
     size_t planMetaSize = Align512(8 * sizeof(int32_t));
-    size_t slotsU = balanceToken > 0 ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0;  // slot count
+    size_t slotsU = balance ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0;  // slot count
     size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));  // w1 scale slot size
     size_t slotW2Size = zbal::dfc::Align512(slotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
@@ -172,12 +175,17 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     // GM planner scratch (cnt/srcPrefix row store + alloc + allocMe)
     size_t planGmScratchSize = 0;
-    if (balanceToken > 0) {
+    if (balance) {
         const size_t eU = static_cast<size_t>(EP) * expertPerRank;
         planGmScratchSize = Align512(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU + 1) * sizeof(int32_t)) +
                             Align512(static_cast<size_t>(EP) * DfcBalanceWindowInts(eU) * sizeof(int32_t)) +
                             Align512(eU * sizeof(int32_t));
     }
+
+    // Dispatch-ready handshake: one 32B flag block per plan group.
+    size_t dispatchReadySize = Align512(planListCap * 8 * sizeof(uint32_t));
+    // SwiGLU-chunk counters: one 32B slot per chunk.
+    size_t swigluDoneSize = Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES));
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize + xScale2Size +
@@ -185,7 +193,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          planGmScratchSize;
+                          planGmScratchSize + dispatchReadySize + swigluDoneSize;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
@@ -227,31 +235,29 @@ static void CheckDfcWorkspaceShape(int64_t bs, int64_t h, int64_t ffnDim, int64_
     }
 }
 
-// Row capacity the workspace is sized for: with balance on the launch uses the W(TK) bound.
-static int64_t ResolveDfcWorkspaceRows(int64_t cap, int64_t maxOutputSize, int64_t balanceToken, int64_t epRankSize,
-                                       int64_t numLocalExperts, int64_t scenarioMode)
+// Row capacity the workspace is sized for. With balance on, maxOutputSize is the caller's group-wide row budget
+// (tokens x topk x EP) and the launch reserves 1.5x the per-rank mean of it; the device planner then keeps every
+// rank under that ceiling, so a launch never truncates rows.
+static int64_t ResolveDfcWorkspaceRows(int64_t cap, int64_t maxOutputSize, bool balance, int64_t epRankSize)
 {
     constexpr int64_t u32Max = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
-    if (balanceToken < 0 || balanceToken > 0xFFFF) {
-        ZBAL_LOG_ERROR("invalid balanceToken=" << balanceToken << " outside 1..65535"
-                       << ", scenarioMode=" << scenarioMode);
-        throw std::invalid_argument("dispatch_ffn_combine workspace: invalid ZBAL_DFC_BALANCE_TOKEN");
-    }
-    if (maxOutputSize < 0) {
-        maxOutputSize = cap;
-    }
-    if (balanceToken > 0) {
-        if (maxOutputSize < cap) {
-            ZBAL_LOG_ERROR("maxOutputSize=" << maxOutputSize << " does not cover bs*topk="
-                           << cap << ", balanceToken=" << balanceToken);
-            throw std::invalid_argument("dispatch_ffn_combine workspace: max_output_size must cover bs * topk "
-                                        "when balance is enabled");
+    if (balance) {
+        // A caller without a bound falls back to this rank's own picks scaled to the group; that is only
+        // group-uniform when every rank sends the same token count.
+        const int64_t rowBound = maxOutputSize > 0 ? maxOutputSize : cap * epRankSize;
+        const int64_t rows = DfcBalanceMaxOutputSize(rowBound, epRankSize);
+        if (rows < cap) {
+            ZBAL_LOG_ERROR("maxOutputSize=" << maxOutputSize << " is not the group row bound, rows=" << rows
+                           << " < bs*topk=" << cap << ", epRankSize=" << epRankSize);
+            throw std::invalid_argument("dispatch_ffn_combine: max_output_size must be the group row bound");
         }
-        maxOutputSize = DfcBalanceMaxOutputSize(cap, balanceToken, epRankSize, numLocalExperts);
+        maxOutputSize = rows;
+    } else if (maxOutputSize < 0) {
+        maxOutputSize = cap;
     }
     if (maxOutputSize > u32Max) {
         ZBAL_LOG_ERROR("rows=" << maxOutputSize << " exceed UINT32_MAX, cap=" << cap
-                       << " balanceToken=" << balanceToken << " numLocalExperts=" << numLocalExperts);
+                       << " balance=" << balance << " epRankSize=" << epRankSize);
         throw std::invalid_argument("dispatch_ffn_combine workspace: max_output_size must be in [1, UINT32_MAX]");
     }
     return maxOutputSize;
@@ -284,16 +290,15 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
 {
     CheckDfcWorkspaceShape(bs, h, ffnDim, numLocalExperts, epRankSize, topk);
     const int64_t cap = bs * topk;
-    const int64_t balanceToken = EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
-    const int64_t rows =
-        ResolveDfcWorkspaceRows(cap, maxOutputSize, balanceToken, epRankSize, numLocalExperts, scenarioMode);
+    const bool balance = EnvHelper::DfcBalanceEnabled(scenarioMode);
+    const int64_t rows = ResolveDfcWorkspaceRows(cap, maxOutputSize, balance, epRankSize);
 
     const uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);
 
     // Only the payload widths feed the size formula, so the weight dtype beyond that is irrelevant here.
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKind::Other);
     const size_t bytes = ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffnDim, numLocalExperts, epRankSize, topk, rows,
-                                                                aicNum, balanceToken, route);
+                                                                aicNum, balance, route);
     return static_cast<int64_t>((bytes + kDfcWorkspaceAlignBytes - 1) / kDfcWorkspaceAlignBytes *
                                 kDfcWorkspaceAlignBytes);
 }
@@ -977,7 +982,7 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t num_experts, int64_t quant_mode, float swiglu_limit, int64_t scenario_mode) const
 {
     const zbal::quant::Route route = zbal::quant::RouteOf(quant_mode, WeightKindOfTorch(weight1.scalar_type()));
-    int64_t balance_tk = EnvHelper::EffectiveDfcBalanceToken(scenario_mode);
+    const bool balance = EnvHelper::DfcBalanceEnabled(scenario_mode);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
 
@@ -987,10 +992,15 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t num_local_experts = num_experts / ep_rank_size;
     int64_t topk = expert_ids.size(1);
 
-    if (balance_tk > 0) {
+    if (balance) {
+        // max_output_size is the group row budget (tokens x topk x EP): the plan reserves 1.5x the per-rank mean
+        // and keeps every rank under it, so no launch truncates rows. Callers without one fall back to bs.
         const int64_t cap = bs * topk;
-        TORCH_CHECK(max_output_size >= cap, "max_output_size (", max_output_size, ") must cover bs*topk (", cap, ")");
-        max_output_size = DfcBalanceMaxOutputSize(cap, balance_tk, ep_rank_size, num_local_experts);
+        const int64_t rowBound = max_output_size > 0 ? max_output_size : cap * ep_rank_size;
+        const int64_t rows = DfcBalanceMaxOutputSize(rowBound, ep_rank_size);
+        TORCH_CHECK(rows >= cap, "max_output_size (", max_output_size, ") must be the group row bound (bs*topk*EP=",
+                    cap * ep_rank_size, ") when balance is enabled");
+        max_output_size = rows;
     }
 
     at::Tensor output = at::empty({bs, h}, x.options());
@@ -1004,7 +1014,7 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     // so N rides in dim 1 only on the ND routes.
     int64_t ffn_dim = route.bWeightsNInDim1 ? weight1.size(1) : weight1.size(2);
     int64_t workspaceBytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
-        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance_tk, route));
+        bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance, route));
     // Resident workspace, sized once: a fresh >1GB symmetric map/unmap per launch is far too slow.
     at::Tensor &workspace = EnsureDfcWorkspace(workspaceBytes);
     workspaceBytes = dfcWorkspaceBytes_;
@@ -1015,7 +1025,7 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
         ZBAL_CHECK_S(InSymmetricWindow(workspace.data_ptr()),
                      "dispatch_ffn_combine: workspace ptr=", workspace.data_ptr(), " outside symmetric pool [",
                      state.ext_.mySMAGva, ", +", state.ext_.smaSizeOfDevice, " bytes)");
-        if (balance_tk > 0) {
+        if (balance) {
             const at::Tensor *weightTensors[4] = {&weight1, &scale1, &weight2, &scale2};
             const char *weightNames[4] = {"weight1", "scale1", "weight2", "scale2"};
             for (size_t w = 0; w < 4; w++) {
@@ -1041,23 +1051,36 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const bool is_weight_nz = route.launchWeightNz;
     const bool is_transpose_b = route.launchTransposeB;
 
-    int32_t ret = 0;
+    // The handler may run on torch_npu's queue thread after this frame is gone, so it must not touch stack objects:
+    // the result lives in a shared cell. Capturing a stack int here corrupted the dead frame -> host SIGSEGV.
+    auto launch_ret = std::make_shared<int32_t>(0);
     std::function<int()> acl_call_dispatch_ffn_combine;
     acl_call_dispatch_ffn_combine = [this, x_info, weight1_info, weight2_info, expert_ids_info, scale1_info,
                                      scale2_info, expert_scales_info, output_info, expert_token_nums_info,
                                      workspace_info, max_output_size, num_experts, quant_mode, is_transpose_b,
                                      is_weight_nz, acl_stream, flags, workspaceBytes, scenario_mode, swiglu_limit,
-                                     &ret]() mutable -> int {
-        ret = zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
-                                         &scale2_info, &expert_scales_info, &output_info, &expert_token_nums_info,
-                                         &workspace_info, max_output_size, num_experts, quant_mode,
-                                         static_cast<int64_t>(is_transpose_b), static_cast<int64_t>(is_weight_nz),
-                                         this->comm_, acl_stream, flags, workspaceBytes, scenario_mode, swiglu_limit);
-        return ret;
+                                     launch_ret]() mutable -> int {
+        *launch_ret = zbal_dispatch_ffn_combine(&x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info,
+                                                &scale2_info, &expert_scales_info, &output_info,
+                                                &expert_token_nums_info, &workspace_info, max_output_size, num_experts,
+                                                quant_mode, static_cast<int64_t>(is_transpose_b),
+                                                static_cast<int64_t>(is_weight_nz), this->comm_, acl_stream, flags,
+                                                workspaceBytes, scenario_mode, swiglu_limit);
+        return *launch_ret;
     };
 
-    at_npu::native::OpCommand::RunOpApiV2("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine);
-    ZBAL_CHECK_S(ret == 0, "DFC zbal_dispatch_ffn_combine failed, ret=", ret, ", bs=", bs);
+    // Eager goes through torch_npu's op command: a raw launch bypasses the task queue and can run ahead (507015).
+    // Capture launches raw, or the queue thread records it out of order. MayInitCtx avoids an unexported symbol.
+    const bool capturing = c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None;
+    if (capturing) {
+        (void)acl_call_dispatch_ffn_combine();
+        ZBAL_CHECK_S(*launch_ret == 0, "DFC zbal_dispatch_ffn_combine failed, ret=", *launch_ret, ", bs=", bs);
+    } else {
+        c10_npu::NPUStream task_stream = c10_npu::getCurrentNPUStream();
+        at_npu::native::OpCommand::RunOpApiV3("hccl_dispatch_ffn_combine", acl_call_dispatch_ffn_combine, false,
+                                              &task_stream);
+        // The queued handler runs after this point, so a launch failure surfaces as a stream/device error instead.
+    }
     return {output, expert_token_nums};
 }
 

@@ -32,13 +32,17 @@ struct DispatchFFNCombineInfo {
     uint32_t worldSize;
     uint32_t epRankId;
     uint32_t listLen;
-    uint32_t balanceToken;
+    uint32_t balance;             // ZBAL_DFC_BALANCE: 0 = identity plan, 1 = two-mover migration on (prefill only)
+    uint32_t balanceSlots;        // foreign-expert prefetch slots (balance slot budget), plan table + slab count
     float swigluLimit;            // W4A8 only; 0 preserves standard SwiGLU
     // offset to moe scratch within workspace - uint64: the coc region alone
     // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)
     uint64_t moeWorkspaceOffset;
     uintptr_t profBufAddr;       // device GVA of ZBAL_PROF ring buffer (0 = profiling disabled)
     uint64_t tracePointPerCore;  // ZBAL_PROF ring capacity per core, mirrors CommGroupInfo
+    uint32_t dataOpType;         // combine data path (zbal_data_op_type_t)
+    uint32_t smemId;             // smem shm id the symmetric window was created with (UDMA queue table key)
+    uint32_t weightUdma;
 };
 
 struct CoCTiling {
@@ -87,6 +91,8 @@ constexpr uint64_t DFC_STATE_CNT_DONE_OFFSET = 192 * 1024; // counts-done flags:
 constexpr uint32_t DFC_STATE_CNT_DONE_STRIDE = 32;         // bytes per source slot (one whole DataCopy block)
 constexpr uint64_t DFC_STATE_CNT_GEN_OFFSET = 64 * 1024;   // counts generation stamp: this launch's pub-flag value
 constexpr uint64_t DFC_STATE_META_SLOT_SIZE = 64;
+constexpr uint32_t DFC_META_SLOT_ROW_TOTAL_WORD = 10;  // 0..9 = GVA lo/hi words, 10 = publisher's own row total
+constexpr uint32_t DFC_META_SLOT_FLAG_WORD = 11;
 
 constexpr uint32_t DFC_MAX_EP = 128;
 

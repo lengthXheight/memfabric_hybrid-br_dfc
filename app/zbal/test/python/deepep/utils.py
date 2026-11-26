@@ -40,7 +40,8 @@ def register_zbal(local_rank, rank, world_size, ip, port, pool_bytes=None):
     zbal_set_logger_level(3)
 
     if pool_bytes is not None:
-        # Pool-only mode: caller-sized symmetric pool, torch keeps its native allocator.
+        # Pool-only mode: caller-sized symmetric pool, torch keeps its native allocator. The pool runs AIV for
+        # dispatch and combine; the bootstrap adds the UDMA data path on its own for the weight prefetch.
         zbal_init_static_pool(world_size, local_rank, rank, pool_bytes,
                        comm_meta_space_size=local_meta_size,
                        ip_port=g_ip_port)

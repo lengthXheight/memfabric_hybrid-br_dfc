@@ -116,6 +116,14 @@ ZBAL_DFC_LAYOUT_FN uint64_t W1SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloa
     return PayloadBytes(k, bPayloadBits) * n;
 }
 
+// SwiGLU -> GMM2 chunk progress counters: one 32B slot per chunk (device chunk count lives in const_args.hpp).
+constexpr uint32_t DFC_SWIGLU_DONE_CHUNKS = 4;
+constexpr uint64_t DFC_SWIGLU_DONE_BYTES = static_cast<uint64_t>(DFC_SWIGLU_DONE_CHUNKS) * 8 * sizeof(uint32_t);
+
+// Balance plan table entry {expertId, rowBase, rows, slot}: slot -1 marks a home expert.
+constexpr uint32_t DFC_PLAN_ENTRY_WORDS = 4;
+constexpr uint32_t DFC_PLAN_ENTRY_SLOT = 3;
+
 ZBAL_DFC_LAYOUT_FN uint64_t W2SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloadBits)
 {
     return PayloadBytes(n / 2, bPayloadBits) * k;

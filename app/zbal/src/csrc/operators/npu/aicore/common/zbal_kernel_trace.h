@@ -115,6 +115,24 @@ ZBAL_KERNEL void ZBAL_PROF_DUMP_LANE(__gm__ uint64_t *block, uint64_t perCore, u
 }
 
 ZBAL_KERNEL void ZBAL_PROF_DUMP_LANE(__gm__ uint64_t *block, uint64_t perCore, uint64_t lane, int lineNo,
+                                     uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4, uint64_t v5)
+{
+    ZBAL_PROF_DUMP_LANE(block, perCore, lane, lineNo, v1, v2, v3, v4, v5, UINT64_MAX);
+}
+
+ZBAL_KERNEL void ZBAL_PROF_DUMP_LANE(__gm__ uint64_t *block, uint64_t perCore, uint64_t lane, int lineNo,
+                                     uint64_t v1, uint64_t v2, uint64_t v3, uint64_t v4)
+{
+    ZBAL_PROF_DUMP_LANE(block, perCore, lane, lineNo, v1, v2, v3, v4, UINT64_MAX, UINT64_MAX);
+}
+
+ZBAL_KERNEL void ZBAL_PROF_DUMP_LANE(__gm__ uint64_t *block, uint64_t perCore, uint64_t lane, int lineNo,
+                                     uint64_t v1, uint64_t v2, uint64_t v3)
+{
+    ZBAL_PROF_DUMP_LANE(block, perCore, lane, lineNo, v1, v2, v3, UINT64_MAX, UINT64_MAX, UINT64_MAX);
+}
+
+ZBAL_KERNEL void ZBAL_PROF_DUMP_LANE(__gm__ uint64_t *block, uint64_t perCore, uint64_t lane, int lineNo,
                                      uint64_t v1, uint64_t v2)
 {
     ZBAL_PROF_DUMP_LANE(block, perCore, lane, lineNo, v1, v2, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX);

@@ -22,7 +22,8 @@
 #define ENV_NAME_PROF_DIR           "ZBAL_PROF_DIR"
 #define ENV_NAME_HCCL_OP            "ZBAL_HCCL_OP"
 #define ENV_NAME_OP_DEFUALT_STREAM  "ZBAL_OP_DEFUALT_STREAM"
-#define ENV_NAME_DFC_BALANCE_TOKEN "ZBAL_DFC_BALANCE_TOKEN"
+#define ENV_NAME_DFC_BALANCE        "ZBAL_DFC_BALANCE"
+#define ENV_NAME_DFC_WEIGHT_UDMA    "ZBAL_DFC_WEIGHT_UDMA"
 
 namespace zbal {
 
@@ -30,13 +31,16 @@ class EnvHelper {
 public:
     static void Initialize() noexcept;
     static void DumpEnv() noexcept;
-    static int64_t EffectiveDfcBalanceToken(int64_t scenarioMode);
+    static bool DfcBalanceEnabled(int64_t scenarioMode);
+    static bool DfcWeightUdmaEnabled();
 
 public:
     static bool PROF_ENABLED;               /* if the perf enabled, any str is ok */
     static bool OP_DEFAULT_STREAM;          /* aiv comm with default stream */
     static uint32_t PROF_TRACING_MAX_COUNT; /* max tracing count of perf */
     static std::string PROF_DIR;            /* the dir of zbal perf */
+    static bool DFC_WEIGHT_UDMA;            /* balanced weight prefetch over AIV UDMA */
+    static bool DFC_BALANCE;                /* prefill expert balance, off in decode */
 };
 } // namespace zbal
 

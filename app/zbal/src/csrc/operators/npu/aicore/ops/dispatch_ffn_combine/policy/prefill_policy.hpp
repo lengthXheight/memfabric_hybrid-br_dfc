@@ -33,18 +33,21 @@ struct PrefillDispatchStage {
             nullptr,  // dynamicQuantScale: MX consumes the block scale in-row
             reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint8_t *>(params.ptrWorkspace) + moeWsOff),
             &params.moeInitRoutingQuantTilingData,
-            params.initRoutingQuantTilingKey);
+            params.initRoutingQuantTilingKey, params.profBuf, params.profTracePerCore);
     }
 };
 
 struct PrefillPolicy {
+    // Scenario: only prefill runs the balance planner, so compile-time splits key off this.
+    static constexpr bool kPrefill = true;
+
     // CountSource: per-expert counts are discovered per launch via PublishMetaSlice/CrossRankSync.
     static constexpr bool kFixedSlotCount = false;
 
     // WeightSource Resident: weights stay in the caller's buffers for the whole run.
     static constexpr bool kStreamedWeights = false;
 
-    // ExpertListSource: the balance planner may replace the identity list and pull layout (balanceToken > 0).
+    // ExpertListSource: the balance planner may replace the identity list and pull layout (balance on).
     static constexpr bool kExpertBalance = true;
 
     // Every (expert group, source rank) pull segment is sliced over coreNum/EP lanes (ResolvePullSlices).

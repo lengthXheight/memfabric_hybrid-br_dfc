@@ -130,8 +130,9 @@ private:
 };
 
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-// Workspace bytes for one dispatch_ffn_combine launch, rounded to 2 MiB. maxOutputSize < 0 = bs*topk (with balance
-// it follows W(TK)); scenarioMode 0/1 = prefill/decode; quantMode sets the payload width; throws on bad shapes.
+// Workspace bytes for one dispatch_ffn_combine launch, rounded to 2 MiB. With balance on maxOutputSize is the
+// group row bound (tokens x topk x EP) and the rows become 1.5x its per-rank mean; maxOutputSize < 0 means
+// bs*topk; scenarioMode 0/1 = prefill/decode; quantMode sets the payload width; throws on bad shapes.
 int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLocalExperts, int64_t epRankSize,
                             int64_t topk, int64_t maxOutputSize, int64_t scenarioMode,
                             int64_t quantMode = QUANT_BF16_2_INT8);

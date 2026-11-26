@@ -42,6 +42,9 @@ struct DecodePolicy : public PrefillPolicy {
     // Balance is prefill-only: decode workloads are too small; the TU must not instantiate any planner code.
     static constexpr bool kExpertBalance = false;
 
+    // Decode keeps the fp16 C2 and the epilogue's cast: its combine never takes the raw byte-copy path.
+    static constexpr bool kPrefill = false;
+
     // Decode slices the token pull like prefill; empty slices cost nothing beyond the static lane bookkeeping.
     static constexpr bool kMultiCorePull = true;
 };

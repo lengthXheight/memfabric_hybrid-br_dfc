@@ -239,29 +239,28 @@ __aicore__ inline void MoeExpertTokenCount::SyncAll()
 __aicore__ inline void MoeExpertTokenCount::ReduceCountSlots()
 {
     // One core, between two SyncAll barriers: slots finish after the first, and no UB reuse before the window write.
+    // Slot mode bounds expertNum by MAX_EXPERT_NUM, so a whole slot fits expertNumUbAlign and the sum is one vector
+    // Add per core; accumulating it scalar made every other core idle at the closing SyncAll.
     LocalTensor<int32_t> accLocal = this->expertTokenIdxOutLocal;
     Duplicate<int32_t>(accLocal, 0, this->expertNumUbAlign);
-    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
     int64_t cores = this->srcToDstTilingData->needCoreNum;
+    const int64_t len = Min(this->expertNumUbAlign, this->slotStride);
     for (int64_t c = 0; c < cores; c++) {
-        for (int64_t off = 0; off < this->slotStride; off += this->expertNumUbAlign) {
-            int64_t len = Min(this->expertNumUbAlign, this->slotStride - off);
-            LocalTensor<int32_t> slotLocal = expertTokenIdxCopyInQueue.AllocTensor<int32_t>();
-            DataCopyExtParams inParams{static_cast<uint16_t>(1), static_cast<uint32_t>(len * sizeof(int32_t)), 0, 0, 0};
-            DataCopyPad(slotLocal, countSlotsGm[c * this->slotStride + off], inParams, {false, 0, 0, 0});
-            expertTokenIdxCopyInQueue.EnQue<int32_t>(slotLocal);
-            LocalTensor<int32_t> slotIn = expertTokenIdxCopyInQueue.DeQue<int32_t>();
-            // DeQue alone does not make the copied words visible to scalar reads.
-            SetWaitFlag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
-            for (int64_t i = 0; i < len; i++) {
-                accLocal.SetValue(off + i, accLocal.GetValue(off + i) + slotIn.GetValue(i));
-            }
-            expertTokenIdxCopyInQueue.FreeTensor(slotIn);
-        }
+        LocalTensor<int32_t> slotLocal = expertTokenIdxCopyInQueue.AllocTensor<int32_t>();
+        DataCopyExtParams inParams{static_cast<uint16_t>(1), static_cast<uint32_t>(len * sizeof(int32_t)), 0, 0, 0};
+        DataCopyPad(slotLocal, countSlotsGm[c * this->slotStride], inParams, {false, 0, 0, 0});
+        expertTokenIdxCopyInQueue.EnQue<int32_t>(slotLocal);
+        LocalTensor<int32_t> slotIn = expertTokenIdxCopyInQueue.DeQue<int32_t>();
+
+        // DeQue alone does not make the copied words visible to a vector read.
+        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        Add(accLocal, accLocal, slotIn, static_cast<int32_t>(len));
+        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        expertTokenIdxCopyInQueue.FreeTensor(slotIn);
     }
     DataCopyExtParams outParams{static_cast<uint16_t>(1), static_cast<uint32_t>(this->expertNum * sizeof(int32_t)), 0,
                                 0, 0};
-    SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     DataCopyPad(expertTokensCountOrCumsumGm, accLocal, outParams);
     SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
 }

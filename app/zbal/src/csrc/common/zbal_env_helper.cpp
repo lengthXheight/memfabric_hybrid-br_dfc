@@ -12,13 +12,17 @@
 #include "zbal_env_helper.h"
 #include "zbal_functions.h"
 #include "zbal_logger.h"
+#if defined(ZBAL_ASCEND_NPU_A5)
+#include "zbal_sma_config.h"
+#endif
 
 namespace zbal {
-int64_t DFC_BALANCE_TOKEN_DEFAULT = 256;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
 uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
 std::string EnvHelper::PROF_DIR = "/home/";
+bool EnvHelper::DFC_WEIGHT_UDMA = true;
+bool EnvHelper::DFC_BALANCE = true;
 
 void EnvHelper::Initialize() noexcept
 {
@@ -26,6 +30,8 @@ void EnvHelper::Initialize() noexcept
     PROF_TRACING_MAX_COUNT = Func::GetEnv(ENV_NAME_PROF_TRACING_COUNT, 0);
     PROF_DIR = Func::GetEnv<std::string>(ENV_NAME_PROF_DIR, "/home/");
     OP_DEFAULT_STREAM = (Func::GetEnv<uint32_t>(ENV_NAME_OP_DEFUALT_STREAM, 0) == 1);
+    DFC_WEIGHT_UDMA = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_WEIGHT_UDMA, 1U) == 1U);
+    DFC_BALANCE = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U);
 }
 
 void EnvHelper::DumpEnv() noexcept
@@ -34,13 +40,23 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_PROF_TRACING_COUNT << " = " << PROF_TRACING_MAX_COUNT);
     ZBAL_LOG_DEBUG(ENV_NAME_PROF_DIR << " = " << PROF_DIR);
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_WEIGHT_UDMA << " = " << DFC_WEIGHT_UDMA);
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
 }
 
-int64_t EnvHelper::EffectiveDfcBalanceToken(int64_t scenarioMode)
+// Prefill-only switch, on by default; decode never balances. Like the other switches the value is read once in
+// Initialize(); any non-zero setting (including the old ZBAL_DFC_BALANCE_TOKEN default of 256) counts as on.
+bool EnvHelper::DfcBalanceEnabled(int64_t scenarioMode)
 {
-    if (scenarioMode != 0) {
-        return 0;
-    }
-    return Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_TOKEN, DFC_BALANCE_TOKEN_DEFAULT);
+    return scenarioMode == 0 && DFC_BALANCE;
+}
+
+bool EnvHelper::DfcWeightUdmaEnabled()
+{
+#if defined(ZBAL_ASCEND_NPU_A5)
+    return DFC_WEIGHT_UDMA && !sma::SMAConfig::use_vmm_for_static_memory();
+#else
+    return false;
+#endif
 }
 } // namespace zbal

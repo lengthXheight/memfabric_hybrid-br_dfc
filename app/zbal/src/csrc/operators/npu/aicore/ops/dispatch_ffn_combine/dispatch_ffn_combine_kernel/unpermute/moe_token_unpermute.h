@@ -33,7 +33,8 @@ public:
     __aicore__ inline KernelMoeTokenUnpermute() {}
 
     __aicore__ inline void Init(GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs,
-                                GM_ADDR unpermuted_tokens, const MoeTokenUnpermuteTilingData *__restrict tiling_data);
+                                GM_ADDR unpermuted_tokens, const MoeTokenUnpermuteTilingData *__restrict tiling_data,
+                                int32_t laneIdx = -1, int32_t laneNum = -1);
     __aicore__ inline void Process();
 
 protected:
@@ -81,10 +82,11 @@ protected:
 template <typename T1, typename T2, typename T3, bool PROBS>
 __aicore__ inline void KernelMoeTokenUnpermute<T1, T2, T3, PROBS>::Init(
     GM_ADDR permuted_tokens, GM_ADDR sorted_indices, GM_ADDR probs, GM_ADDR unpermuted_tokens,
-    const MoeTokenUnpermuteTilingData *__restrict tiling_data)
+    const MoeTokenUnpermuteTilingData *__restrict tiling_data, int32_t laneIdx, int32_t laneNum)
 {
-    this->blockIdx = get_block_idx();
-    this->blockNum = get_block_num();
+    // laneIdx/laneNum let a caller pack both AIV subblocks into one lane space: get_block_idx() repeats per subblock.
+    this->blockIdx = (laneIdx >= 0) ? laneIdx : get_block_idx();
+    this->blockNum = (laneNum > 0) ? laneNum : get_block_num();
 
     if (blockIdx >= blockNum) {
         return;

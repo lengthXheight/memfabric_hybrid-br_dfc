@@ -357,10 +357,23 @@ public:
         auto gmTileC = gmC[gmCOffset];
         auto &ubCFp32 = ubFp32List[is_ping];
 
-        // Per-row 1D DataCopy for the C2 load (as in the per-token dequant epilogue: 2D stride copies lose row data).
+        // C2 load: the tile's rows sit n2 apart in C2 and n0 apart in UB, so one 2D stride copy covers the whole tile
+        // instead of one 512B DMA per row (that loop runs at ~79ns/instruction and was the bulk of COMBINE).
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(event_id);
-        for (int32_t rr = 0; rr < actualBlockShape.m(); ++rr) {
-            DataCopy(ubC[rr * n0], gmTileC[rr * params.n2], actualBlockShape.n());
+        const int32_t rowElems = actualBlockShape.n();
+        if (((rowElems * static_cast<int32_t>(sizeof(ElementC))) & 31) == 0) {
+            const uint32_t rowBytes = static_cast<uint32_t>(rowElems) * sizeof(ElementC);
+            const uint32_t srcGap = static_cast<uint32_t>((params.n2 - rowElems) * sizeof(ElementC));
+            const uint32_t dstGap = static_cast<uint32_t>((n0 - rowElems) * sizeof(ElementC));
+            AscendC::DataCopyParams tileParams{static_cast<uint16_t>(actualBlockShape.m()),
+                                               static_cast<uint16_t>(rowBytes >> 5),
+                                               static_cast<uint16_t>(srcGap >> 5),
+                                               static_cast<uint16_t>(dstGap >> 5)};
+            DataCopy(ubC, gmTileC, tileParams);
+        } else {
+            for (int32_t rr = 0; rr < actualBlockShape.m(); ++rr) {
+                DataCopy(ubC[rr * n0], gmTileC[rr * params.n2], rowElems);
+            }
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(event_id);
 
@@ -416,9 +429,22 @@ public:
             MatrixCoord dstOffset{dstOffsetInExpert + dstExpertOffset, blockCoord.n()};
             int64_t gmDstOffset = params.layoutC.GetOffset(dstOffset);
             auto gmTileD = gmRemotePeer[gmDstOffset];
-            // Per-row plain 1D DataCopy for the combine write (same reason as the C2 load above).
-            for (int32_t rr = 0; rr < lenData; ++rr) {
-                DataCopy(gmTileD[rr * params.n2], ubD[(tileOffset + rr) * n0], actualBlockShape.n());
+            // One 2D stride copy per destination rank instead of a 512B DMA per row: the row loop issues up to
+            // lenData instructions per tile (~79ns each) and dominated COMBINE across n2/N tiles per row.
+            const int32_t dRowElems = actualBlockShape.n();
+            if (((dRowElems * static_cast<int32_t>(sizeof(ElementD))) & 31) == 0) {
+                const uint32_t dRowBytes = static_cast<uint32_t>(dRowElems) * sizeof(ElementD);
+                const uint32_t dSrcGap = static_cast<uint32_t>((n0 - dRowElems) * sizeof(ElementD));
+                const uint32_t dDstGap = static_cast<uint32_t>((params.n2 - dRowElems) * sizeof(ElementD));
+                AscendC::DataCopyParams writeParams{static_cast<uint16_t>(lenData),
+                                                    static_cast<uint16_t>(dRowBytes >> 5),
+                                                    static_cast<uint16_t>(dSrcGap >> 5),
+                                                    static_cast<uint16_t>(dDstGap >> 5)};
+                DataCopy(gmTileD, ubD[tileOffset * n0], writeParams);
+            } else {
+                for (int32_t rr = 0; rr < lenData; ++rr) {
+                    DataCopy(gmTileD[rr * params.n2], ubD[(tileOffset + rr) * n0], actualBlockShape.n());
+                }
             }
             tileOffset += lenData;
         }

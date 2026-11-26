@@ -20,6 +20,7 @@
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "tla/layout.hpp"
 #include "tla/tensor.hpp"
+#include "dispatch_ffn_combine_kernel/utils/common/swiglu_chunks.hpp"
 
 namespace Catlass::Gemm::Kernel {
 namespace official {
@@ -181,7 +182,10 @@ struct Legs {
         int64_t preCurrentmSum = 0;
         uint32_t startCoreIdx1 = 0;
         const uint32_t groups1 = kernel.PlanGroupCount(params);
-        const uint32_t gran1 = groups1 - 1;
+        const uint32_t nChunks = SwiGLUChunkCount(groups1);
+        uint32_t chunkBounds[DFC_SWIGLU_CHUNKS] = {};
+        uint32_t chunkCursor = 0;
+        kernel.SwiGLUBounds(params, groups1, nChunks, chunkBounds);
         for (uint32_t groupIdx = 0; groupIdx < groups1; ++groupIdx) {
             uint32_t currentM = kernel.PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
@@ -205,8 +209,8 @@ struct Legs {
                          slot1 >= 0 || currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, false,
                          OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
             AscendC::PipeBarrier<PIPE_ALL>();
-            if ((groupIdx + 1) == gran1 && (groupIdx + 1 < groups1)) {
-                // notify swiglu to process first gran1 groups output
+            while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
+                // notify swiglu that this chunk's output is retired
                 AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
             }
             preCurrentmSum += currentM;
@@ -230,8 +234,11 @@ struct Legs {
         const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
         const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
         const uint32_t groups2 = kernel.PlanGroupCount(params);
-        // Second SwiGLU signal lands where C2 first reaches the last live C rows, not at a fixed group index.
-        const uint32_t waitAt = kernel.Gmm2WaitGroup(params, groups2);
+        // SwiGLU chunk bounds; each group waits for the chunk its A rows and its C2-over-C write reach.
+        const uint32_t nChunks2 = SwiGLUChunkCount(groups2);
+        uint32_t chunkRow2[DFC_SWIGLU_CHUNKS + 1];
+        kernel.SwiGLUChunkRows(params, groups2, nChunks2, chunkRow2);
+        uint32_t swigluChunk2 = 0;
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
@@ -243,10 +250,17 @@ struct Legs {
             } else if (preCurrentmSum + currentM > params.maxOutputSize) {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
-            // wait second swiglu done before this group can overwrite the last live C rows
-            if (groupIdx == waitAt) {
-                kernel.Gmm2WaitSwiglu(params);
+            // Rows SwiGLU must have retired first: this group's A rows, raised by the C2-over-C widening, then capped
+            // at the plan's rows because a C2 write past them lands outside the live C data.
+            int64_t needRow = static_cast<int64_t>(preCurrentmSum) + currentM;
+            const int64_t nIn = params.problemShape.n();
+            if (params.problemShape.k() > nIn) {
+                needRow = (needRow * static_cast<int64_t>(params.problemShape.k()) + nIn - 1) / nIn;
             }
+            if (needRow > static_cast<int64_t>(chunkRow2[nChunks2])) {
+                needRow = chunkRow2[nChunks2];
+            }
+            kernel.WaitSwigluChunk(params, static_cast<uint32_t>(needRow), chunkRow2, nChunks2, swigluChunk2);
             const uint32_t eid2 = kernel.PlanExpert(params, groupIdx);
             const int32_t slot2 = kernel.PlanSlot(params, groupIdx);
             const uint64_t w2Base2 = kernel.PlanWeightBase(params, slot2, 2);

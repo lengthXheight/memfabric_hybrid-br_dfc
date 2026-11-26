@@ -16,8 +16,8 @@ runs second via init_dist("zbal").  Results merged into a single report.
 Usage:
   python cmp_dispatch_ffn_combine.py                                # DSv3-style
   python cmp_dispatch_ffn_combine.py -p 4 -t 32 --hidden 2048 --ffn-dim 1536 -e 64 -k 8
-  ZBAL_DFC_BALANCE_TOKEN=128 python cmp_dispatch_ffn_combine.py ... # prefill balance threshold
-                                                                   # (unset -> 256, 0 = off)
+  ZBAL_DFC_BALANCE=0 python cmp_dispatch_ffn_combine.py ...         # prefill expert balance off
+                                                                   # (unset -> on, decode always off)
 """
 
 import argparse
@@ -49,21 +49,21 @@ logging.basicConfig(level=logging.INFO,
 CMP_DEBUG = os.environ.get("ZBAL_CMP_DEBUG", "") not in ("", "0")
 
 
-# Mirrors EnvHelper::EffectiveDfcBalanceToken: read as-is, 0 turns balance off and out-of-range
-# values fail the launch, so spawned ranks agree on the arm a run actually used.
-def _env_balance_token() -> int:
-    """Expert-balance knob; unset or unparsable falls back to the operator's 256 default."""
-    raw = os.environ.get("ZBAL_DFC_BALANCE_TOKEN")
+# Mirrors EnvHelper::DfcBalanceEnabled: a prefill-only 0/1 switch, on unless set to 0, so spawned
+# ranks agree on the arm a run actually used.
+def _env_balance() -> bool:
+    """Expert-balance switch; unset or unparsable falls back to the operator's default (on)."""
+    raw = os.environ.get("ZBAL_DFC_BALANCE")
     if raw is None or raw == "":
-        return 256
+        return True
     try:
-        return int(raw)
+        return int(raw) != 0
     except ValueError:
-        logging.warning(f"ZBAL_DFC_BALANCE_TOKEN={raw!r} is not an integer; using 256")
-        return 256
+        logging.warning(f"ZBAL_DFC_BALANCE={raw!r} is not an integer; treating as on")
+        return True
 
 
-BALANCE_TK = _env_balance_token()
+BALANCE_ON = _env_balance()
 
 # Pool-only init (the harness's only mode): the window is eager-committed at bootstrap, so it
 # is sized from an exact ledger of what stays resident (windows + packed ABI tensors + slack);
@@ -169,7 +169,7 @@ def _dfc_pool_ctx(local_rank, args, bs, h, ffn, ne, tk, num_ranks, maxout):
     nle = ne // num_ranks
     # int8/fp8 (8-bit payloads) size the slot slabs larger than W4A8 (4-bit), so the
     # state-check sweep that also runs W4A8 is still covered by the 8-bit query; the same
-    # sweep runs decode (balance off, rows = maxOutputSize) next to prefill (rows = W(TK)),
+    # sweep runs decode (balance off, rows = maxOutputSize) next to prefill (rows = W),
     # so both scenarios are queried and the larger wins.
     quant_mode = 6 if (args.w4a8 and not args.check_state) else 1
     modes = ("prefill", "decode") if args.check_state else (args.mode,)
@@ -192,11 +192,11 @@ def _pool_weight_scope():
 
 
 def _disarm_balance_for_decode(args):
-    """Mirror EnvHelper::EffectiveDfcBalanceToken: balance is prefill-only. Workers
+    """Mirror EnvHelper::DfcBalanceEnabled: balance is prefill-only. Workers
     re-import this module, so the disarm must run in the entry points, not the parent."""
-    global BALANCE_TK
-    if args.mode != "prefill" and BALANCE_TK > 0:
-        BALANCE_TK = 0
+    global BALANCE_ON
+    if args.mode != "prefill":
+        BALANCE_ON = False
 
 
 _PHASE_ON = os.environ.get("ZBAL_CMP_PHASE", "") not in ("", "0")
@@ -433,29 +433,21 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
 def aggregate_cross_rank(all_raw, num_iters):
     """Aggregate per-rank chronological per-iteration durations (us) into stats.
 
-    max is the average of per-iteration cross-rank maximums: for each of the
-    num_iters iterations we take max kernel time across all ranks (slowest rank
-    gates the EP step), then average those per-iteration max values.  This is
-    more stable than the single global max which is just one outlier sample.
+    The headline figure is the global maximum over every rank and iteration: the slowest launch of the
+    slowest rank is what the step actually costs. avg is the mean over the same samples, so a change that
+    only trims the straggler reads as max down / avg flat.
     """
-    # Per-iteration max across ranks.  Iterations are aligned by dist.barrier()
-    # before the kernel loop, so index i on rank A ≈ index i on rank B.
-    per_iter_max = [max(rank_us[i] for rank_us in all_raw if i < len(rank_us))
-                    for i in range(num_iters)]
-    avg_per_iter_max = sum(per_iter_max) / len(per_iter_max)
-
     # Per-rank stats (using unsorted per-rank data)
     per_rank = {}
     for r in range(len(all_raw)):
         data = all_raw[r]
         if data:
-            per_rank[r] = {"avg": sum(data) / len(data), "max": max(data)}
+            per_rank[r] = {"max": max(data)}
 
-    # Global (merged) stats for avg/min/p95
+    # Global (merged) stats
     merged = sorted(sum(all_raw, []))
     n = len(merged)
-    return {"avg": sum(merged)/n, "min": min(merged),
-            "max": avg_per_iter_max,
+    return {"min": min(merged), "max": max(merged), "avg": sum(merged) / n if n else 0.0,
             "p95": merged[int(n*0.95)], "per_rank": per_rank}
 
 
@@ -482,8 +474,8 @@ def _bench_chunked(fn, kernel_name, num_iters, chunk):
         part_us = [d * 1e6 for d in part]
         raw_s.extend(part)
         print(f"PROF_ROUND {kernel_name} round={r + 1}/{rounds} n={n} "
-              f"avg_us={sum(part_us) / len(part_us):.1f} min_us={min(part_us):.1f} "
-              f"max_us={max(part_us):.1f}", file=sys.stdout, flush=True)
+              f"max_us={max(part_us):.1f} avg_us={sum(part_us) / len(part_us):.1f}", file=sys.stdout,
+              flush=True)
     return raw_s
 
 
@@ -506,7 +498,7 @@ def _stats_gloo_group():
 
 
 def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks, rank):
-    """Warmup + profiler-measured bench → aggregated avg/min/max/p95 across all ranks.
+    """Warmup + profiler-measured bench → aggregated max/min/p95 across all ranks.
 
     ZBAL_CMP_PROF_CHUNK caps the recorded launches per profiler session (default
     5); set it to 0 to keep one session for the whole -i (a single long session is
@@ -948,12 +940,18 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
     one row to its expert, so a mismatch here indicts routing/dispatch; a
     match moves suspicion to the GEMM/combine/unpermute stages (or weights).
     Supports both a global [ne] count vector and a local [nle] slice.
+
+    The routing table is exchanged over the CPU gloo subgroup: the default
+    group is the zbal PG in pool-only mode, whose device all_gather of a
+    native (non-pooled) tensor reads the peer's local address and comes back
+    as garbage or a 507035 device fault.
     """
-    eids = [torch.empty_like(eid, dtype=torch.int64) for _ in range(num_ranks)]
-    dist.all_gather(eids, eid.to(torch.int64))
+    eid_cpu = eid.to(dtype=torch.int64, device="cpu")
+    eids = [torch.empty_like(eid_cpu) for _ in range(num_ranks)]
+    dist.all_gather(eids, eid_cpu, group=_stats_gloo_group())
     expected_all = torch.bincount(torch.cat([e.flatten() for e in eids]), minlength=ne)
     expected = expected_all
-    got = got.to(torch.int64).flatten()
+    got = got.to(torch.int64).flatten().to(device="cpu")
     nle = ne // num_ranks
     if got.numel() == ne:
         pass
@@ -1409,7 +1407,7 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
                 raise AssertionError(f"graph replay {replay} failed exact/counts checks")
         print(f"GRAPH rank={rank} PASS replays=5 mode={MODE} x={X_DTYPE}", flush=True)
     flavor = (("w4a8" if W4A8 else W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
-              + (f"+bal{BALANCE_TK}" if BALANCE_TK > 0 else "")
+              + ("+bal" if BALANCE_ON else "")
               + (f"+{args.exact_family}" if args.exact_family != "base" else "")
               + (f"+{pattern}" if pattern is not None else ""))
     xdtype = "fp16" if X_DTYPE == torch.float16 else "bf16"
@@ -1465,7 +1463,7 @@ def run_deep_ep(local_rank, num_local_ranks, args):
     stats = kineto_stats(fn, "DispatchFFNCombine", args.num_warmups, args.num_iters, num_ranks, rank)
     if args.single_backend:
         if rank == 0:
-            print(f"RESULT backend=deep-ep avg_us={stats['avg']:.1f} min_us={stats['min']:.1f} max_us={stats['max']:.1f} p95_us={stats['p95']:.1f}",
+            print(f"RESULT backend=deep-ep max_us={stats['max']:.1f} avg_us={stats['avg']:.1f}",
                   file=sys.stdout)
     else:
         if rank == 0:
@@ -1537,7 +1535,7 @@ def _run_staged_pipeline(steps, num_iters):
         for i in range(n):
             per_stage[i].append(e[i].elapsed_time(e[i + 1]) * 1e3)
         totals.append(e[0].elapsed_time(e[n]) * 1e3)
-    return [sum(v) / len(v) for v in per_stage], totals
+    return [max(v) for v in per_stage], totals
 
 
 def _staged_dispatch_kwargs(buf, quant):
@@ -1753,18 +1751,182 @@ def run_deep_ep_staged(local_rank, num_local_ranks, args):
     gathered = [None] * num_ranks
     dist.all_gather_object(gathered, stats)
     if rank == 0:
-        stage_avg = [sum(p["stage_us"][i] for p in gathered) / num_ranks
-                     for i in range(len(STAGED_STAGES))]
-        summary = " ".join(f"{name}_us={v:.1f}" for name, v in zip(STAGED_STAGES, stage_avg))
+        stage_max = [max(p["stage_us"][i] for p in gathered) for i in range(len(STAGED_STAGES))]
+        summary = " ".join(f"{name}_max_us={v:.1f}" for name, v in zip(STAGED_STAGES, stage_max))
         print(f"STAGED backend=deep-ep-staged quant={quant} routing={args.perf_routing or 'rand'} "
               f"tb={bs} rows_max={max(p['rows'] for p in gathered)} {summary} "
-              f"sum_us={sum(stage_avg):.1f} ws_peak_gib={max(p['ws_peak'] for p in gathered) / 2**30:.2f} "
+              f"sum_us={sum(stage_max):.1f} ws_peak_gib={max(p['ws_peak'] for p in gathered) / 2**30:.2f} "
               f"ws_chain_gib={max(p['ws_chain'] for p in gathered) / 2**30:.2f} finite={finite}",
               file=sys.stdout, flush=True)
         result = aggregate_cross_rank([p["iters_us"] for p in gathered], args.num_iters)
-        print(f"RESULT backend=deep-ep-staged-{quant} avg_us={result['avg']:.1f} min_us={result['min']:.1f} "
-              f"max_us={result['max']:.1f} p95_us={result['p95']:.1f} routing={args.perf_routing or 'rand'}",
+        print(f"RESULT backend=deep-ep-staged-{quant} max_us={result['max']:.1f} avg_us={result['avg']:.1f} "
+              f"routing={args.perf_routing or 'rand'}",
               file=sys.stdout, flush=True)
+    dist.barrier()
+
+
+# ---------------------------------------------------------------------------
+# SGLang ascend_ops baseline: AllGather + local grouped matmul + ReduceScatter
+# Mirrors sglang/srt/layers/moe/token_dispatcher/ascend_ops.py (_dispatch_allgather,
+# _pre_permute_allgather, _combine_allgather) plus moe_runner/ascend.py: activations are
+# quantized BEFORE the gather, the gather carries the fp8 payload and its per-token scale,
+# routing permutes that payload for the local expert range, gmm1/gmm2 run the local
+# experts, unpermute applies the top-k weights, and combine reduce-scatters back to the
+# shard. One build-forced deviation: MoeInitRoutingV3 only permutes a 3-D (mx block)
+# scale, so the 1-D per-token scale is re-gathered by row_idx instead of riding the op.
+# ---------------------------------------------------------------------------
+AG_STAGES = ["dispatch", "pre_permute", "gmm1_swiglu", "gmm2", "unpermute", "reduce_scatter"]
+
+# ATen ScalarType of torch.float8_e4m3fn; npu_moe_init_routing_v2 takes an int x_dtype.
+ATEN_FP8_E4M3 = 24
+
+
+def _pertoken_fp8(x):
+    """Per-token e4m3 quant with the per-token fp32 scale the grouped matmul consumes."""
+    amax = x.abs().amax(dim=1, keepdim=True).clamp_min(1e-12)
+    scale = (amax / 448.0).to(torch.float32)
+    return (x.float() / scale).to(torch.float8_e4m3fn), scale.squeeze(1)
+
+
+def _allgather_row_sizes(local_rows, group, device):
+    """sglang _resolve_allgather_row_sizes: the dispatcher exchanges per-rank row counts."""
+    local = torch.tensor([local_rows], dtype=torch.int64, device=device)
+    gathered = torch.empty((dist.get_world_size(group),), dtype=torch.int64, device=device)
+    dist.all_gather_into_tensor(gathered, local, group=group)
+    return [int(v) for v in gathered.tolist()]
+
+
+def _gather_rows(t, rows, group, pad_shape):
+    """sglang _dispatch_allgather's pad-to-max_rows + all_gather_into_tensor + cat-back."""
+    max_rows = max(rows)
+    equal = min(rows) == max_rows
+    if equal:
+        padded = t.contiguous()
+    else:
+        padded = t.new_zeros((max_rows, *pad_shape))
+        padded[: t.shape[0]].copy_(t)
+    out = t.new_empty((len(rows) * max_rows, *pad_shape))
+    dist.all_gather_into_tensor(out, padded, group=group)
+    if equal:
+        return out
+    return torch.cat([out[r * max_rows: r * max_rows + n] for r, n in enumerate(rows)], dim=0)
+
+
+def run_sglang_ag_rs(local_rank, num_local_ranks, args):
+    """Mirror sglang's ascend_ops allgather arm: gather the quantized global batch, run the
+    local experts of every token, unpermute the weighted sum, then reduce-scatter the partial
+    contributions back to the owning rank's shard."""
+    global X_DTYPE
+    rank, num_ranks = _dist_ids(local_rank, num_local_ranks)
+    X_DTYPE = torch.float16 if args.x_fp16 else torch.bfloat16
+    if args.w1_fp8 != "e4m3":
+        raise SystemExit("sglang-ag-rs mirrors the pertoken fp8 arm; pass --w1-fp8 e4m3")
+    if args.mode != "prefill":
+        raise SystemExit("sglang-ag-rs is the prefill communication pattern")
+    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
+    ne_local = ne // num_ranks
+    first_expert = rank * ne_local
+    last_expert = first_expert + ne_local
+    install_hang_watchdog()
+    _, _, group = init_dist(local_rank, num_local_ranks, "hccl")
+    x, eid, esc = _staged_inputs(rank, args, bs, h, ne, tk, num_ranks)
+    w1q, w1s, w2q, w2s = _staged_weights(rank, args, bs, h, ne, tk, num_ranks)
+    dist.barrier()
+
+    st = {}
+
+    def step_dispatch():
+        # sglang quantizes before the gather so the wire carries fp8, not bf16.
+        xq, xs = _pertoken_fp8(x)
+        rows = _allgather_row_sizes(bs, group, xq.device)
+        st["rows"] = rows
+        st["xg"] = _gather_rows(xq, rows, group, (h,))
+        st["xsg"] = _gather_rows(xs, rows, group, ())
+        st["eg"] = _gather_rows(eid.to(torch.int32), rows, group, (tk,))
+        st["sg"] = _gather_rows(esc, rows, group, (tk,))
+
+    def step_pre_permute():
+        is_local = (st["eg"] >= first_expert) & (st["eg"] < last_expert)
+        st["w_local"] = st["sg"].masked_fill(~is_local, 0)
+        # MoeInitRoutingV3 refuses a 1-D per-token scale (it wants the 3-D mx block
+        # form), so the payload is permuted alone and the scale is gathered by the
+        # same source-token index afterwards.
+        st["xp"], st["row_idx"], counts, _ = torch.ops.npu.npu_moe_init_routing_v2(
+            st["xg"], st["eg"], expert_num=ne, expert_tokens_num_type=1,
+            expert_tokens_num_flag=True, row_idx_type=0,
+            active_expert_range=[first_expert, last_expert], quant_mode=-1,
+            x_dtype=ATEN_FP8_E4M3)
+        st["xps"] = st["xsg"][st["row_idx"].to(torch.int64)]
+        # The permuted payload keeps capacity for every route; only the counted local
+        # rows are computed. Some builds report counts over the global expert axis.
+        counts = counts.to(torch.int64)
+        if counts.numel() == ne:
+            counts = counts[first_expert:last_expert].contiguous()
+        st["gc"] = counts
+        # sglang's fused-gmm1 wrapper hands this op a cumulative list (group_list_type 0).
+        st["gl"] = counts.cumsum(0)
+
+    def step_gmm1_swiglu():
+        st["a2"], st["a2s"] = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
+            st["xp"], [w1q], [w1s], st["xps"], st["gl"],
+            dequant_mode=0, dequant_dtype=torch.float32, quant_mode=0,
+            quant_dtype=torch.float8_e4m3fn)
+
+    def step_gmm2():
+        st["y2"] = torch_npu.npu_grouped_matmul(
+            x=[st["a2"]], weight=[w2q], scale=[w2s], per_token_scale=[st["a2s"]],
+            split_item=2, group_list_type=1, group_type=0, group_list=st["gc"],
+            output_dtype=X_DTYPE)[0]
+
+    def step_unpermute():
+        st["contrib"] = torch_npu.npu_moe_token_unpermute(
+            permuted_tokens=st["y2"], sorted_indices=st["row_idx"], probs=st["w_local"])
+
+    def step_reduce_scatter():
+        rows = st["rows"]
+        max_rows = max(rows)
+        contrib = st["contrib"]
+        if min(rows) == max_rows:
+            padded = contrib
+        else:
+            padded = contrib.new_zeros((len(rows) * max_rows, h))
+            offset = 0
+            for r, n in enumerate(rows):
+                padded[r * max_rows: r * max_rows + n].copy_(contrib[offset: offset + n])
+                offset += n
+        out = contrib.new_empty((max_rows, h))
+        dist.reduce_scatter_tensor(out, padded.contiguous(), group=group)
+        st["out"] = out[: rows[rank]]
+
+    steps = [step_dispatch, step_pre_permute, step_gmm1_swiglu, step_gmm2, step_unpermute,
+             step_reduce_scatter]
+    for _ in range(args.num_warmups):
+        for step in steps:
+            step()
+    torch.npu.synchronize()
+    st.clear()
+    torch.npu.empty_cache()
+    base_alloc = torch.npu.memory_allocated()
+    torch.npu.reset_peak_memory_stats()
+    avg_stage, totals = _run_staged_pipeline(steps, args.num_iters)
+    torch.npu.synchronize()
+    ws_peak = torch.npu.max_memory_allocated() - base_alloc
+    stats = {"rank": rank, "rows": int(st["xp"].shape[0]), "stage_us": avg_stage,
+             "iters_us": totals, "ws_peak": int(ws_peak)}
+    gathered = [None] * num_ranks
+    dist.all_gather_object(gathered, stats)
+    if rank == 0:
+        stage_max = [max(p["stage_us"][i] for p in gathered) for i in range(len(AG_STAGES))]
+        summary = " ".join(f"{name}_max_us={v:.1f}" for name, v in zip(AG_STAGES, stage_max))
+        print(f"AGRS backend=sglang-ag-rs quant=fp8 routing={args.perf_routing or 'rand'} "
+              f"tb={bs} rows_max={max(p['rows'] for p in gathered)} {summary} "
+              f"sum_us={sum(stage_max):.1f} "
+              f"ws_peak_gib={max(p['ws_peak'] for p in gathered) / 2**30:.2f}",
+              file=sys.stdout, flush=True)
+        result = aggregate_cross_rank([p["iters_us"] for p in gathered], args.num_iters)
+        print(f"RESULT backend=sglang-ag-rs-fp8 max_us={result['max']:.1f} "
+              f"avg_us={result['avg']:.1f} "
+              f"routing={args.perf_routing or 'rand'}", file=sys.stdout, flush=True)
     dist.barrier()
 
 
@@ -1841,8 +2003,8 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
                      f"{pool_ctx['ws_bytes']} bytes, capacity={buf.dfc_workspace_bytes}")
         report_pool_stats(rank, "perf-weights",
                           _pool_resident_bytes(buf.dfc_workspace_bytes, w1_nz, s1, w2_nz, s2))
-        if BALANCE_TK > 0:
-            logging.info(f"[rank {rank}] expert balance ON tk={BALANCE_TK}")
+        if BALANCE_ON:
+            logging.info(f"[rank {rank}] expert balance ON")
         n_calls = 0
         def fn():
             nonlocal n_calls
@@ -1961,6 +2123,9 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             if not precision_ok or not counts_ok:
                 raise AssertionError(f"W4A8 precision/counts failed on rank {rank}")
         else:
+            # Create the CPU stats group before any diagnostic can raise, so the collective create
+            # stays in step across ranks.
+            _stats_gloo_group()
             try:
                 if W1_FP8_FMT is not None:
                     dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
@@ -1979,9 +2144,9 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             out_backend = (f"{backend_name}-w4a8" if W4A8 else
                            backend_name if W1_FP8_FMT is None else f"{backend_name}-fp8{W1_FP8_FMT}")
             routing = args.perf_routing or "rand"
-            bal = f"on(tk={BALANCE_TK})" if BALANCE_TK > 0 else "off"
-            print(f"RESULT backend={out_backend} avg_us={result['avg']:.1f} min_us={result['min']:.1f} "
-                  f"max_us={result['max']:.1f} p95_us={result['p95']:.1f} routing={routing} balance={bal}",
+            bal = "on" if BALANCE_ON else "off"
+            print(f"RESULT backend={out_backend} max_us={result['max']:.1f} avg_us={result['avg']:.1f} "
+                  f"routing={routing} balance={bal}",
                   file=sys.stdout)
     else:
         out_path = os.environ.get("ZBAL_" + backend_name.upper().replace("-", "_") + "_OUT",
@@ -2019,22 +2184,22 @@ def aggregate_and_report(args, tag):
             pass
 
     valid = {n: r for n, r in results.items() if r and n in order}
-    hdr = f"{'backend':12s} | {'avg(us)':>10s} | {'min(us)':>10s} | {'max(us)':>10s} | {'p95(us)':>10s}"
+    hdr = f"{'backend':12s} | {'max(us)':>10s} | {'avg(us)':>10s}"
     sep = "-" * len(hdr)
     print(f"\n=== {tag} ===\n{sep}\n{hdr}\n{sep}")
     for name in order:
         r = valid.get(name)
         if r:
-            print(f"{name:12s} | {r['avg']:10.1f} | {r['min']:10.1f} | {r['max']:10.1f} | {r['p95']:10.1f}")
+            print(f"{name:12s} | {r['max']:10.1f} | {r['avg']:10.1f}")
     print(sep)
 
     if valid:
         base_key = "deep-ep" if "deep-ep" in valid else next(iter(valid))
-        base = valid[base_key]["avg"]
-        print(f"\nRelative to {base_key} (kernel avg):")
+        base = valid[base_key]["max"]
+        print(f"\nRelative to {base_key} (kernel max):")
         for name in order:
             if name in valid:
-                print(f"  {name:12s}: {valid[name]['avg']/base:.2f}x" if base > 0 else f"  {name:12s}: inf")
+                print(f"  {name:12s}: {valid[name]['max']/base:.2f}x" if base > 0 else f"  {name:12s}: inf")
 
     # Per-rank breakdown
     base_pr = valid.get("deep-ep", {}).get("per_rank", {}) if "deep-ep" in valid else {}
@@ -2042,12 +2207,9 @@ def aggregate_and_report(args, tag):
         r = valid.get(name)
         if r and "per_rank" in r:
             pr = r["per_rank"]
-            avgs_desc = sorted([pr[rk]["avg"] for rk in pr], reverse=True)
             maxs_desc = sorted([pr[rk]["max"] for rk in pr], reverse=True)
-            avgs_s = ",".join(f"{v:.0f}" for v in avgs_desc)
             maxs_s = ",".join(f"{v:.0f}" for v in maxs_desc)
-            print(f"\n  {name} per-rank  avg(us): [{avgs_s}]")
-            print(f"  {name} per-rank  max(us): [{maxs_s}]")
+            print(f"\n  {name} per-rank  max(us): [{maxs_s}]")
             if base_pr and name != "deep-ep":
                 base_worst = max(base_pr[rk]["max"] for rk in base_pr)
                 our_worst = max(pr[rk]["max"] for rk in pr)
@@ -2122,6 +2284,11 @@ def run_deep_ep_staged_entry(local_rank, num_local_ranks, args):
                   lambda: run_deep_ep_staged(local_rank, num_local_ranks, args))
 
 
+def run_sglang_ag_rs_entry(local_rank, num_local_ranks, args):
+    _guarded_body(_dist_ids(local_rank, num_local_ranks)[0],
+                  lambda: run_sglang_ag_rs(local_rank, num_local_ranks, args))
+
+
 def run_zbal_dfc_entry(local_rank, num_local_ranks, args):
     _disarm_balance_for_decode(args)
     _guarded_body(_dist_ids(local_rank, num_local_ranks)[0],
@@ -2151,10 +2318,13 @@ if __name__ == "__main__":
     parser.add_argument("-k", "--num-topk", type=int, default=8)
     parser.add_argument("-w", "--num-warmups", type=int, default=10)
     parser.add_argument("-i", "--num-iters", type=int, default=100)
-    parser.add_argument("--backend", choices=["deep-ep", "deep-ep-staged", "zbal-dfc"],
+    parser.add_argument("--backend", choices=["deep-ep", "deep-ep-staged", "zbal-dfc",
+                                              "sglang-ag-rs"],
                         default="", help="run single backend only; deep-ep-staged is the staged "
                                          "DeepEP normal baseline (dispatch + fused GMM1/SwiGLU + "
-                                         "GMM2 + combine, perf-only)")
+                                         "GMM2 + combine, perf-only); sglang-ag-rs is the SGLang "
+                                         "ascend_ops AllGather + local grouped matmul + "
+                                         "ReduceScatter baseline (fp8 prefill only)")
     parser.add_argument("--check-hash", action="store_true",
                         help="skip perf run; print per-rank output hashes for base-vs-variant comparison")
     parser.add_argument("--w1-fp8", choices=["e4m3", "e5m2"], default=None,
@@ -2220,7 +2390,7 @@ if __name__ == "__main__":
         parser.error("--w4a8 requires --backend zbal-dfc and excludes --w1-fp8")
     if args.check_device_reference and (not args.w4a8 or not args.check_precision or args.check_hash):
         parser.error("--check-device-reference requires --w4a8 --check-precision and excludes --check-hash")
-    if args.check_state and (not args.w4a8 or not args.check_exact or BALANCE_TK > 0):
+    if args.check_state and (not args.w4a8 or not args.check_exact or BALANCE_ON):
         parser.error("--check-state requires --w4a8 --check-exact with balance disabled")
     if args.check_graph and (not args.w4a8 or not args.check_exact):
         parser.error("--check-graph requires --w4a8 --check-exact")
@@ -2243,7 +2413,7 @@ if __name__ == "__main__":
         # clamp (32*0.5=16 > 10, 16*0.5=8), so the true output is silu(10)*8*2*esc = 40, not 24.
         parser.error("--exact-family sat needs --swiglu-limit 0: the clamp breaks the linear amplitude "
                      "scaling that the half-amplitude expectation relies on")
-    if BALANCE_TK > 0 and args.mode != "prefill":
+    if BALANCE_ON and args.mode != "prefill":
         # Balance is prefill-only: the runtime ignores it on decode, so the harness
         # mirrors that instead of refusing to start.
         logging.warning(f"expert balance is prefill-only; --mode {args.mode} runs the identity geometry")
@@ -2302,6 +2472,8 @@ if __name__ == "__main__":
             _spawn_workers(run_deep_ep_staged_entry, args)
         elif args.backend == "zbal-dfc":
             _spawn_workers(run_zbal_dfc_entry, args)
+        elif args.backend == "sglang-ag-rs":
+            _spawn_workers(run_sglang_ag_rs_entry, args)
     else:
         # Original multi-backend comparison path
         import time

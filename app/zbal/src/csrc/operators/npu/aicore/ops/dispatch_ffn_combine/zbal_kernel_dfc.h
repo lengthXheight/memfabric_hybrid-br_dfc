@@ -163,10 +163,14 @@ private:
     uint64_t initRoutingQuantTilingKey;
     uint32_t execFlag_;
     uint64_t moeWorkspaceOffset_ = 0;
-    uint32_t balanceToken_ = 0;
+    uint32_t balance_ = 0;
+    uint32_t balanceSlots_ = 0;           // foreign-expert prefetch slots (balance slot budget) via tiling
     float swigluLimit_ = 0.0f;
     __gm__ uint64_t *profBuf_ = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
     uint64_t profTracePerCore_ = 0;       // ZBAL_PROF ring capacity per core
+    uint32_t dataOpType_ = 0;             // combine data path (zbal_data_op_type_t)
+    uint32_t smemId_ = 0;                 // smem shm id backing the AIV-UDMA queue table
+    bool weightUdma_ = false;
 };
 
 template <TemplateMMA2AClass>
@@ -218,10 +222,14 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
         &tiling->cocTiling.moeInitRoutingQuantTilingData, &moeInitRoutingQuantTilingData);
     initRoutingQuantTilingKey = tiling->cocTiling.initRoutingQuantTilingKey;
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
-    balanceToken_ = tiling->dispatchFFNCombineInfo.balanceToken;
+    balance_ = tiling->dispatchFFNCombineInfo.balance;
+    balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
     swigluLimit_ = tiling->dispatchFFNCombineInfo.swigluLimit;
     profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
     profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
+    dataOpType_ = tiling->dispatchFFNCombineInfo.dataOpType;
+    smemId_ = tiling->dispatchFFNCombineInfo.smemId;
+    weightUdma_ = tiling->dispatchFFNCombineInfo.weightUdma != 0U;
 
     // epMetaGM is only dereferenced on AIV: the zbal metadata region is not mapped for AIC.
     epMetaGM_ = epMetaGM;
@@ -347,9 +355,14 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     using EpilogueDispatchPolicy2 = typename std::
         conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2Copy<ubStages>,
                     Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>>::type;
-    using TileCopy2 = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, D2Type>;
+    // The prefill MX leg pushes C2 out unchanged, so C2 carries the output encoding and a bucket copy can stay a
+    // plain byte move; the int8/W4A8 legs dequantize and decode keeps its cast, so both stay on the fp16 C2.
+    using CType2 = typename std::conditional<kIsAPayloadMxFp8 && QuantMode_ != QUANT_MXFP4_W4A8 &&
+                                                 ScenarioPolicy_::kPrefill,
+                                             D2Type, CType>::type;
+    using TileCopy2 = Epilogue::Tile::TileCopy<ArchTag, CType2, ScaleType, PerTokenScaleType, D2Type>;
     using BlockEpilogue2 =
-        Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy2, CType, PerTokenScaleType, D2Type, TileCopy2>;
+        Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy2, CType2, PerTokenScaleType, D2Type, TileCopy2>;
 
     using BlockScheduler = typename Gemm::Block::GemmIdentityBlockSwizzle<9, 1>;
     using ElementGroupList = int64_t;
@@ -368,7 +381,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 
     // A5 autotune winner (combo_c34_ru256_epi): all AIV cores run the combine epilogue.
     uint32_t epilogueCoreNum = aivNum;
-    uint32_t epilogueGranularity = expertPerRank - 1;
 
     typename MatmulKernel::Params params{problemShape,
                                          static_cast<uint32_t>(EP),
@@ -380,7 +392,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                          static_cast<uint32_t>(topK),
                                          initRoutingQuantTilingKey,
                                          epilogueCoreNum,
-                                         epilogueGranularity,
                                          xGM_,
                                          layoutA1,
                                          layoutA2,
@@ -405,11 +416,15 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                          epMetaGM_,
                                          moeInitRoutingQuantTilingData};
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
-    params.balanceToken = balanceToken_;
+    params.balance = balance_;
+    params.balanceSlots = balanceSlots_;
     params.swigluLimit = swigluLimit_;
     // Prof ring base arrives via tiling (AIC cannot deref epMetaGM); lanes are derived on device.
     params.profBuf = profBuf_;
     params.profTracePerCore = profTracePerCore_;
+    params.dataOpType = dataOpType_;
+    params.smemId = smemId_;
+    params.weightUdma = weightUdma_;
     // MX: SetMMLayoutTransform now lives in the official block constructor.
     MatmulKernel kernel(params);
     kernel(params);

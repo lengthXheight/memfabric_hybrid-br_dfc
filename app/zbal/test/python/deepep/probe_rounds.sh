@@ -39,7 +39,7 @@ for R in $(seq 1 "$ROUNDS"); do
 
     env $PROFENV ASCEND_MF_STORE_URL=tcp://127.0.0.1:$PORT ZBAL_STORE_PORT=$PORT MASTER_PORT=$MPORT \
         MF_LOG_LEVEL=3 ZBAL_LOCAL_MEM_SIZE_MB=40960 ZBAL_CMP_HANG_TIMEOUT=900 \
-        ZBAL_DFC_BALANCE_TOKEN=256 \
+        ZBAL_DFC_BALANCE=1 \
         ZBAL_CMP_PLANDUMP=1 \
         timeout -k 30 1000 python3 cmp_dispatch_ffn_combine.py --backend zbal-dfc -p 8 -t 1024 \
         --hidden 7168 --ffn-dim 4096 -e 256 -k 6 --mode prefill --perf-routing normal \

@@ -10,6 +10,8 @@ from zbal.zbal import ZBALBootstrapType, ZBALBootstrapOption
 from zbal.zbal import zbal_version, zbal_bootstrap, zbal_unbootstrap, zbal_comm_destroy_all
 from zbal.zbal import zbal_set_static_pool_mode
 from zbal.zbal.allocator import get_heap_stats, get_heap_peak
+from zbal.zbal.allocator import static_pool_tensor as _static_pool_tensor
+from zbal.zbal.allocator import static_pool_contains
 from zbal import backend_lib_path
 
 # path of the loaded chip-variant backend .so, used by the pluggable allocator and ctypes symbol lookup
@@ -30,6 +32,10 @@ _static_pool = None
 WORLD_COMM_NAME = "zbal_world"
 
 _POOL_ALIGN_BYTES = 2 * 1024 * 1024
+
+# A static pool always presents MTE: dispatch and combine copy over AIV. The bootstrap adds the UDMA data path on
+# top when the platform offers it, so the balanced weight prefetch can move the pooled MoE weights by UDMA.
+_POOL_DATA_OP_TYPE = 0
 
 
 def _align_up_pool(bytes_: int) -> int:
@@ -185,7 +191,6 @@ def zbal_init_static_pool(
     pool_bytes: int,
     bootstrap_type: ZBALBootstrapType = ZBALBootstrapType.BOOT_BY_MEMFABRIC,
     start_config_server: bool = False,
-    data_op_type: int = 0,
     comm_meta_space_size: int = 1024,
     comm_group_cap: int = 64,
     flags: int = 0,
@@ -212,7 +217,6 @@ def zbal_init_static_pool(
         comm_meta_space_size * 1024 * comm_group_cap + align2MiB(pool_bytes)
     :param bootstrap_type: under memory bootstrap type, memfabric support only
     :param start_config_server: whether to start config server
-    :param data_op_type: data operator type
     :param comm_meta_space_size: collective communication meta space size, unit is KB
     :param comm_group_cap: number of collective communication
     :param flags: reserve flag
@@ -232,7 +236,7 @@ def zbal_init_static_pool(
         take_over_allocator=False,
         bootstrap_type=bootstrap_type,
         start_config_server=start_config_server,
-        data_op_type=data_op_type,
+        data_op_type=_POOL_DATA_OP_TYPE,
         comm_meta_space_size=comm_meta_space_size,
         comm_group_cap=comm_group_cap,
         flags=flags,
@@ -350,6 +354,9 @@ def get_static_pool():
     padding (pool_bytes itself is rounded up to 2 MiB at init).
     The pool object is process-wide and cached; the context manager is not
     reentrant, so take a fresh use_mem_pool(...) per `with`.
+    NOTE: with PYTORCH_NPU_ALLOC_CONF=expandable_segments set, the native allocator
+    silently ignores this scope, so prefer static_pool_tensor() for tensors that
+    must be pool-resident.
     '''
     global _pool_allocator, _static_pool
     if _init_mode != "pool":
@@ -396,14 +403,41 @@ def static_pool_peak() -> int:
     return get_heap_peak(-1)
 
 
-def static_pool_alloc(num_bytes: int):
+def static_pool_tensor(shape, dtype, device=None, zero=False):
     '''
-    One-off buffer (uint8, `num_bytes` bytes) allocated from the static pool.
+    Tensor backed by one static-pool slice (pool-only mode only).
 
-    This is a plain pooled allocation, not the dispatch_ffn_combine workspace: that one is
-    resident per Buffer and requested via Buffer.malloc_dfc_workspace().
+    Pool tensors are addressed by peers through the symmetric window's GVA, so they have to be
+    handed out by the pool allocator itself. torch's MemPool scope (``use_mem_pool``) is not used
+    here: it stops routing - silently - once ``PYTORCH_NPU_ALLOC_CONF=expandable_segments`` is
+    set, and a tensor that misses the pool is invisible to peer prefetch.
+
+    :param shape: tensor shape, one int or a tuple of ints
+    :param dtype: torch dtype of the tensor
+    :param device: device index, default = current NPU device
+    :param zero: zero-fill the slice in place after mapping it
     '''
-    if num_bytes <= 0:
-        raise ValueError(f"static_pool_alloc: num_bytes must be positive, got {num_bytes}")
-    with torch.npu.use_mem_pool(get_static_pool()):
-        return torch.empty(num_bytes, dtype=torch.uint8, device="npu")
+    if _init_mode != "pool":
+        raise RuntimeError(f"static_pool_tensor() requires pool-only mode; current: {_init_mode!r}")
+    sizes = (int(shape),) if isinstance(shape, int) else tuple(int(dim) for dim in shape)
+    if not sizes or any(dim <= 0 for dim in sizes):
+        raise ValueError(f"static_pool_tensor: invalid shape {sizes}")
+    numel = 1
+    for dim in sizes:
+        numel *= dim
+    nbytes = numel * int(dtype.itemsize)
+
+    if device is None:
+        device = torch.npu.current_device()
+    dev = device.index if isinstance(device, torch.device) else device
+    if dev is None:
+        raise ValueError(f"static_pool_tensor: device {device} has no index")
+    dev = int(dev)
+
+    tensor = _static_pool_tensor(sizes, dtype, nbytes, dev)
+    # Self-check: a pool tensor is only useful when peers can address it by GVA.
+    if not static_pool_contains(tensor.data_ptr()):
+        raise RuntimeError(f"static_pool_tensor: {tensor.data_ptr():#x} is outside the symmetric window")
+    if zero:
+        tensor.zero_()
+    return tensor

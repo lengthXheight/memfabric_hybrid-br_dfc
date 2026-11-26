@@ -182,43 +182,57 @@ public:
 
         // gmPermutedToken is 512B-padded: GMM2 reads A at Align512(ChunkTileLen) stride, plain stride misplaces rows.
         uint32_t permRowStride = static_cast<uint32_t>(zbal::dfc::Align512(ChunkTileLen));
-        for (uint32_t loopIdx = loopStartIdx; loopIdx < loopStartIdx + tasksForIdx; ++loopIdx) {
-            SwigluQuantRowMx(gmC[loopIdx * blockN], gmD[loopIdx * permRowStride],
-                             gmXScale2[loopIdx * scaleRowBytes], ChunkTileLen, mxScaleNum);
+        uint32_t loopEnd = loopStartIdx + tasksForIdx;
+        if (loopStartIdx >= loopEnd) {
+            return;
+        }
+        // Software pipeline: issue row i+1's GM->UB load before row i's compute. Issuing and waiting in one call
+        // exposed a full GM read latency per token row (~10KB of payload each), which kept this stage at ~2us/row.
+        IssueRowLoad(gmC[loopStartIdx * blockN], ChunkTileLen);
+        for (uint32_t loopIdx = loopStartIdx; loopIdx < loopEnd; ++loopIdx) {
+            if (loopIdx + 1 < loopEnd) {
+                IssueRowLoad(gmC[(loopIdx + 1) * blockN], ChunkTileLen);
+            }
+            FinishRowMx(gmD[loopIdx * permRowStride], gmXScale2[loopIdx * scaleRowBytes], ChunkTileLen, mxScaleNum);
         }
     }
 
 private:
-    // One token row: gmC (fp16 with MX scales) -> SwiGLU fp32 -> per-32 amax -> e8m0 + bf16 scales -> fp8 cast.
+    // Load half of a token row. Split out so the caller can start it a row early; each stage keeps its own cursor
+    // because the load runs one row ahead of the compute.
     CATLASS_DEVICE
-    void SwigluQuantRowMx(AscendC::GlobalTensor<ElementC> const &gmRowC, AscendC::GlobalTensor<ElementD> const &gmRowD,
-                          AscendC::GlobalTensor<int8_t> const &gmRowXScale2, uint32_t chunkLen, uint32_t mxScaleNum)
+    void IssueRowLoad(AscendC::GlobalTensor<ElementC> const &gmRowC, uint32_t chunkLen)
     {
-        auto &ubC = ubCList[ubListId];
-        auto &ubD = ubDList[ubListId];
-        auto &ubCFp32 = ubCFp32List[ubListId];
-        auto &ubSwChunkFp32 = ubSwChunkFp32List[ubListId];
-        auto &ubQuantSrc = ubQuantSrcList[ubListId];
-        auto &ubXScale2 = ubXScale2List[ubListId];
-        auto &ubMaxExp = ubMaxExpList[ubListId];
-        auto &ubHalfScale = ubHalfScaleList[ubListId];
+        LayoutC layoutUbC{1, 2 * chunkLen};
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[loadStage_]);
+        copyGmToUbC(ubCList[loadStage_], gmRowC, layoutUbC, layoutUbC);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[loadStage_]);
+        loadStage_ = (loadStage_ + 1 < UB_STAGES) ? (loadStage_ + 1) : 0;
+    }
+
+    // Compute + store half of a token row: SwiGLU fp32 -> per-32 amax -> e8m0 + bf16 scales -> fp8 cast.
+    CATLASS_DEVICE
+    void FinishRowMx(AscendC::GlobalTensor<ElementD> const &gmRowD,
+                     AscendC::GlobalTensor<int8_t> const &gmRowXScale2, uint32_t chunkLen, uint32_t mxScaleNum)
+    {
+        auto &ubC = ubCList[finishStage_];
+        auto &ubD = ubDList[finishStage_];
+        auto &ubCFp32 = ubCFp32List[finishStage_];
+        auto &ubSwChunkFp32 = ubSwChunkFp32List[finishStage_];
+        auto &ubQuantSrc = ubQuantSrcList[finishStage_];
+        auto &ubXScale2 = ubXScale2List[finishStage_];
+        auto &ubMaxExp = ubMaxExpList[finishStage_];
+        auto &ubHalfScale = ubHalfScaleList[finishStage_];
 
         uint32_t scaleRowBytes = static_cast<uint32_t>(zbal::dfc::MxScaleTensorRowBytes(mxScaleNum));
 
-        LayoutC layoutUbC{1, 2 * chunkLen};
-
         // Fence before the first write into this stage's MTE3-read buffers, else GM rows capture the next row's bytes.
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[ubListId]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[finishStage_]);
 
-        // Move C from GM workspace to UB
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
-        copyGmToUbC(ubC, gmRowC, layoutUbC, layoutUbC);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
-
-        // Cast C to FP32 in UB (fp16 C already carries the MX scales)
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
+        // Cast C to FP32 in UB (fp16 C already carries the MX scales); the GM->UB load was issued a row ahead.
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[finishStage_]);
         AscendC::Cast(ubCFp32, ubC, AscendC::RoundMode::CAST_NONE, 2 * chunkLen);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[finishStage_]);
 
         AscendC::PipeBarrier<PIPE_V>();
 
@@ -262,8 +276,8 @@ private:
         AscendC::PipeBarrier<PIPE_ALL>();
         // Payload row (chunkLen is a 32B multiple); the e8m0 tail row was already delivered right after ComputeScale.
         AscendC::DataCopy(gmRowD, ubD, chunkLen);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[ubListId]);
-        ubListId = (ubListId + 1 < UB_STAGES) ? (ubListId + 1) : 0;
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDVMTE3List[finishStage_]);
+        finishStage_ = (finishStage_ + 1 < UB_STAGES) ? (finishStage_ + 1) : 0;
     }
 
     Params params;
@@ -276,7 +290,8 @@ private:
     int32_t eventUbDMTE3VList[UB_STAGES];
     int32_t eventUbDVMTE3List[UB_STAGES];
 
-    uint32_t ubListId{0};
+    uint32_t loadStage_{0};
+    uint32_t finishStage_{0};
 
     AscendC::LocalTensor<float> ubCFp32List[UB_STAGES];
     AscendC::LocalTensor<float> ubSwChunkFp32List[UB_STAGES];

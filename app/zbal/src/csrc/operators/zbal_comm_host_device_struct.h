@@ -21,7 +21,8 @@
 #define ZBAL_PROFILING_DEVICE_IDX_OFF   8
 #define ZBAL_PROFILING_DEVICE_TRACE_OFF 16
 #define ZBAL_PROFILING_FRAME_SHIFT      56
-#define ZBAL_PROFILING_BE_SHIFT         62
+#define ZBAL_PROFILING_FRAME_MASK       0x7F00000000000000ULL
+#define ZBAL_PROFILING_BE_SHIFT         63
 #define ZBAL_MAX_RANKS                  1024
 #define ZBAL_COMBINE_DEFAULT_A5_BLOCK   36U
 #define ZBAL_A3_MAX_AIV_CORES           48U
@@ -84,12 +85,40 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_SWIGLU,
     ZBAL_PROF_DFC_COMBINE,
     ZBAL_PROF_DFC_COMBINE_DONE,
+    ZBAL_PROF_DFC_COMBINE_DONE_BARRIER,
+    ZBAL_PROF_DFC_COMBINE_DONE_PROBE,
+    ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH,
+    ZBAL_PROF_DFC_COMBINE_DONE_WAIT,
+    ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE,
     ZBAL_PROF_DFC_GMM1_WAIT,
     ZBAL_PROF_DFC_GMM1_RUN,
     ZBAL_PROF_DFC_GMM2_RUN,
+    ZBAL_PROF_DFC_PULL_REMOTE_TOKEN,
+    ZBAL_PROF_DFC_LOAD_REMOTE_WEIGHT,
+    ZBAL_PROF_DFC_INIT_SORT,
+    ZBAL_PROF_DFC_INIT_COUNT,
+    ZBAL_PROF_DFC_INIT_EXPAND,
+    ZBAL_PROF_DFC_INIT_GATHER,
+    ZBAL_PROF_DFC_DISPATCH_SYNC,
+    ZBAL_PROF_DFC_DISPATCH_ACK,
+    ZBAL_PROF_DFC_COMBINE_WAIT,
+    ZBAL_PROF_DFC_GMM2_WAIT,
+    ZBAL_PROF_DFC_GMM2_HALF_WAIT,
+    ZBAL_PROF_DFC_SWIGLU_WAIT,
+    ZBAL_PROF_DFC_DISPATCH_DRAIN,
+    ZBAL_PROF_DFC_DISPATCH_BARRIER,
+    ZBAL_PROF_DFC_DISPATCH_WORK,
+    ZBAL_PROF_DFC_SWIGLU_WORK,
+    ZBAL_PROF_DFC_COMBINE_WORK,
+    ZBAL_PROF_DFC_COMBINE_DRAIN,
+    ZBAL_PROF_DFC_GMM1_WORK,
+    ZBAL_PROF_DFC_GMM2_WORK,
 
     ZBAL_PROF_BUTT,
 };
+
+// The name id rides bits 56..62 (7 bits) and the begin/end flag owns bit 63: the table must fit before the shift.
+static_assert(static_cast<uint32_t>(ZBAL_PROF_BUTT) <= (1U << 7), "ZBAL_PROF_BUTT exceeds the 7-bit name id");
 
 const std::vector<std::pair<std::string, bool>> g_profName = {
     {"UNKNOWN", false},         {"LINE_NO", true},
@@ -128,8 +157,24 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_PUBLISH_META", false}, {"DFC_CROSS_RANK_SYNC", false},
     {"DFC_DISPATCH", false},     {"DFC_SWIGLU", false},
     {"DFC_COMBINE", false},      {"DFC_COMBINE_DONE", false},
+    {"DFC_COMBINE_DONE_BARRIER", false},   {"DFC_COMBINE_DONE_PROBE", false},
+    {"DFC_COMBINE_DONE_PUBLISH", false},   {"DFC_COMBINE_DONE_WAIT", false},
+    {"DFC_COMBINE_DONE_UNPERMUTE", false},
     {"DFC_GMM1_WAIT", false},    {"DFC_GMM1_RUN", false},
-    {"DFC_GMM2_RUN", false},
+    {"DFC_GMM2_RUN", false},     {"DFC_PULL_REMOTE_TOKEN", false},
+    {"DFC_LOAD_REMOTE_WEIGHT", false},
+    {"DFC_INIT_SORT", false},    {"DFC_INIT_COUNT", false},
+    {"DFC_INIT_EXPAND", false},  {"DFC_INIT_GATHER", false},
+    {"DFC_DISPATCH_SYNC", false},
+    {"DFC_DISPATCH_ACK", false},
+    {"DFC_COMBINE_WAIT", false},
+    {"DFC_GMM2_WAIT", false},       {"DFC_GMM2_HALF_WAIT", false},
+    {"DFC_SWIGLU_WAIT", false},
+    {"DFC_DISPATCH_DRAIN", false}, {"DFC_DISPATCH_BARRIER", false},
+    {"DFC_DISPATCH_WORK", false},
+    {"DFC_SWIGLU_WORK", false},   {"DFC_COMBINE_WORK", false},
+    {"DFC_COMBINE_DRAIN", false},
+    {"DFC_GMM1_WORK", false},     {"DFC_GMM2_WORK", false},
 };
 
 struct RankCoreMapping {

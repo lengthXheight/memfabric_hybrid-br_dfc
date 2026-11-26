@@ -12,6 +12,7 @@
 #include "zbal_mem_mf_bootstrap.h"
 #include "dl_mf_api.h"
 #include "dl_cann_api.h"
+#include "zbal_env_helper.h"
 
 namespace zbal {
 namespace bootstrap {
@@ -140,6 +141,11 @@ ZResult MemFabricBoostrap::CreateSHMSpace() noexcept
             return Z_INVALID_PARAM;
     }
 
+    // The pool can provide UDMA for weights while the communicator continues to select MTE for combine.
+    if (dataOpType == ZBAL_DATA_OP_MTE && options_.rankCount > 1 && EnvHelper::DfcBalanceEnabled(0) &&
+        EnvHelper::DfcWeightUdmaEnabled()) {
+        shmDataOpType = static_cast<smem_shm_data_op_type>(shmDataOpType | SMEMS_DATA_OP_UDMA);
+    }
     void *deviceGva = nullptr;
     auto tmpShmHandle = DlMfApi::SmemShmCreate(shmId_, options_.rankCount, options_.rankId, options_.totalMemSize,
                                                shmDataOpType, options_.flags, &deviceGva);

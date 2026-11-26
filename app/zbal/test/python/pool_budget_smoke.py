@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "dee
 from utils import init_dist  # noqa: E402
 
 from zbal import static_pool_peak, static_pool_stats  # noqa: E402
+from zbal import static_pool_contains, static_pool_tensor  # noqa: E402
 from zbal import zbal_moe_repack as repack  # noqa: E402
 from zbal.zbal_module import get_static_pool  # noqa: E402
 
@@ -42,7 +43,12 @@ def check_zn_permutation():
 
 
 def check_pool_peak():
-    """used/peak must move with a pool allocation and never exceed the reservation."""
+    """used/peak must move with a pool allocation and never exceed the reservation.
+
+    NOTE: this is the MemPool path. With PYTORCH_NPU_ALLOC_CONF=expandable_segments set the
+    native allocator silently ignores the scope, so run this case with the variable unset;
+    check_pool_tensor() below covers the env-independent route.
+    """
     used0, total0 = static_pool_stats()
     peak0 = static_pool_peak()
     with _pool_scope():
@@ -55,6 +61,23 @@ def check_pool_peak():
     assert peak1 <= total1, f"peak {peak1} exceeds capacity {total1}"
     print(f"SMOKE_PEAK PASS used0={used0} used1={used1} peak={peak1} total={total1}", flush=True)
     del buf
+
+
+def check_pool_tensor():
+    """static_pool_tensor must grow the pool and land inside the window, whatever the alloc conf."""
+    used0, total = static_pool_stats()
+    tensor = static_pool_tensor((1 << 20,), torch.uint8)
+    used1, _ = static_pool_stats()
+    assert used1 >= used0 + (1 << 20), f"static_pool_tensor did not grow the pool: {used0} -> {used1}"
+    assert static_pool_contains(
+        tensor.data_ptr()
+    ), f"static_pool_tensor returned a pointer outside the window: {tensor.data_ptr():#x}"
+    assert static_pool_contains(tensor.data_ptr() + tensor.numel() - 1), "pool slice tail is outside the window"
+    print(
+        f"SMOKE_TENSOR PASS used0={used0} used1={used1} ptr={tensor.data_ptr():#x} total={total}",
+        flush=True,
+    )
+    del tensor
 
 
 def check_repack(layout):
@@ -126,6 +149,7 @@ def main():
     check_zn_permutation()  # pure layout math: run it before the device context exists
     init_dist(0, 1, "zbal", pool_bytes=POOL_BYTES)
     check_pool_peak()
+    check_pool_tensor()
     check_repack(repack.LAYOUT_INT8)
     check_repack(repack.LAYOUT_FP8)
     check_group_bytes()

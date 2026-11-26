@@ -68,7 +68,8 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
           py::arg("bs"), py::arg("h"), py::arg("ffn_dim"), py::arg("num_local_experts"), py::arg("ep_rank_size"),
           py::arg("topk"), py::arg("max_output_size") = -1, py::arg("scenario_mode") = 0, py::arg("quant_mode") = 1,
           "Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.\n"
-          "max_output_size < 0 means bs * topk; when balance is enabled the rows follow W(TK) as the launch does.\n"
-          "quant_mode selects the route whose payload widths size the row and slot buffers.");
+          "With balance enabled max_output_size is the group row bound (tokens * topk * ep_rank_size):\n"
+          "the rows become 1.5x its per-rank mean, the ceiling the device planner keeps every rank under.\n"
+          "max_output_size < 0 means bs * topk; quant_mode selects the route whose payload widths size the buffers.");
 #endif
 }

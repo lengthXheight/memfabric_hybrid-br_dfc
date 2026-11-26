@@ -14,6 +14,7 @@
 #include <ctime>
 #include <map>
 #include <tuple>
+#include <vector>
 #include "zbal_npu_communicator_base.h"
 #include "zbal_bootstrap_default.h"
 #include "zbal_trace_viewer_dumper.h"
@@ -30,9 +31,9 @@ namespace operators {
 
 using namespace underapi;
 
-#define TRACE_GET_FRAME_ID(record)  (((record) & 0x3F00000000000000ULL) >> ZBAL_PROFILING_FRAME_SHIFT)
+#define TRACE_GET_FRAME_ID(record)  (((record) & ZBAL_PROFILING_FRAME_MASK) >> ZBAL_PROFILING_FRAME_SHIFT)
 #define TRACE_GET_TIMESTAMP(record) (((record) & ~(0xFFULL << ZBAL_PROFILING_FRAME_SHIFT)) / ZBAL_CYCLE_UNIT)
-#define TRACE_GET_BE(record)        (((record) & 0x4000000000000000ULL) == 0)
+#define TRACE_GET_BE(record)        (((record) & (1ULL << ZBAL_PROFILING_BE_SHIFT)) == 0)
 
 uint64_t NpuCommunicatorBase::opRunTimes_ = 0;
 
@@ -405,9 +406,11 @@ int32_t NpuCommunicatorBase::CombineLowLatency(const zbal_tensor_info_t *expandX
 // Per-operator state for dispatch_ffn_combine.
 // ---------------------------------------------------------------------------
 struct DispatchFFNCombineTilingState : public OpTilingBase {
-    static constexpr uint32_t kMaxSlots = 512;
+    // 8192 slots cover every token count a long serving run produces; past that the LRU recycles instead of failing.
+    static constexpr uint32_t kMaxSlots = 8192;
+
     // One key for every route:
-    // routeId, tokenCount, balanceToken, maxOutputSize, scenarioMode, swigluLimit bits
+    // routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits
     using SlotKey = std::array<int64_t, 6>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
@@ -416,8 +419,17 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     // all slots stores in this map
     std::map<SlotKey, uint32_t> keyToSlot;
 
+    // slot -> cached key, needed to drop the victim's entry when the ring wraps
+    std::vector<SlotKey> slotKey = std::vector<SlotKey>(kMaxSlots);
+
+    // slot -> last use order, the LRU criterion once the ring is full
+    std::vector<uint64_t> lastUse = std::vector<uint64_t>(kMaxSlots, 0);
+
     // next free slot index
     uint32_t nextSlot = 0;               
+
+    // monotonic use counter behind lastUse
+    uint64_t useSeq = 0;
 
     ~DispatchFFNCombineTilingState() override
     {
@@ -430,7 +442,7 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
 
 // Fills the key with only the dimensions the route's tiling depends on.
 static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::Route &route, int64_t tokenCount,
-                                                             int64_t balanceToken, int64_t maxOutputSize,
+                                                             int64_t balance, int64_t maxOutputSize,
                                                              int64_t scenarioMode, float swigluLimit)
 {
     const int64_t routeId = static_cast<int64_t>(route.id);
@@ -439,7 +451,7 @@ static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::
         std::memcpy(&limitBits, &swigluLimit, sizeof(limitBits));
         return {routeId, tokenCount, 0, maxOutputSize, scenarioMode, static_cast<int64_t>(limitBits)};
     }
-    return {routeId, tokenCount, balanceToken, 0, 0, 0};
+    return {routeId, tokenCount, balance, 0, 0, 0};
 }
 
 static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const zbal::quant::Route &route,
@@ -447,24 +459,33 @@ static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const
                                     float swigluLimit, uint32_t &slotIdx, bool &needTilingCopy,
                                     DispatchFFNCombineTilingState::SlotKey &slotKey)
 {
-    const int64_t tk = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
+    using State = DispatchFFNCombineTilingState;
+    const int64_t balance = zbal::EnvHelper::DfcBalanceEnabled(scenarioMode) ? 1 : 0;
     slotIdx = 0;
     needTilingCopy = true;
-    slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), tk, maxOut, scenarioMode, swigluLimit);
+    slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), balance, maxOut, scenarioMode, swigluLimit);
 
     auto it = tiling.keyToSlot.find(slotKey);
     if (it != tiling.keyToSlot.end()) {
         slotIdx = it->second;
+        tiling.lastUse[slotIdx] = ++tiling.useSeq;
         needTilingCopy = false;
         return 0;
     }
 
-    if (tiling.nextSlot >= DispatchFFNCombineTilingState::kMaxSlots) {
-        ZBAL_LOG_ERROR("DispatchFFNCombine: out of tiling slots (cur=" << tiling.nextSlot);
-        return -1;
+    if (tiling.nextSlot < State::kMaxSlots) {
+        slotIdx = tiling.nextSlot;
+        return 0;
     }
 
-    slotIdx = tiling.nextSlot;
+    // Ring full: recycle the least recently used slot. The reuse distance is kMaxSlots launches, far beyond the
+    // in-flight queue, so no enqueued kernel still reads the recycled slot.
+    for (uint32_t s = 1; s < State::kMaxSlots; s++) {
+        if (tiling.lastUse[s] < tiling.lastUse[slotIdx]) {
+            slotIdx = s;
+        }
+    }
+    tiling.keyToSlot.erase(tiling.slotKey[slotIdx]);
     return 0;
 }
 
@@ -507,10 +528,14 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
         maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr, options_.name,
         stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit);
 
-    // commit tiling if op succeeds
+    // commit tiling if op succeeds; slotIdx == nextSlot marks a fresh slot, anything lower is an LRU recycle
     if (ret == 0 && needTilingCopy) {
-        tiling.keyToSlot.emplace(slotKey, slotIdx);
-        ++tiling.nextSlot;
+        tiling.keyToSlot[slotKey] = slotIdx;
+        tiling.slotKey[slotIdx] = slotKey;
+        tiling.lastUse[slotIdx] = ++tiling.useSeq;
+        if (slotIdx == tiling.nextSlot) {
+            ++tiling.nextSlot;
+        }
     }
     return ret;
 }

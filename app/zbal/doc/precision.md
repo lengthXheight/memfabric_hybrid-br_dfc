@@ -1,7 +1,34 @@
 ## Prefill
 
+### 精度mini
 
-### 精度
+|chip|token|experts|EP|hidden|ffn-dim|topk|quant|precision|
+|----|-----|-------|--|------|-------|----|-----|---------|
+|A3  |8192 |256    |8 |5120  |2304   |8   |e4m3 |         |
+|A3  |8192 |256    |8 |6144  |2048   |8   |e4m3 |         |
+|A3  |8192 |896    |8 |3584  |3072   |16  |e4m3 |         |
+|A5  |8192 |256    |8 |5120  |2304   |8   |e4m3 |         |
+|A5  |8192 |256    |8 |6144  |2048   |8   |e4m3 |         |
+|A5  |8192 |896    |8 |3584  |3072   |16  |e4m3 |PR NOK   |
+
+### 性能mini
+
+|chip|P/D   |token|experts|EP|hidden|ffn-dim|topk|quant|durantion(us)|
+|A3  |P     |8192 |256    |8 |5120  |2304   |8   |e4m3 |             |
+|A3  |P     |8192 |256    |8 |6144  |2048   |8   |e4m3 |             |
+|A3  |P     |8192 |896    |8 |3584  |3072   |16  |e4m3 |             |
+|A5  |P     |8192 |256    |8 |5120  |2304   |8   |e4m3 |             |
+|A5  |P     |8192 |256    |8 |6144  |2048   |8   |e4m3 |             |
+|A5  |P     |8192 |896    |8 |3584  |3072   |16  |e4m3 |             |
+|A3  |D     |32   |256    |8 |5120  |2304   |8   |e4m3 |             |
+|A3  |D     |32   |256    |8 |6144  |2048   |8   |e4m3 |             |
+|A3  |D     |32   |896    |8 |3584  |3072   |16  |e4m3 |             |
+|A5  |D     |32   |256    |8 |5120  |2304   |8   |e4m3 |             |
+|A5  |D     |32   |256    |8 |6144  |2048   |8   |e4m3 |             |
+|A5  |D     |32   |896    |8 |3584  |3072   |16  |e4m3 |             |
+
+
+### 精度max
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|precision|
 |----|-----|-------|--|------|-------|----|-----|---------|
@@ -63,7 +90,7 @@
 |A5  |2048 |384    |8 |5120  |2304   |6   |w4a8 |Y        |
 |A5  |8192 |384    |8 |5120  |2304   |6   |w4a8 |Y        |
 
-### DeepSeek v4.1 Flash
+### DeepSeek v4.1 Flash 性能
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|staged(us)|sgldfc(us) |sgl-ws(GiB)|dfc-bal(us)|dfc-ws(GiB)|gain[min(base)/dfc-1]|note|
 |----|-----|-------|--|------|-------|----|-----|----------|-----------|-----------|-----------|-----------|---------------------|----|
@@ -80,7 +107,7 @@
 |A5  |4096 |384    |8 |5120  |2304   |6   |w4a8 |Unsupported|Unsupported|-          |9069.9     |1.81       |-      |-|
 |A5  |8192 |384    |8 |5120  |2304   |6   |w4a8 |Unsupported|Unsupported|-          |15319.2    |2.67       |-      |-|
 
-#### GLM-5.3 MoE（hidden 6144 / ffn-dim 2048 / experts 256；其余同上一张表）
+#### GLM-5.3 MoE 性能（hidden 6144 / ffn-dim 2048 / experts 256；其余同上一张表）
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|staged(us)|sgldfc(us) |sgl-ws(GiB)|dfc-bal(us)|dfc-ws(GiB)|gain[min(base)/dfc-1]|note|
 |----|-----|-------|--|------|-------|----|-----|----------|-----------|-----------|-----------|-----------|---------------------|----|
@@ -97,7 +124,7 @@
 |A5  |4096 |256    |8 |6144  |2048   |8   |w4a8 |Unsupported|Unsupported|-          |10931.0    |2.05       |-      |-|
 |A5  |8192 |256    |8 |6144  |2048   |8   |w4a8 |Unsupported|Unsupported|-          |20194.6    |3.34       |-      |-|
 
-#### Kimi K3 MoE（hidden 3584 = routed_expert_hidden_size / ffn-dim 3072 / experts 896 / topk 16；其余同上）
+#### Kimi K3 MoE 性能（hidden 3584 = routed_expert_hidden_size / ffn-dim 3072 / experts 896 / topk 16；其余同上）
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|staged(us)|sgldfc(us) |sgl-ws(GiB)|dfc-bal(us)|dfc-ws(GiB)|gain[min(base)/dfc-1]|note|
 |----|-----|-------|--|------|-------|----|-----|----------|-----------|-----------|-----------|-----------|---------------------|----|
@@ -114,7 +141,7 @@
 |A5  |4096 |896    |8 |3584  |3072   |16  |w4a8 |Unsupported|Unsupported|-          |19566.7    |3.62       |-      |-|
 |A5  |8192 |896    |8 |3584  |3072   |16  |w4a8 |Unsupported|Unsupported|-          |33461.8    |5.45       |-      |-|
 
-## Decode
+## Decode 精度+性能
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|precision|sgldfc(us) |sgl-fused(us)|dfc(us)|gain[min(base)/dfc-1]|note|
 |----|-----|-------|--|------|-------|----|-----|---------|-----------|-------------|-------|---------------------|----|
@@ -145,7 +172,7 @@
 - `sgl-fused` = fused_deep_moe 外部基线；`sgl-ws` = DispatchFFNCombine tiling workspace 计算值（公式与推导存记忆 dfc-sgl-ws-formula.md）
 - `Unsupported` 的由来：sgl-fused 在 A3 不支持 experts/rank<=aivNum/2（epr=32/48 均不支持），A5 无 aivNum/2 限制但要求 ffn%1024==0；staged / sgldfc 都不支持 w4a8
 - `Y†` = Kimi e896/EP8、hidden 3584、topk 16（balance on 时 groups=224）；`待测` = 该格暂无可用数值
-- 性能口径：prefill `--perf-routing normal -w 3 -i 5`、balance on(tk=256)，A3 池 32768 MB、A5 池 51200 MB（EM≥131072 用 61440）；decode `-w 5 -i 5`、`ZBAL_CMP_PROF_CHUNK=1`。decode 表 `dfc(us)` 列 = 2026-11-15 在 a31(A3)/a51(A5) 复测的 avg_us（rand 路由）。note 列 `w1i2` = `-w 1 -i 2`（每进程 3 次发射），`g=N` = 本档 GMM 分组数（`groups = epr + BalanceSlotCnt(EP,epr)`，balance on 时 ≈2×epr）
+- 性能口径：prefill `--perf-routing normal -w 3 -i 5`、balance on（`ZBAL_DFC_BALANCE=1` 默认），A3 池 32768 MB、A5 池 51200 MB（EM≥131072 用 61440）；decode `-w 5 -i 5`、`ZBAL_CMP_PROF_CHUNK=1`。decode 表 `dfc(us)` 列 = 2026-11-15 在 a31(A3)/a51(A5) 复测的 avg_us（rand 路由）。note 列 `w1i2` = `-w 1 -i 2`（每进程 3 次发射），`g=N` = 本档 GMM 分组数（`groups = epr + BalanceSlotCnt(EP)`，balance on 时 ≈2×epr）
 - `较旧测慢X%` = 2026-11-15 复测相对表内上一次值的变慢幅度（prefill 复测行不设 `ZBAL_POOL_BYTES`、用自动精确池；decode 复测沿用表内池口径）；`(噪声内)` = 幅度 <0.5%（同 run 的 avg/min 差 ≤0.6%），`(待查)` = 幅度较大且原因未定位；`ws X→Y` = 复测的 workspace 相对旧值变大
 - all case test with normal mode
 - 判定口径、列配方、待测、每行数据的实测口径、复测过程与全部勘误说明沉淀于记忆文件：dfc-precision-notes.md

@@ -25,6 +25,8 @@ public:
         unsetenv(ENV_NAME_PROF_TRACING_COUNT);
         unsetenv(ENV_NAME_PROF_DIR);
         unsetenv(ENV_NAME_OP_DEFUALT_STREAM);
+        unsetenv(ENV_NAME_DFC_WEIGHT_UDMA);
+        unsetenv(ENV_NAME_DFC_BALANCE);
     }
 
     void TearDown() override
@@ -33,6 +35,8 @@ public:
         unsetenv(ENV_NAME_PROF_TRACING_COUNT);
         unsetenv(ENV_NAME_PROF_DIR);
         unsetenv(ENV_NAME_OP_DEFUALT_STREAM);
+        unsetenv(ENV_NAME_DFC_WEIGHT_UDMA);
+        unsetenv(ENV_NAME_DFC_BALANCE);
     }
 };
 
@@ -42,6 +46,8 @@ TEST_F(TestZBALEnvHelper, DefaultInitialValues)
     EXPECT_FALSE(EnvHelper::OP_DEFAULT_STREAM);
     EXPECT_EQ(EnvHelper::PROF_TRACING_MAX_COUNT, 0u);
     EXPECT_EQ(EnvHelper::PROF_DIR, "/home/");
+    EXPECT_TRUE(EnvHelper::DFC_WEIGHT_UDMA);
+    EXPECT_TRUE(EnvHelper::DFC_BALANCE);
 }
 
 TEST_F(TestZBALEnvHelper, InitializeWithDefaultEnv)
@@ -51,6 +57,17 @@ TEST_F(TestZBALEnvHelper, InitializeWithDefaultEnv)
     EXPECT_FALSE(EnvHelper::PROF_ENABLED);
     EXPECT_FALSE(EnvHelper::OP_DEFAULT_STREAM);
     EXPECT_EQ(EnvHelper::PROF_TRACING_MAX_COUNT, 0u);
+    // UDMA weight prefetch is on unless the env asks for the MTE path.
+    EXPECT_TRUE(EnvHelper::DFC_WEIGHT_UDMA);
+}
+
+TEST_F(TestZBALEnvHelper, InitializeWithDfcWeightUdmaDisabled)
+{
+    setenv(ENV_NAME_DFC_WEIGHT_UDMA, "0", 1);
+
+    EnvHelper::Initialize();
+
+    EXPECT_FALSE(EnvHelper::DFC_WEIGHT_UDMA);
 }
 
 TEST_F(TestZBALEnvHelper, InitializeWithProfEnabled)
@@ -116,6 +133,36 @@ TEST_F(TestZBALEnvHelper, InitializeWithOpDefaultStreamDisabled)
     EnvHelper::Initialize();
 
     EXPECT_FALSE(EnvHelper::OP_DEFAULT_STREAM);
+}
+
+TEST_F(TestZBALEnvHelper, InitializeWithDfcBalanceDisabled)
+{
+    setenv(ENV_NAME_DFC_BALANCE, "0", 1);
+
+    EnvHelper::Initialize();
+
+    EXPECT_FALSE(EnvHelper::DFC_BALANCE);
+    EXPECT_FALSE(EnvHelper::DfcBalanceEnabled(0));
+}
+
+TEST_F(TestZBALEnvHelper, DfcBalanceIsPrefillOnly)
+{
+    EnvHelper::Initialize();
+
+    // On by default in prefill, never in decode.
+    EXPECT_TRUE(EnvHelper::DfcBalanceEnabled(0));
+    EXPECT_FALSE(EnvHelper::DfcBalanceEnabled(1));
+}
+
+TEST_F(TestZBALEnvHelper, DfcBalanceKeepsLegacyNumericValueOn)
+{
+    // The old ZBAL_DFC_BALANCE_TOKEN was a row count (default 256); any non-zero value must stay on.
+    setenv(ENV_NAME_DFC_BALANCE, "256", 1);
+
+    EnvHelper::Initialize();
+
+    EXPECT_TRUE(EnvHelper::DFC_BALANCE);
+    EXPECT_TRUE(EnvHelper::DfcBalanceEnabled(0));
 }
 
 TEST_F(TestZBALEnvHelper, InitializeWithInvalidProfTracingCount)

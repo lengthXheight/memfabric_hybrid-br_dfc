@@ -72,6 +72,7 @@ target_include_directories(zbal_dfc_kernel PRIVATE
     ${ZBAL_ROOT}/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine
     ${ZBAL_ROOT}/src/csrc/operators/npu/host/dispatch_ffn_combine
     ${ZBAL_ROOT}/src/csrc/under_api/cann
+    ${ZBAL_ROOT}/../../src/smem/include/device
     ${ASCEND_HOME}/include
     ${ASCEND_HOME}/include/aclnn
     ${ASCEND_HOME}/include/aclnn/opdev

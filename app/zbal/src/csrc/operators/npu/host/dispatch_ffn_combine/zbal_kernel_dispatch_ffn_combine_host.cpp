@@ -162,14 +162,18 @@ constexpr uint64_t UB_BUDGET_LIMIT = 248 * 1024;
 #else
 constexpr uint64_t UB_BUDGET_LIMIT = 192 * 1024;
 #endif
-// Prefetch slot budget; lockstep with BalanceSlotCnt (device policy + adaptor copy), uncapped on purpose.
-static inline uint32_t BalanceSlotCnt(uint32_t R, uint32_t epr)
+// Prefetch slot budget: the provable worst case for one receiver. With n movers each shedding an equal share of a
+// receiver's room and equal-sized experts, that receiver ends up holding n * ceil(epr / (n + 1)) foreign experts;
+// the maximum over n = 1..EP-1 is 30 at EP=8/epr=32, well above the one-slot-per-peer value of EP-1 = 7. Lockstep
+// with the adaptor copy; also handed to the device through the tiling.
+static inline uint32_t BalanceSlotCnt(uint32_t rankCount, uint32_t expertPerRank)
 {
-    uint32_t slots = epr;
-    if (R > 1 && slots < R - 1) {
-        slots = R - 1;
+    uint32_t best = 0;
+    for (uint32_t n = 1; n < rankCount; ++n) {
+        const uint32_t need = n * ((expertPerRank + n) / (n + 1));
+        best = need > best ? need : best;
     }
-    return slots;
+    return best > 0 ? best : 1U;
 }
 
 // Mirrors BalanceWindowInts in policy/prefill_planner.hpp.
@@ -184,20 +188,21 @@ static inline uint64_t BalanceResidentPlanInts(uint64_t r, uint64_t epr)
     const uint64_t e = r * epr;
     const uint64_t listCap = epr + BalanceSlotCnt(static_cast<uint32_t>(r), static_cast<uint32_t>(epr));
     uint64_t offset = 8;                                  // meta
-    offset += BalanceWindowInts(r) * 6;                   // homeLoad .. foreignAcc
+    offset += BalanceWindowInts(r) * 5;                   // homeLoad .. loadAcc
     offset += BalanceWindowInts(r * r) * 2;               // migMatrix, slotQuota
     offset += BalanceWindowInts(e);                       // expertCnt
     offset += BalanceWindowInts(epr) * 2;                 // remaining, keepRows
     offset += BalanceWindowInts(listCap * 4);             // expertList
-    offset += BalanceWindowInts(listCap) * 3;             // listCumsum, g0List, entryCum
-    offset += BalanceWindowInts(e);                       // allocWin, one owner block
-    offset += BalanceWindowInts(e);                       // winCnt
-    offset += BalanceWindowInts(e + 1);                   // winSrc
+    offset += BalanceWindowInts(listCap) * 2;             // listCumsum, g0List
+    offset += BalanceWindowInts(r * e);                   // allocAll, R owner blocks (counts land here first)
+    offset += BalanceWindowInts(r * (e + 1));             // prefixAll, R prefix rows
+    offset += BalanceWindowInts(e);                       // allocMe
+    offset += BalanceWindowInts(32);                      // acc32
     offset += BalanceWindowInts(listCap * r) * 2;         // stagingSrc, stagingOff
     return offset;
 }
 
-// Call view shared by the validators: shape facts plus the balance token and exchange meta window.
+// Call view shared by the validators: shape facts plus the balance switch and exchange meta window.
 struct DfcDims {
     uint32_t m;
     uint32_t k;
@@ -206,7 +211,7 @@ struct DfcDims {
     uint32_t epr;    // experts of this rank, from weight1->shape[0]
     uint32_t ranks;  // EP group size
     int64_t experts; // global expert count
-    int64_t balanceToken;
+    bool balance;
     uint64_t metaWindowBytes;
 };
 
@@ -251,18 +256,16 @@ int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1
     ZBAL_VALIDATE_RETURN(d.ranks > 0 && d.experts > 0 && d.experts % d.ranks == 0,
                          "DFC invalid experts/ranks, experts=" << d.experts << ", ranks=" << d.ranks, -1);
     // Capacity contracts: every plan / flag / state table must fit its budget before tiling sizes it.
-    ZBAL_VALIDATE_RETURN(d.balanceToken >= 0 && d.balanceToken <= 0xFFFF,
-                         "DFC invalid balanceToken=" << d.balanceToken << " (0 or 1..65535)", -1);
-    ZBAL_VALIDATE_RETURN(d.balanceToken == 0 || d.experts <= 2048,
-                         "DFC numExperts=" << d.experts << " exceeds 2048, tk=" << d.balanceToken, -1);
-    if (d.balanceToken > 0) {
+    ZBAL_VALIDATE_RETURN(!d.balance || d.experts <= 2048,
+                         "DFC numExperts=" << d.experts << " exceeds 2048 with balance on, ranks=" << d.ranks, -1);
+    if (d.balance) {
         // Mirrors BalanceMakePlanLayout in policy/prefill_planner.hpp
         const uint64_t balanceEpr = static_cast<uint64_t>(d.experts) / d.ranks;
         const uint64_t ints = BalanceResidentPlanInts(d.ranks, balanceEpr);
         ZBAL_VALIDATE_RETURN(ints * sizeof(int32_t) <= UB_BUDGET_LIMIT,
                              "DFC balance plan does not fit the decision kernel UB, ints="
                                  << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << d.experts
-                                 << " epRankSize=" << d.ranks << ", set ZBAL_DFC_BALANCE_TOKEN=0 for identity", -1);
+                                 << " epRankSize=" << d.ranks << ", set ZBAL_DFC_BALANCE=0 for identity", -1);
     }
     const uint32_t totalExperts = d.epr * d.ranks;
     ZBAL_VALIDATE_RETURN(d.ranks <= DFC_MAX_EP && totalExperts * sizeof(int32_t) <= DFC_STATE_CNT_GEN_OFFSET,
@@ -384,7 +387,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t planKeepRowsSize = zbal::dfc::Align512(static_cast<size_t>(expertPerRank) * sizeof(int32_t));
     size_t planMetaSize = zbal::dfc::Align512(8 * sizeof(int32_t));
 
-    const uint32_t slotCnt = info.balanceToken > 0 ? balanceSlots : 0;
+    const uint32_t slotCnt = info.balance != 0 ? balanceSlots : 0;
     const size_t slotsU = slotCnt;
     size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));
@@ -393,7 +396,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
 
     // GM planner scratch (srcPrefix rows + alloc + allocMe), rows/blocks padded to 32B
     size_t planGmScratchSize = 0;
-    if (info.balanceToken > 0) {
+    if (info.balance != 0) {
         const uint64_t eW = static_cast<uint64_t>(EP) * expertPerRank;
         const size_t epS = static_cast<size_t>(EP);
         const size_t srcPrefixSize = zbal::dfc::Align512(epS * BalanceWindowInts(eW + 1) * sizeof(int32_t));
@@ -401,13 +404,17 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
         const size_t allocMeSize = zbal::dfc::Align512(static_cast<size_t>(eW) * sizeof(int32_t));
         planGmScratchSize = srcPrefixSize + allocSize + allocMeSize;
     }
+    // Dispatch-ready handshake: one 32B flag block per plan group (device WorkspaceInfo tail).
+    const size_t dispatchReadySize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 8 * sizeof(uint32_t));
+    // SwiGLU-chunk counters: one 32B slot per chunk (device WorkspaceInfo tail, same order).
+    const size_t swigluDoneSize = zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES));
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
                           tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize +
                           xScale2Size + eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          planGmScratchSize;
+                          planGmScratchSize + dispatchReadySize + swigluDoneSize;
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
@@ -461,10 +468,10 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKindOf(weight1->dataType));
     ZBAL_VALIDATE_RETURN(scenarioMode == 0 || scenarioMode == 1, "DFC invalid scenarioMode=" << scenarioMode, -1);
 
-    // Common contracts first, then the route's own rules, both before tiling. The balance token (env, the
-    // adaptor reads the same pair) and the meta window (EP group) are resolved into the shared view here.
+    // Common contracts first, then the route's own rules, both before tiling. The balance switch (env, the
+    // adaptor reads the same one) and the meta window (EP group) are resolved into the shared view here.
     DfcDims dims = MakeDfcDims(route, *x, *weight1, *expertIds, ranks, numExperts);
-    dims.balanceToken = zbal::EnvHelper::EffectiveDfcBalanceToken(scenarioMode);
+    dims.balance = zbal::EnvHelper::DfcBalanceEnabled(scenarioMode);
     dims.metaWindowBytes = epGroupInfo.sizeForExchangeAddress;
     int32_t validateRet = ValidateCommon(*x, *weight1, *expertIds, *probs, *output, *expertTokenNums, dims);
     if (validateRet != 0) {
@@ -547,12 +554,20 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.worldSize = ranks;
     info.epRankId = epRankId;
     info.listLen = 1;
-    info.balanceToken = dims.balanceToken > 0 ? static_cast<uint32_t>(dims.balanceToken) : 0;
+    info.balance = dims.balance ? 1U : 0U;
+    // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
+    info.balanceSlots = BalanceSlotCnt(ranks, dims.epr);
     info.swigluLimit = swigluLimit;
 
     // Prof ring reaches AIC via tiling (AIC cannot dereference epMetaGM).
     info.profBufAddr = epGroupInfo.devMemoryForProfiling;
     info.tracePointPerCore = epGroupInfo.tracePointPerCore;
+    // Combine's data path and dispatch's weight UDMA are selected independently. Only the MTE pool carries
+    // UDMA resources alongside it; the DMA transports have none.
+    info.dataOpType = epGroupInfo.dataOpType;
+    info.smemId = 0;  // zbal creates exactly one smem shm per process, so its id is always 0
+    const bool weightUdmaSupported = info.dataOpType == ZBAL_DATA_OP_MTE;
+    info.weightUdma = weightUdmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
 
     auto &coc = tilingData.cocTiling;
     coc.m0 = GMM_L1M;                            // unused on device; epilogue uses a local m0=16
@@ -598,20 +613,6 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
 
     coc.moeInitRoutingQuantTilingData = initRoutingTiler.quantTilingData;
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
-    // One line per distinct (shape, key) to name the moe variant actually dispatched.
-    {
-        static int64_t lastKey = -1;
-        static uint32_t lastM = 0;
-        static int64_t lastExperts = 0;
-        if (coc.initRoutingQuantTilingKey != lastKey || M != lastM || expertNum != lastExperts) {
-            printf("[ZBAL][DFC] moe tiling M=%u K=%u topK=%u expertNum=%lld aicNum=%u tilingKey=%lld\n", M, K, topK,
-                   static_cast<long long>(expertNum), aicNum, static_cast<long long>(coc.initRoutingQuantTilingKey));
-            fflush(stdout);
-            lastKey = coc.initRoutingQuantTilingKey;
-            lastM = M;
-            lastExperts = expertNum;
-        }
-    }
 
     // --- workspace + H2D: sizing also fills moeWorkspaceOffset ---
     size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route);
