@@ -45,6 +45,7 @@ enum TransportType {
     TT_HCOM,
     TT_COMPOSE,
     TT_SDMA,
+    TT_UDMA,
     TT_BUTT,
 };
 

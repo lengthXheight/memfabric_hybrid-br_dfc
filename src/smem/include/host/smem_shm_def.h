@@ -29,6 +29,7 @@ typedef enum {
     SMEMS_DATA_OP_MTE = 1U << 0,
     SMEMS_DATA_OP_SDMA = 1U << 1,
     SMEMS_DATA_OP_RDMA = 1U << 2,
+    SMEMS_DATA_OP_UDMA = 1U << 3, /* AIV core driven UDMA (UB transport) */
 } smem_shm_data_op_type;
 
 /**

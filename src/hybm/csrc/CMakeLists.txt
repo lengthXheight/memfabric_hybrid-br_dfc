@@ -21,6 +21,7 @@ include_directories(
         ${PROJECT_HYBM_SRC_BASE}/csrc/mm
         ${PROJECT_HYBM_SRC_BASE}/csrc/transport
         ${PROJECT_HYBM_SRC_BASE}/csrc/transport/common
+        ${PROJECT_HYBM_SRC_BASE}/csrc/transport/device/aiv_udma
         ${PROJECT_HYBM_SRC_BASE}/csrc/transport/protocol
         ${PROJECT_HYBM_SRC_BASE}/csrc/transport/protocol/compose
         ${PROJECT_HYBM_SRC_BASE}/csrc/transport/protocol/device/rdma

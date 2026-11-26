@@ -55,6 +55,10 @@ SMEM_API smem_shm_t smem_shm_create(uint32_t id, uint32_t rankSize, uint32_t ran
         auto temp = static_cast<uint32_t>(options.bmDataOpType) | HYBM_DOP_TYPE_DEVICE_RDMA;
         options.bmDataOpType = static_cast<hybm_data_op_type>(temp);
     }
+    if (dataOpType & SMEMS_DATA_OP_UDMA) {
+        auto temp = static_cast<uint32_t>(options.bmDataOpType) | HYBM_DOP_TYPE_AIV_UDMA;
+        options.bmDataOpType = static_cast<hybm_data_op_type>(temp);
+    }
     options.rankCount = rankSize;
     options.rankId = rankId;
     options.maxHBMSize = ALIGN_UP(localSize, SMEM_1G_SIZE);

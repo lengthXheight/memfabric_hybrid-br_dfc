@@ -64,12 +64,14 @@ Result HybmEntityTagInfo::AddOneTagOpInfo(const std::string &tagOpInfo)
         {"HOST_RDMA", HYBM_DOP_TYPE_HOST_RDMA},     {"HOST_TCP", HYBM_DOP_TYPE_HOST_TCP},
         {"HOST_URMA", HYBM_DOP_TYPE_HOST_URMA},     {"HOST_SHM", HYBM_DOP_TYPE_HOST_SHM},
         {"DEVICE_MTE", HYBM_DOP_TYPE_MTE},          {"AIV_SDMA", HYBM_DOP_TYPE_AIV_SDMA},
+        {"AIV_UDMA", HYBM_DOP_TYPE_AIV_UDMA},
     };
     auto it = str2OpTypeMap.find(opTypeStr);
     if (it == str2OpTypeMap.end()) {
         BM_LOG_ERROR("Failed to check opType:"
-                     << opTypeStr << " should be in (DEVICE_SDMA, DEVICE_RDMA, DEVICE_URMA, DEVICE_UBOE, HOST_RDMA, "
-                     << "HOST_TCP, HOST_URMA, HOST_SHM, AIV_SDMA, DEVICE_MTE)");
+                     << opTypeStr
+                     << " should be in (DEVICE_SDMA, DEVICE_RDMA, DEVICE_URMA, DEVICE_UBOE, HOST_RDMA, HOST_TCP, "
+                     << "HOST_URMA, HOST_SHM, AIV_SDMA, AIV_UDMA, DEVICE_MTE)");
         return BM_INVALID_PARAM;
     }
     auto opType = GetTag2TagOpType(tag1, tag2);
@@ -177,6 +179,7 @@ std::string HybmEntityTagInfo::GetOpTypeStr(hybm_data_op_type opType)
         {HYBM_DOP_TYPE_HOST_RDMA, "HOST_RDMA"},     {HYBM_DOP_TYPE_HOST_TCP, "HOST_TCP"},
         {HYBM_DOP_TYPE_HOST_URMA, "HOST_URMA"},     {HYBM_DOP_TYPE_HOST_SHM, "HOST_SHM"},
         {HYBM_DOP_TYPE_MTE, "DEVICE_MTE"},          {HYBM_DOP_TYPE_AIV_SDMA, "AIV_SDMA"},
+        {HYBM_DOP_TYPE_AIV_UDMA, "AIV_UDMA"},
     };
     auto it = opType2StrMap.find(opType);
     if (it != opType2StrMap.end()) {

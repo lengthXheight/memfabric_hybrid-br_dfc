@@ -362,6 +362,10 @@ Result SmemShmEntry::GetReachInfo(uint32_t remoteRank, uint32_t &reachInfo) cons
         reachInfo |= SMEMS_DATA_OP_RDMA;
     }
 
+    if (reachesTypes & HYBM_DOP_TYPE_AIV_UDMA) {
+        reachInfo |= SMEMS_DATA_OP_UDMA;
+    }
+
     return SM_OK;
 }
 

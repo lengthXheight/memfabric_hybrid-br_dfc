@@ -79,6 +79,10 @@ Result MemEntityDefault::InitTagManager()
         compatibleInfo << localTag << ":" << HybmEntityTagInfo::GetOpTypeStr(HYBM_DOP_TYPE_AIV_SDMA) << ":" << localTag
                        << ",";
     }
+    if (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_UDMA) {
+        compatibleInfo << localTag << ":" << HybmEntityTagInfo::GetOpTypeStr(HYBM_DOP_TYPE_AIV_UDMA) << ":" << localTag
+                       << ",";
+    }
     if (options_.bmDataOpType & HYBM_DOP_TYPE_MTE) {
         compatibleInfo << localTag << ":" << HybmEntityTagInfo::GetOpTypeStr(HYBM_DOP_TYPE_MTE) << ":" << localTag
                        << ",";
@@ -735,6 +739,13 @@ int32_t MemEntityDefault::ImportEntityExchangeInfo(const ExchangeInfoReader desc
     }
     BM_ASSERT_LOG_AND_RETURN(ImportForTagManager() == BM_OK, "Failed import for tag manager", BM_ERROR);
     BM_ASSERT_LOG_AND_RETURN(ImportForTransportManager() == BM_OK, "Failed import for transport manager", BM_ERROR);
+    // The transport allocates its queue-info blob during Prepare, which runs above; the publish from
+    // AllocLocalMemory therefore carried qpInfoAddress = 0. Re-publish now that the address exists.
+    if (options_.bmType == HYBM_TYPE_AI_CORE_INITIATE) {
+        auto infoRet = UpdateHybmDeviceInfo(0);
+        BM_ASSERT_LOG_AND_RETURN(infoRet == BM_OK, "Failed to re-publish device info after transport import",
+                                 BM_ERROR);
+    }
 
     if (hbmSegment_ == nullptr) {
         if (options_.scene == HYBM_SCENE_TRANS) {
@@ -1084,7 +1095,7 @@ int MemEntityDefault::LoadExtendLibrary() noexcept
         }
     }
 
-    if (options_.bmDataOpType & (HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_DEVICE_UBOE)) {
+    if (options_.bmDataOpType & (HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_DEVICE_UBOE | HYBM_DOP_TYPE_AIV_UDMA)) {
         auto ret = DlApi::LoadExtendLibrary(DlApiExtendLibraryType::DL_EXT_LIB_DEVICE_URMA);
         if (ret != 0) {
             BM_LOG_ERROR("LoadExtendLibrary for DEVICE URMA failed: " << ret);
@@ -1340,14 +1351,16 @@ Result MemEntityDefault::InitTransManager()
     }
 
     auto hostTransFlags = HYBM_DOP_TYPE_HOST_RDMA | HYBM_DOP_TYPE_HOST_URMA | HYBM_DOP_TYPE_HOST_TCP;
-    auto composeTransFlags = HYBM_DOP_TYPE_DEVICE_RDMA | HYBM_DOP_TYPE_AIV_SDMA | HYBM_DOP_TYPE_DEVICE_URMA |
-                             HYBM_DOP_TYPE_DEVICE_UBOE | hostTransFlags;
+    auto composeTransFlags = HYBM_DOP_TYPE_DEVICE_RDMA | HYBM_DOP_TYPE_AIV_SDMA | HYBM_DOP_TYPE_AIV_UDMA |
+                             HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_DEVICE_UBOE | hostTransFlags;
     if ((options_.bmDataOpType & composeTransFlags) == 0) {
         BM_LOG_DEBUG("NO RDMA/URMA Data Operator transport skip init.");
         return BM_OK;
     }
     if (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_SDMA) {
         transportManager_ = transport::TransportManager::Create(transport::TT_SDMA, tagManager_);
+    } else if (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_UDMA) {
+        transportManager_ = transport::TransportManager::Create(transport::TT_UDMA, tagManager_);
     } else {
         transportManager_ = transport::TransportManager::Create(transport::TT_COMPOSE, tagManager_);
     }
@@ -1430,6 +1443,10 @@ hybm_data_op_type MemEntityDefault::CanReachDataOperators(uint32_t remoteRank) c
 
     if (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_UBOE) {
         supportDataOp |= HYBM_DOP_TYPE_DEVICE_UBOE;
+    }
+
+    if (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_UDMA) {
+        supportDataOp |= HYBM_DOP_TYPE_AIV_UDMA;
     }
 
     if (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_RDMA) {

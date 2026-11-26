@@ -16,6 +16,7 @@
 #include "host_hcom_transport_manager.h"
 #include "device_rdma_transport_manager.h"
 #include "aiv_sdma_transport_manager.h"
+#include "aiv_udma_transport_manager.h"
 #include "compose_transport_manager.h"
 
 using namespace ock::mf;
@@ -35,6 +36,8 @@ std::shared_ptr<TransportManager> TransportManager::Create(TransportType type, H
             return std::make_shared<device::RdmaTransportManager>();
         case TT_SDMA:
             return std::make_shared<device::SdmaTransportManager>();
+        case TT_UDMA:
+            return std::make_shared<device::AivUdmaTransportManager>();
         case TT_COMPOSE:
             return std::make_shared<ComposeTransportManager>(tagManager);
         default:
