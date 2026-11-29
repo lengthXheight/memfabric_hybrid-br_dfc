@@ -113,6 +113,8 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_COMBINE_DRAIN,
     ZBAL_PROF_DFC_GMM1_WORK,
     ZBAL_PROF_DFC_GMM2_WORK,
+    ZBAL_PROF_DFC_W2LOAD,
+    ZBAL_PROF_DFC_AIC_GMM2_WAIT,
 
     ZBAL_PROF_BUTT,
 };
@@ -175,6 +177,7 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_SWIGLU_WORK", false},   {"DFC_COMBINE_WORK", false},
     {"DFC_COMBINE_DRAIN", false},
     {"DFC_GMM1_WORK", false},     {"DFC_GMM2_WORK", false},
+    {"DFC_W2LOAD", false},   {"DFC_AIC_GMM2_WAIT", false},
 };
 
 struct RankCoreMapping {

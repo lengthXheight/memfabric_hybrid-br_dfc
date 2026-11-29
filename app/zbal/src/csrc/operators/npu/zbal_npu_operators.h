@@ -13,6 +13,7 @@
 #define ZBAL_NPU_OPERATORS_H
 
 #include "zbal.h"
+#include "zbal_env_helper.h"
 #include "zbal_communicator.h"
 #include "zbal_defines.h"
 #include "zbal_logger.h"
@@ -93,7 +94,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
                                  const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes,
-                                 bool needTilingCopy = true, int64_t scenarioMode = 0, float swigluLimit = 0.0f);
+                                 bool needTilingCopy = true, int64_t scenarioMode = 0, float swigluLimit = 0.0f,
+                                 const zbal::DfcW2OffloadConfig *offload = nullptr);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 // When an operator group is filtered out (see ZBAL_OP_BUILD_FILTER), its device launcher

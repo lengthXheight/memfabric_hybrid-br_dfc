@@ -319,7 +319,7 @@ int32_t ValidateInt8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2)
 }
 
 static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &tilingData,
-                                                  const zbal::quant::Route &route)
+                                                  const zbal::quant::Route &route, bool w2Offload)
 {
     const auto &info = tilingData.dispatchFFNCombineInfo;
     uint32_t M = info.M;
@@ -389,10 +389,23 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
 
     const uint32_t slotCnt = info.balance != 0 ? balanceSlots : 0;
     const size_t slotsU = slotCnt;
+    // dfc w2 offload: one private w2/s2 slot per planned group; the legacy
+    // balanceSlots array still serves w1/s1 and the non-offload path.
+    const bool w2On = w2Offload && info.balance != 0U;
+    const size_t w2SlotsU = w2On ? static_cast<size_t>(planListCap) : slotsU;
     size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));
-    size_t slotW2Size = zbal::dfc::Align512(slotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
-    size_t slotS2Size = zbal::dfc::Align512(slotsU * zbal::dfc::S2SlabBytes(K, N));
+    size_t slotW2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
+    size_t slotS2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::S2SlabBytes(K, N));
+    // dfc w2 offload sync tail (lockstep with the device WorkspaceInfo).
+    // Every AIC keeps computing, so the GMM1 stage array spans the launched AIC
+    // count; the arrival array spans only the dedicated copy lanes.
+    const uint32_t launchedAic = info.aivNum / 2;
+    const uint32_t copyAivNum = w2On ? zbal::dfc::kW2CopyAivs : 0U;
+    const size_t w2Gmm1StageSize = zbal::dfc::Align512(
+        w2On ? static_cast<size_t>(launchedAic) * zbal::dfc::DFC_SWIGLU_DONE_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride : 0);
+    size_t w2ArriveSize = zbal::dfc::Align512(
+        w2On ? static_cast<size_t>(copyAivNum) * zbal::dfc::kW2ArriveStride : 0);
 
     // GM planner scratch (srcPrefix rows + alloc + allocMe), rows/blocks padded to 32B
     size_t planGmScratchSize = 0;
@@ -414,7 +427,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          planGmScratchSize + dispatchReadySize + swigluDoneSize;
+                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize;
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
@@ -449,6 +462,27 @@ static inline uint32_t BuildExecFlag(bool isTransposeB, bool isWeightNz, int64_t
 
 } // namespace
 
+static bool ValidateDfcW2Offload(const DfcW2OffloadConfig &config, const zbal::quant::Route &route,
+                                 int64_t scenarioMode, uint32_t aicNum, uint32_t aivNum, uint32_t rank)
+{
+    const bool supported = route.id == zbal::quant::RouteId::Int8 || route.id == zbal::quant::RouteId::Mx8;
+    if (!supported || scenarioMode != 0 || !zbal::EnvHelper::DfcBalanceEnabled(scenarioMode)) {
+        ZBAL_LOG_ERROR("DFC W2 offload requires balanced INT8/MX FP8 prefill, route=" << static_cast<int>(route.id)
+                       << ", scenarioMode=" << scenarioMode << ", rankId=" << rank);
+        return false;
+    }
+    if (config.poolW2Gva == 0 || config.poolS2Gva == 0) {
+        ZBAL_LOG_ERROR("DFC W2 offload pool addresses missing, rankId=" << rank);
+        return false;
+    }
+    if (aivNum != 2 * aicNum || aivNum <= zbal::dfc::kW2CopyAivs) {
+        ZBAL_LOG_ERROR("DFC W2 offload has an invalid core split, aicNum=" << aicNum << ", aivNum=" << aivNum
+                       << ", copyAivs=" << zbal::dfc::kW2CopyAivs << ", rankId=" << rank);
+        return false;
+    }
+    return true;
+}
+
 int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
                                  const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
                                  const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
@@ -457,7 +491,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName,
                                  aclrtStream stream, const CommGroupInfo &epGroupInfo, int64_t flags,
-                                 int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode, float swigluLimit)
+                                 int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode, float swigluLimit,
+                                 const DfcW2OffloadConfig *offload)
 {
     (void)groupName;
     (void)flags;
@@ -528,6 +563,11 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
         return -1;
     }
 
+    if (offload && !ValidateDfcW2Offload(*offload, route, scenarioMode, aicNum, aivNum, epRankId)) {
+        return -1;
+    }
+    const bool w2OffloadOn = offload != nullptr;
+
     DispatchFFNCombineTilingData tilingData;
     (void)memset(&tilingData, 0, sizeof(tilingData));
 
@@ -558,6 +598,12 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, dims.epr);
     info.swigluLimit = swigluLimit;
+    // dfc w2 host offload: the tiling carries the pool bases, the copy-lane
+    // split and the group ratio; all zero/disabled on the legacy entry.
+    info.w2Offload = w2OffloadOn ? 1u : 0u;
+    info.w2OffloadRatio = offload ? offload->ratio : 100u;
+    info.w2PoolGva = offload ? offload->poolW2Gva : 0;
+    info.w2PoolS2Gva = offload ? offload->poolS2Gva : 0;
 
     // Prof ring reaches AIC via tiling (AIC cannot dereference epMetaGM).
     info.profBufAddr = epGroupInfo.devMemoryForProfiling;
@@ -615,7 +661,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
 
     // --- workspace + H2D: sizing also fills moeWorkspaceOffset ---
-    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route);
+    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route, w2OffloadOn);
     // The C API boundary already resolved the true byte count (shape[0] is uint32 and truncates >4GiB).
     const size_t actualWorkspaceSize = static_cast<size_t>(workspaceBytes);
     if (actualWorkspaceSize < requiredWorkspaceSize) {

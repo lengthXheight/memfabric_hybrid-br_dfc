@@ -59,4 +59,17 @@ bool EnvHelper::DfcWeightUdmaEnabled()
     return false;
 #endif
 }
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+int64_t EnvHelper::DfcW2Ratio()
+{
+    constexpr char name[] = "ZBAL_OFF_W2_RATIO";
+    constexpr uint32_t maxRatio = 100U;
+    const auto ratio = Func::GetEnv<uint32_t>(name, maxRatio);
+    if (ratio > maxRatio) {
+        ZBAL_LOG_ERROR(name << "=" << ratio << " must be in [0, 100]");
+        return -1;
+    }
+    return ratio;
+}
+#endif
 } // namespace zbal

@@ -1135,6 +1135,25 @@ int32_t offload_sparse_copy(uint64_t srcPtr, uint64_t dstPtr, uint64_t lenPtr, u
 |deviceId|执行拷贝的device id|
 |返回值|成功返回0，其他为错误码|
 
+## DFC 接口
+
+### zbal_dispatch_ffn_combine
+
+```c
+int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
+                                  const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
+                                  const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+                                  const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
+                                  const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
+                                  int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, int64_t isTransposeB,
+                                  int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
+                                  int64_t workspaceBytes, int64_t scenarioMode = 0, float swigluLimit = 0.0f);
+```
+
+|参数/返回值|含义|
+|-|-|
+|返回值|成功返回 0，其他为错误码|
+
 ## 环境变量
 
 |环境变量|含义|

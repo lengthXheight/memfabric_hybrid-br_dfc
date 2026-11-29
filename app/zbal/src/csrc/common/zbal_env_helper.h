@@ -27,12 +27,21 @@
 
 namespace zbal {
 
+struct DfcW2OffloadConfig {
+    uint64_t poolW2Gva;
+    uint64_t poolS2Gva;
+    uint32_t ratio;
+};
+
 class EnvHelper {
 public:
     static void Initialize() noexcept;
     static void DumpEnv() noexcept;
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    static int64_t DfcW2Ratio();
+#endif
 
 public:
     static bool PROF_ENABLED;               /* if the perf enabled, any str is ok */

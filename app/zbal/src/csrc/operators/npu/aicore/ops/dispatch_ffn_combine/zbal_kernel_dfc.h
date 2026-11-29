@@ -171,6 +171,8 @@ private:
     uint32_t dataOpType_ = 0;             // combine data path (zbal_data_op_type_t)
     uint32_t smemId_ = 0;                 // smem shm id backing the AIV-UDMA queue table
     bool weightUdma_ = false;
+    // dfc w2 host offload, copied from tiling in Init.
+    DfcW2OffloadPolicy w2Offload_;
 };
 
 template <TemplateMMA2AClass>
@@ -230,6 +232,11 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     dataOpType_ = tiling->dispatchFFNCombineInfo.dataOpType;
     smemId_ = tiling->dispatchFFNCombineInfo.smemId;
     weightUdma_ = tiling->dispatchFFNCombineInfo.weightUdma != 0U;
+    // dfc w2 host offload: the tiling carries the pool bases and the copy-core split.
+    w2Offload_.enabled = tiling->dispatchFFNCombineInfo.w2Offload;
+    w2Offload_.ratio = tiling->dispatchFFNCombineInfo.w2OffloadRatio;
+    w2Offload_.poolW2Gva = tiling->dispatchFFNCombineInfo.w2PoolGva;
+    w2Offload_.poolS2Gva = tiling->dispatchFFNCombineInfo.w2PoolS2Gva;
 
     // epMetaGM is only dereferenced on AIV: the zbal metadata region is not mapped for AIC.
     epMetaGM_ = epMetaGM;
@@ -379,8 +386,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 
     GemmCoord problemShape{static_cast<uint32_t>(m), static_cast<uint32_t>(n), static_cast<uint32_t>(k)};
 
-    // A5 autotune winner (combo_c34_ru256_epi): all AIV cores run the combine epilogue.
-    uint32_t epilogueCoreNum = aivNum;
+    // W2 offload reserves the AIVs of the tail blocks for copying. All AICs still run the matmuls.
+    uint32_t epilogueCoreNum = w2Offload_.WorkAivNum(static_cast<uint32_t>(aivNum));
 
     typename MatmulKernel::Params params{problemShape,
                                          static_cast<uint32_t>(EP),
@@ -419,6 +426,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.balance = balance_;
     params.balanceSlots = balanceSlots_;
     params.swigluLimit = swigluLimit_;
+    params.w2 = w2Offload_;
+    params.aivNum = static_cast<uint32_t>(aivNum);
     // Prof ring base arrives via tiling (AIC cannot deref epMetaGM); lanes are derived on device.
     params.profBuf = profBuf_;
     params.profTracePerCore = profTracePerCore_;

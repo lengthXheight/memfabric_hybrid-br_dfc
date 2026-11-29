@@ -5,6 +5,24 @@ import torch_npu
 from zbal.zbal.deepep_adaptor import Config, EventHandle
 
 
+def _pack_scale(scale: torch.Tensor) -> torch.Tensor:
+    if scale.dtype == torch.uint8:
+        # MXFP8 e8m0 scale bytes (pre-packed layout) reach the kernel
+        # verbatim — converting them to float here would destroy the
+        # byte layout the MX GEMMs read. The runtime dtype map has no
+        # uint8, so alias through int8 (same bytes).
+        return scale.view(torch.int8)
+    if scale.dtype in (torch.int64, torch.int8):
+        return scale
+    if scale.dtype != torch.float32:
+        scale = scale.float()
+    import numpy as np
+    packed = torch.from_numpy(
+        np.frombuffer(scale.cpu().numpy().tobytes(), dtype=np.int32).astype(np.int64)
+    ).to(scale.device)
+    return packed
+
+
 class EventOverlap:
     def __init__(
         self,

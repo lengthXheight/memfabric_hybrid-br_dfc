@@ -15,6 +15,7 @@
 #include <map>
 #include <tuple>
 #include <vector>
+#include <utility>
 #include "zbal_npu_communicator_base.h"
 #include "zbal_bootstrap_default.h"
 #include "zbal_trace_viewer_dumper.h"
@@ -409,9 +410,8 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     // 8192 slots cover every token count a long serving run produces; past that the LRU recycles instead of failing.
     static constexpr uint32_t kMaxSlots = 8192;
 
-    // One key for every route:
-    // routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits
-    using SlotKey = std::array<int64_t, 6>;
+    // Tiling embeds the offload pool addresses and ratio.
+    using SlotKey = std::pair<std::array<int64_t, 7>, std::array<uint64_t, 2>>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
     void *devBuf = nullptr;              
@@ -443,27 +443,32 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
 // Fills the key with only the dimensions the route's tiling depends on.
 static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::Route &route, int64_t tokenCount,
                                                              int64_t balance, int64_t maxOutputSize,
-                                                             int64_t scenarioMode, float swigluLimit)
+                                                             int64_t scenarioMode, float swigluLimit,
+                                                             const DfcW2OffloadConfig *offload)
 {
     const int64_t routeId = static_cast<int64_t>(route.id);
+    uint32_t limitBits = 0;
     if (route.dedicatedTilingKey) {
-        uint32_t limitBits = 0;
         std::memcpy(&limitBits, &swigluLimit, sizeof(limitBits));
-        return {routeId, tokenCount, 0, maxOutputSize, scenarioMode, static_cast<int64_t>(limitBits)};
     }
-    return {routeId, tokenCount, balance, 0, 0, 0};
+    return {{routeId, tokenCount, balance,
+             maxOutputSize, scenarioMode, limitBits,
+             offload ? offload->ratio : 0},
+            {offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0}};
 }
 
 static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const zbal::quant::Route &route,
                                     const zbal_tensor_info_t *x, int64_t maxOut, int64_t scenarioMode,
-                                    float swigluLimit, uint32_t &slotIdx, bool &needTilingCopy,
+                                    float swigluLimit, const DfcW2OffloadConfig *offload,
+                                    uint32_t &slotIdx, bool &needTilingCopy,
                                     DispatchFFNCombineTilingState::SlotKey &slotKey)
 {
     using State = DispatchFFNCombineTilingState;
     const int64_t balance = zbal::EnvHelper::DfcBalanceEnabled(scenarioMode) ? 1 : 0;
     slotIdx = 0;
     needTilingCopy = true;
-    slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), balance, maxOut, scenarioMode, swigluLimit);
+    slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), balance, maxOut, scenarioMode, swigluLimit,
+                             offload);
 
     auto it = tiling.keyToSlot.find(slotKey);
     if (it != tiling.keyToSlot.end()) {
@@ -489,15 +494,18 @@ static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const
     return 0;
 }
 
-int32_t NpuCommunicatorBase::DispatchFFNCombine(
+int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
     const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-    float swigluLimit, int64_t scenarioMode) noexcept
+    float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept
 {
-    auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>("dispatch_ffn_combine");
+    // dfc w2 offload carries a different tiling (pool bases, copy-lane split,
+    // ratio), so it owns a separate tiling-cache state.
+    auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>(
+        offload != nullptr ? "dispatch_ffn_combine_w2" : "dispatch_ffn_combine");
     const size_t tilingSize = sizeof(ZbalCam::DispatchFFNCombineTilingData);
 
     // init tiling at first call
@@ -506,7 +514,7 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
         auto ret = DlCannApi::AclrtMalloc(&tiling.devBuf, totalSize, ACL_MEM_MALLOC_NORMAL_ONLY);
         if (ret != 0 || tiling.devBuf == nullptr) {
             ZBAL_LOG_ERROR("DispatchFFNCombine: failed to allocate device tiling buffer ret=" << ret);
-            return static_cast<int32_t>(ret);
+            return ret != 0 ? static_cast<int32_t>(ret) : -1;
         }
     }
 
@@ -515,8 +523,8 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
     bool needTilingCopy = true;
     DispatchFFNCombineTilingState::SlotKey slotKey{};
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKindOf(weight1->dataType));
-    int32_t ret = ResolveDfcTilingSlot(tiling, route, x, maxOutputSize, scenarioMode, swigluLimit, slotIdx,
-                                       needTilingCopy, slotKey);
+    int32_t ret = ResolveDfcTilingSlot(tiling, route, x, maxOutputSize, scenarioMode, swigluLimit, offload,
+                                       slotIdx, needTilingCopy, slotKey);
     if (ret != 0) {
         return ret;
     }
@@ -526,7 +534,8 @@ int32_t NpuCommunicatorBase::DispatchFFNCombine(
     ret = ZBALOpDispatchFFNCombine(
         x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums, workspace,
         maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr, options_.name,
-        stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit);
+        stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit,
+        offload);
 
     // commit tiling if op succeeds; slotIdx == nextSlot marks a fresh slot, anything lower is an LRU recycle
     if (ret == 0 && needTilingCopy) {

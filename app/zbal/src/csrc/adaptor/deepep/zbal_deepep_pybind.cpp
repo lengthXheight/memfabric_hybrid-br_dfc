@@ -52,7 +52,12 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
         .def("low_latency_combine", &zbal::adaptor::deep_ep::Buffer::low_latency_combine)
         .def("clean_low_latency_buffer", &zbal::adaptor::deep_ep::Buffer::clean_low_latency_buffer)
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-        .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine)
+        .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine,
+             py::arg("x"), py::arg("expert_ids"), py::arg("weight1"), py::arg("scale1"), py::arg("weight2"),
+             py::arg("scale2"), py::arg("expert_scales"), py::arg("max_output_size"), py::arg("num_experts"),
+             py::arg("quant_mode") = 1, py::arg("swiglu_limit") = 0.0f, py::arg("scenario_mode") = 0)
+        .def("_register_dfc_w2_pool", &zbal::adaptor::deep_ep::Buffer::RegisterDfcW2Pool)
+        .def("_clear_dfc_w2_pool", &zbal::adaptor::deep_ep::Buffer::ClearDfcW2Pool)
         .def(
             "malloc_dfc_workspace",
             [](const zbal::adaptor::deep_ep::Buffer &self, int64_t bytes) { (void)self.EnsureDfcWorkspace(bytes); },
@@ -67,9 +72,11 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
     m.def("get_dfc_workspace_size", &zbal::adaptor::deep_ep::GetDfcWorkspaceSize,
           py::arg("bs"), py::arg("h"), py::arg("ffn_dim"), py::arg("num_local_experts"), py::arg("ep_rank_size"),
           py::arg("topk"), py::arg("max_output_size") = -1, py::arg("scenario_mode") = 0, py::arg("quant_mode") = 1,
+          py::arg("w2_offload") = 0,
           "Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.\n"
           "With balance enabled max_output_size is the group row bound (tokens * topk * ep_rank_size):\n"
           "the rows become 1.5x its per-rank mean, the ceiling the device planner keeps every rank under.\n"
-          "max_output_size < 0 means bs * topk; quant_mode selects the route whose payload widths size the buffers.");
+          "max_output_size < 0 means bs * topk; quant_mode selects the route whose payload widths size the buffers.\n"
+          "w2_offload=1 sizes the per-group GMM2 host-offload slots and sync tail.");
 #endif
 }

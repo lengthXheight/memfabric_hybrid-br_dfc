@@ -156,7 +156,7 @@ def report_pool_stats(rank, tag, expected_bytes):
               file=sys.stdout, flush=True)
 
 
-def _dfc_pool_ctx(local_rank, args, bs, h, ffn, ne, tk, num_ranks, maxout):
+def _dfc_pool_ctx(local_rank, args, bs, h, ffn, ne, tk, num_ranks, maxout, w2_offload=False):
     """Size the pool-only symmetric window for one zbal-dfc run.
 
     Exact ledger: the resident dfc workspace (16 MiB-aligned query, maxout-aware) plus the
@@ -174,7 +174,8 @@ def _dfc_pool_ctx(local_rank, args, bs, h, ffn, ne, tk, num_ranks, maxout):
     quant_mode = 6 if (args.w4a8 and not args.check_state) else 1
     modes = ("prefill", "decode") if args.check_state else (args.mode,)
     ws_bytes = max(Buffer.get_dfc_workspace_size(
-        bs, h, ffn, nle, num_ranks, tk, max_output_size=maxout, mode=m, quant_mode=quant_mode) for m in modes)
+        bs, h, ffn, nle, num_ranks, tk, max_output_size=maxout, mode=m, quant_mode=quant_mode,
+        w2_offload=w2_offload) for m in modes)
     weights_bytes = max(_packed_weight_bytes(layout, nle, h, ffn) for layout in _pool_weight_layouts(args))
     if args.check_state:
         weights_bytes += _packed_weight_bytes(_run_weight_layout(args), nle, args.hidden, args.ffn_dim)
@@ -1311,7 +1312,15 @@ def run_state_check(buf, rank, num_ranks, args, pool_ctx):
         W4A8, W1_FP8_FMT, X_DTYPE, MODE, SWIGLU_LIMIT = original
 
 
-def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
+def _finish_dfc_run(buf, offload):
+    if offload:
+        torch.npu.synchronize()
+    dist.barrier()
+    if offload:
+        buf.uninit_host_w2()
+
+
+def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
     """--check-exact flow: build special tensors, run the op, compare against
     the closed-form expectation with zero tolerance.  Fails with a nonzero
     exit code. W4A8 --check-precision also enforces its verdict."""
@@ -1366,6 +1375,9 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
     if args.check_state:
         run_state_check(buf, rank, num_ranks, args, pool_ctx)
 
+    if offload:
+        buf.prepare_host_w2(w2p, s2)
+
     def fn(synchronize_ranks=True):
         if synchronize_ranks:
             dist.barrier()
@@ -1414,11 +1426,12 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx):
     verdict = "PASS" if bad == 0 and counts_bad == 0 else "FAIL"
     print(f"EXACT backend=zbal-dfc mode={MODE} flavor={flavor} x={xdtype} rank={rank} {verdict} bad={bad}/{exp.numel()} "
           f"nonfinite={int((~torch.isfinite(got.float())).sum())} counts_bad={counts_bad}/{nle} "
-          f"unit={par['unit'] * 0.25:g} counts_got={tok_nums.tolist()} counts_exp={exp_counts.tolist()}",
+          f"w2_offload={int(offload)} unit={par['unit'] * 0.25:g} "
+          f"counts_got={tok_nums.tolist()} counts_exp={exp_counts.tolist()}",
           file=sys.stdout, flush=True)
     if bad:
         _exact_report_bad(rank, got, exp, cols, nle, g2)
-    dist.barrier()
+    _finish_dfc_run(buf, offload)
     if bad or counts_bad:
         raise SystemExit(f"rank {rank}: exact check failed (bad={bad} counts_bad={counts_bad})")
 
@@ -1933,25 +1946,21 @@ def run_sglang_ag_rs(local_rank, num_local_ranks, args):
 # ---------------------------------------------------------------------------
 # Step 2: zbal backends
 # ---------------------------------------------------------------------------
-def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
+def run_cmp_zbal(local_rank, num_local_ranks, args):
     """Benchmark a single zbal backend in its own spawn process."""
     global W1_FP8_FMT, X_DTYPE, MODE, W4A8, SWIGLU_LIMIT
     rank, num_ranks = _dist_ids(local_rank, num_local_ranks)
     W4A8 = args.w4a8
     SWIGLU_LIMIT = args.swiglu_limit
-    print(f"DFC_CONFIG rank={rank} w4a8={W4A8} swiglu_limit={SWIGLU_LIMIT}", flush=True)
+    offload = args.w2_offload
+    print(f"DFC_CONFIG rank={rank} w4a8={W4A8} swiglu_limit={SWIGLU_LIMIT} w2_offload={int(offload)}",
+          flush=True)
     W1_FP8_FMT = "e4m3" if W4A8 else args.w1_fp8
     X_DTYPE = torch.float16 if args.x_fp16 else torch.bfloat16
     MODE = args.mode
-    if W1_FP8_FMT is not None and backend_name != "zbal-dfc":
-        raise SystemExit(f"--w1-fp8 only supports zbal-dfc, got {backend_name}")
-    if args.x_fp16 and backend_name != "zbal-dfc":
-        raise SystemExit(f"--x-fp16 only supports zbal-dfc, got {backend_name}")
-    if args.mode == "decode" and backend_name != "zbal-dfc":
-        raise SystemExit(f"--mode decode only supports zbal-dfc, got {backend_name}")
     install_hang_watchdog()
     _t0 = time.time()
-    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
+    ne, tk = args.num_experts, args.num_topk
     # The state-check sweep feeds one Buffer several shapes and the workspace is fixed at the
     # first allocation, so both the pool and the reserve are sized for the largest variant.
     ws_bs, ws_h, ws_ffn = _state_check_max_shape(args)
@@ -1959,7 +1968,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     # maxout is read from env so the reserved workspace and the pool agree on geometry.
     maxout_env = "ZBAL_EXACT_MAXOUT" if args.check_exact else "ZBAL_CMP_MAXOUT"
     maxout = int(os.environ.get(maxout_env, str(ws_bs * tk * num_ranks)))
-    pool_ctx = _dfc_pool_ctx(local_rank, args, ws_bs, ws_h, ws_ffn, ne, tk, num_ranks, maxout)
+    pool_ctx = _dfc_pool_ctx(local_rank, args, ws_bs, ws_h, ws_ffn, ne, tk, num_ranks, maxout, offload)
     print(f"POOLCFG rank={rank} ws={pool_ctx['ws_bytes']} weights={pool_ctx['weights_bytes']} "
           f"slack={pool_ctx['slack']} pool_bytes={pool_ctx['pool_bytes']}", file=sys.stdout, flush=True)
     _, _, group = init_dist(local_rank, num_local_ranks, "zbal", pool_bytes=pool_ctx["pool_bytes"])
@@ -1970,9 +1979,13 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
     torch.npu.synchronize()
     _phase(rank, "init", _t0)
     if args.check_exact:
-        if backend_name != "zbal-dfc":
-            raise SystemExit(f"--check-exact only supports zbal-dfc, got {backend_name}")
-        return run_exact_check(rank, num_ranks, args, buf, pool_ctx)
+        return run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload)
+    return run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload)
+
+
+def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
+    backend_name = "zbal-dfc"
+    bs, h, ffn, ne, tk = args.num_tokens, args.hidden, args.ffn_dim, args.num_experts, args.num_topk
     # ZBAL_CMP_MAXOUT pins maxOutputSize so the balance-off arm runs on the same geometry.
     max_out = maxout
     tag = f"h{h}_f{ffn}_ep{num_ranks}_bs{bs}_e{ne}_k{tk}"
@@ -1995,44 +2008,45 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
         _routing_stat_line(f"perf-{args.perf_routing}", rank, eid, ne)
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
-    if backend_name == "zbal-dfc":
-        # Allocate the resident workspace up front: the pool was sized for it, so a bad
-        # estimate fails fast here instead of at the first launch.
-        buf.malloc_dfc_workspace(pool_ctx["ws_bytes"])
-        logging.info(f"[rank {rank}] dfc resident workspace allocated "
-                     f"{pool_ctx['ws_bytes']} bytes, capacity={buf.dfc_workspace_bytes}")
-        report_pool_stats(rank, "perf-weights",
-                          _pool_resident_bytes(buf.dfc_workspace_bytes, w1_nz, s1, w2_nz, s2))
-        if BALANCE_ON:
-            logging.info(f"[rank {rank}] expert balance ON")
-        n_calls = 0
-        def fn():
-            nonlocal n_calls
-            dist.barrier()
-            if CMP_DEBUG and n_calls < 2:
-                logging.info(f"[rank {rank}] {backend_name} call {n_calls}: barrier ok")
-            out = buf.dispatch_ffn_combine(
-                x=x, topk_idx=eid, weight1=w1_nz, scale1=s1, weight2=w2_nz, scale2=s2,
-                topk_weights=esc, max_output_size=max_out, num_experts=ne, quant_mode=6 if W4A8 else 1,
-                mode=MODE, swiglu_limit=SWIGLU_LIMIT)
-            if CMP_DEBUG and n_calls < 2:
-                logging.info(f"[rank {rank}] {backend_name} call {n_calls}: host call returned")
-                torch.npu.synchronize()
-                logging.info(f"[rank {rank}] {backend_name} call {n_calls}: device synced")
-            n_calls += 1
-            return out
-        # Kernel entries are Dfc<Quant><Dtype><Prefill|Decode> since the entry rename; match by the common
-        # prefix (override with ZBAL_CMP_KERNEL_PREFIX if a future rename changes it).
-        kernel_name = os.environ.get("ZBAL_CMP_KERNEL_PREFIX", "Dfc")
-    else:
-        raise SystemExit(f"unknown zbal backend: {backend_name}")
+    # Allocate the resident workspace up front: the pool was sized for it, so a bad
+    # estimate fails fast here instead of at the first launch.
+    buf.malloc_dfc_workspace(pool_ctx["ws_bytes"])
+    logging.info(f"[rank {rank}] dfc resident workspace allocated "
+                 f"{pool_ctx['ws_bytes']} bytes, capacity={buf.dfc_workspace_bytes}")
+    report_pool_stats(rank, "perf-weights",
+                      _pool_resident_bytes(buf.dfc_workspace_bytes, w1_nz, s1, w2_nz, s2))
+    if BALANCE_ON:
+        logging.info(f"[rank {rank}] expert balance ON")
+    if offload:
+        buf.prepare_host_w2(w2_nz, s2)
+    n_calls = 0
+
+    def fn():
+        nonlocal n_calls
+        dist.barrier()
+        if CMP_DEBUG and n_calls < 2:
+            logging.info(f"[rank {rank}] {backend_name} call {n_calls}: barrier ok")
+        out = buf.dispatch_ffn_combine(
+            x=x, topk_idx=eid, weight1=w1_nz, scale1=s1, weight2=w2_nz, scale2=s2,
+            topk_weights=esc, max_output_size=max_out, num_experts=ne, quant_mode=6 if W4A8 else 1,
+            mode=MODE, swiglu_limit=SWIGLU_LIMIT)
+        if CMP_DEBUG and n_calls < 2:
+            logging.info(f"[rank {rank}] {backend_name} call {n_calls}: host call returned")
+            torch.npu.synchronize()
+            logging.info(f"[rank {rank}] {backend_name} call {n_calls}: device synced")
+        n_calls += 1
+        return out
+
+    # Kernel entries are Dfc<Quant><Dtype><Prefill|Decode> since the entry rename; match by the common
+    # prefix (override with ZBAL_CMP_KERNEL_PREFIX if a future rename changes it).
+    kernel_name = os.environ.get("ZBAL_CMP_KERNEL_PREFIX", "Dfc")
 
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] Buffer created, entering kineto_stats")
 
     if args.check_hash:
         output_hash_probe(rank, backend_name, fn)
-        dist.barrier()
+        _finish_dfc_run(buf, offload)
         return
 
     if args.check_precision:
@@ -2133,7 +2147,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             except Exception as exc:  # diagnostics must never crash an already-printed verdict
                 print(f"POSTDIAG_SKIP rank={rank} {type(exc).__name__}: {_one_line(exc)}",
                       file=sys.stdout, flush=True)
-        dist.barrier()
+        _finish_dfc_run(buf, offload)
         return
 
     logging.info(f"[rank {rank}] Benchmarking {backend_name}...")
@@ -2146,7 +2160,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             routing = args.perf_routing or "rand"
             bal = "on" if BALANCE_ON else "off"
             print(f"RESULT backend={out_backend} max_us={result['max']:.1f} avg_us={result['avg']:.1f} "
-                  f"routing={routing} balance={bal}",
+                  f"routing={routing} balance={bal} w2_offload={int(offload)}",
                   file=sys.stdout)
     else:
         out_path = os.environ.get("ZBAL_" + backend_name.upper().replace("-", "_") + "_OUT",
@@ -2155,7 +2169,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args, backend_name):
             with open(out_path, "w") as f:
                 json.dump({backend_name: result}, f)
             logging.info(f"[{backend_name}] stats saved to {out_path}")
-    dist.barrier()
+    _finish_dfc_run(buf, offload)
 
 
 def aggregate_and_report(args, tag):
@@ -2292,7 +2306,7 @@ def run_sglang_ag_rs_entry(local_rank, num_local_ranks, args):
 def run_zbal_dfc_entry(local_rank, num_local_ranks, args):
     _disarm_balance_for_decode(args)
     _guarded_body(_dist_ids(local_rank, num_local_ranks)[0],
-                  lambda: run_cmp_zbal(local_rank, num_local_ranks, args, "zbal-dfc"))
+                  lambda: run_cmp_zbal(local_rank, num_local_ranks, args))
     # a3 teardown: one child intermittently dies AFTER all verdicts are printed
     # (SIGSEGV / glibc heap corruption in native destructors). Verdicts are
     # flushed, so skip the corrupt teardown via os._exit; the native heap bug
@@ -2325,6 +2339,7 @@ if __name__ == "__main__":
                                          "GMM2 + combine, perf-only); sglang-ag-rs is the SGLang "
                                          "ascend_ops AllGather + local grouped matmul + "
                                          "ReduceScatter baseline (fp8 prefill only)")
+    parser.add_argument("--w2-offload", action="store_true", help="use the W2 host pool with zbal-dfc prefill")
     parser.add_argument("--check-hash", action="store_true",
                         help="skip perf run; print per-rank output hashes for base-vs-variant comparison")
     parser.add_argument("--w1-fp8", choices=["e4m3", "e5m2"], default=None,
@@ -2378,6 +2393,8 @@ if __name__ == "__main__":
                         help="round-robin expert ids so every expert gets exactly bs*topk/num_experts rows; "
                              "pins per-expert M on the 16-row fractal boundary for tail-bug hunting")
     args = parser.parse_args()
+    if args.w2_offload and (args.backend != "zbal-dfc" or args.mode != "prefill" or args.w4a8 or not BALANCE_ON):
+        parser.error("--w2-offload requires --backend zbal-dfc, balanced prefill, and INT8 or MX FP8")
     if args.self_check_fp4:
         self_check_fp4()
         sys.exit(0)

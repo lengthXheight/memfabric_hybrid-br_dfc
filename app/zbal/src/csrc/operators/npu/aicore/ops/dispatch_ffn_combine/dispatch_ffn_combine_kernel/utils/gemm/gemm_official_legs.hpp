@@ -128,7 +128,7 @@ struct Legs {
         AscendC::GlobalTensor<uint64_t> ogmQ;
         ogmQ.SetGlobalBuffer(qScale);
         if (bypassL2) {
-            // Slot tensors were just MTE3-written by the AIV loader - bypass L2 on the AIC read to avoid stale lines.
+            // Bypass L2 when requested by the caller.
             ogmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             ogmQ.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         }
@@ -211,7 +211,7 @@ struct Legs {
             AscendC::PipeBarrier<PIPE_ALL>();
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
                 // notify swiglu that this chunk's output is retired
-                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
+                kernel.ReleaseSwiglu(params, chunkCursor - 1);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -219,7 +219,7 @@ struct Legs {
 
         // already waited in preview for-loop, confirm again here
         kernel.Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
+        kernel.ReleaseSwiglu(params, nChunks - 1);
     }
 
     // Official-path GEMM2 (int8 TUs): A rows are SwiGLU-requantized int8 (DENSE k2 stride); catches up the combine.
@@ -261,23 +261,20 @@ struct Legs {
                 needRow = chunkRow2[nChunks2];
             }
             kernel.WaitSwigluChunk(params, static_cast<uint32_t>(needRow), chunkRow2, nChunks2, swigluChunk2);
-            const uint32_t eid2 = kernel.PlanExpert(params, groupIdx);
             const int32_t slot2 = kernel.PlanSlot(params, groupIdx);
-            const uint64_t w2Base2 = kernel.PlanWeightBase(params, slot2, 2);
-            const uint64_t s2Base2 = kernel.PlanWeightBase(params, slot2, 3);
-            const int64_t slab2 = kernel.PlanSlabIdx(params, eid2, slot2);
+            if (Kernel::W2OffloadOn(params) && params.w2.UseSlot(groupIdx, slot2, groups2)) {
+                kernel.W2WaitArrive(params, groupIdx);
+            }
+            const bool singleMTile = currentM <= L1Shape::M;
+            const auto weights = kernel.ResolveGmm2Weights(params, groupIdx, groups2);
             Int8TileLoop(offBlock, GemmCoord{currentM, nTotal, kTotal},
                          reinterpret_cast<__gm__ int8_t *>(kernel.workspaceInfo.ptrPermutedToken) + gmGroupOffsetA,
-                         reinterpret_cast<__gm__ int8_t *>(w2Base2) + slab2 * kTotal * nTotal,
-                         reinterpret_cast<__gm__ uint64_t *>(s2Base2) + slab2 * nTotal,
+                         reinterpret_cast<__gm__ int8_t *>(weights.w2) + weights.slab * kTotal * nTotal,
+                         reinterpret_cast<__gm__ uint64_t *>(weights.s2) + weights.slab * nTotal,
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC2) + gmGroupOffsetC,
-                         slot2 >= 0 || currentM <= L1Shape::M, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
+                         singleMTile, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
                          L1Shape::M, L1Shape::N, params.expertPerRank);
-            // Round-ordered: retire FIX + SyncAll per round, then emit exactly one round on the GMM2->Combine pair.
-            // Emitted unconditionally so the AIV combine's per-group waits stay 1:1 (participation must not gate).
-            AscendC::PipeBarrier<PIPE_FIX>();
-            AscendC::SyncAll<true>();
-            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(kernel.gmm2CombineFlag_);
+            kernel.ReleaseGmm2Group(params, groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

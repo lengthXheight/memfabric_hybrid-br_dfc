@@ -43,6 +43,13 @@ struct DispatchFFNCombineInfo {
     uint32_t dataOpType;         // combine data path (zbal_data_op_type_t)
     uint32_t smemId;             // smem shm id the symmetric window was created with (UDMA queue table key)
     uint32_t weightUdma;
+    // dfc w2 host offload: GMM2 weights stream
+    // from the acc_offload SHARED host pool instead of resident HBM. w1/scale1
+    // stay resident; only the GMM2 pair is offloaded.
+    uint32_t w2Offload;        // 1 = w2/scale2 stream from the host pool
+    uint32_t w2OffloadRatio;   // 0..100: trailing groups served from the pool
+    uint64_t w2PoolGva;        // this rank's host-pool w2 region base
+    uint64_t w2PoolS2Gva;      // this rank's host-pool scale2 region base
 };
 
 struct CoCTiling {

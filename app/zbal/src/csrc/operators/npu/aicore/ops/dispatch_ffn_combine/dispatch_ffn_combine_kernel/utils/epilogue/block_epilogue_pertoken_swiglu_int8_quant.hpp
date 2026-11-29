@@ -13,7 +13,7 @@
  * \brief GMM1 epilogue of the int8 route (EpilogueAtlasA2PerTokenDequantSwigluQuant): dequantize the half C tile
  *        by the per-token scale, apply SwiGLU (silu over the first N/2 columns times the second half), then
  *        requantize every row to int8 against its own amax and emit the per-token dequant scale.
- * \note GMM1-only, consumed as BlockEpilogue1 in zbal_kernel_dfc.h for the non-MX routes; only the last
+ * \note GMM1-only, consumed as BlockEpilogue1 in zbal_kernel_dfc.h for the non-MX routes; only the first
  *       epilogueCoreNum AIV subcores run it, the rest return immediately.
  */
 #ifndef CATLASS_EPILOGUE_BLOCK_EPILOGUE_PER_TOKEN_SWIGLU_INT8_QUANT_HPP
@@ -144,7 +144,8 @@ public:
                     AscendC::GlobalTensor<ElementD> const &gmD,
                     AscendC::GlobalTensor<ElementPerTokenScale> const &gmPerTokenScale2,
 
-                    uint32_t epilogueCoreNum = 40, Callback &&callback = Callback{})
+                    uint32_t epilogueCoreNum = 40, uint32_t epilogueLaneIdx = 0xFFFFFFFFu,
+                    Callback &&callback = Callback{})
     {
         callback();
         // set to L2 disable to avoid reading dirty data from pre steps
@@ -157,15 +158,19 @@ public:
         uint32_t blockN = shapeC.column();
 
         uint32_t tileLoops = blockM;
-        uint32_t subblockIdx = get_block_idx() + get_subblockid() * get_block_num();
+        // dfc w2 offload: the caller passes a dense compute-lane id so the tail
+        // copy blocks leave no holes in the row stripe; without it the flat AIV
+        // id is used.
+        uint32_t subblockIdx = epilogueLaneIdx;
+        if (subblockIdx == 0xFFFFFFFFu) {
+            subblockIdx = get_block_idx() + get_subblockid() * get_block_num();
+        }
 
-        uint32_t subblockNum = get_block_num() * 2;
-        uint32_t moveDataCoreNum = subblockNum - epilogueCoreNum;
-
-        if (subblockIdx < moveDataCoreNum) {
+        // Spare subcores beyond the compute-lane count fall out here.
+        if (subblockIdx >= epilogueCoreNum) {
             return;
         }
-        uint32_t epilogueCoreIdx = subblockIdx - moveDataCoreNum;
+        uint32_t epilogueCoreIdx = subblockIdx;
 
         uint32_t perCoreData = blockM / epilogueCoreNum;
         uint32_t remainderData = blockM % epilogueCoreNum;

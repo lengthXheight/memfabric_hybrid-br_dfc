@@ -28,6 +28,9 @@
 namespace zbal {
 namespace dfc {
 
+constexpr uint32_t kW2CopyAivs = 8U;
+constexpr int32_t kW2CopyChunkBytes = 8 * 1024;
+
 // Round up to a multiple of alignment; alignment is a power of two in every call site.
 ZBAL_DFC_LAYOUT_FN uint64_t AlignUpTo(uint64_t value, uint64_t alignment)
 {
@@ -119,6 +122,9 @@ ZBAL_DFC_LAYOUT_FN uint64_t W1SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloa
 // SwiGLU -> GMM2 chunk progress counters: one 32B slot per chunk (device chunk count lives in const_args.hpp).
 constexpr uint32_t DFC_SWIGLU_DONE_CHUNKS = 4;
 constexpr uint64_t DFC_SWIGLU_DONE_BYTES = static_cast<uint64_t>(DFC_SWIGLU_DONE_CHUNKS) * 8 * sizeof(uint32_t);
+constexpr uint32_t kW2Gmm1ReadyStride = 512;
+// Workspace byte stride between per-copy-AIV W2 arrival counters.
+constexpr uint32_t kW2ArriveStride = 512;
 
 // Balance plan table entry {expertId, rowBase, rows, slot}: slot -1 marks a home expert.
 constexpr uint32_t DFC_PLAN_ENTRY_WORDS = 4;

@@ -15,7 +15,9 @@
 #include "zbal_communicator_dummy.h"
 #include "zbal_comm_group_id.h"
 #include "zbal_npu_communicator_aicpu.h"
+#include "zbal_quant_route.h"
 
+#include <cmath>
 #include <cstdio>
 
 namespace zbal {
@@ -355,5 +357,43 @@ ZResult Communicator::LookupInner(const std::string &name, CommunicatorPtr &comm
     comm = iter->second;
     return Z_OK;
 }
+
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+int32_t Communicator::DispatchFFNCombine(
+    const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
+    const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+    const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
+    const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
+    float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload)
+{
+    // swigluLimit is a W4A8-only clamp: finite, non-negative, and zero on every other route.
+    ZBAL_VALIDATE_RETURN(std::isfinite(swigluLimit), "DFC swigluLimit non-finite=" << swigluLimit, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(swigluLimit >= 0.0f, "DFC swigluLimit negative=" << swigluLimit, Z_INVALID_PARAM);
+    const bool clampOk = swigluLimit == 0.0f || zbal::quant::AllowsSwigluClamp(quantMode);
+    ZBAL_VALIDATE_RETURN(clampOk, "DFC clamp needs W4A8, quantMode=" << quantMode, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(x != nullptr, "DFC x is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(weight1 != nullptr, "DFC weight1 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(weight2 != nullptr, "DFC weight2 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(expertIds != nullptr, "DFC expertIds is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(scale1 != nullptr, "DFC scale1 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(scale2 != nullptr, "DFC scale2 is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(probs != nullptr, "DFC probs is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(output != nullptr, "DFC output is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(expertTokenNums != nullptr, "DFC expertTokenNums is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(workspace != nullptr, "DFC workspace is null", Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(maxOutputSize > 0, "DFC maxOutputSize is invalid=" << maxOutputSize, Z_INVALID_PARAM);
+    ZBAL_VALIDATE_RETURN(numExperts > 0, "DFC numExperts is invalid=" << numExperts, Z_INVALID_PARAM);
+
+    // shape is uint32 and truncates workspaces above 4 GiB, so the caller passes the true byte count
+    if (workspaceBytes <= 0) {
+        workspaceBytes = static_cast<int64_t>(workspace->shape[0]);
+    }
+
+    return LaunchDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
+                                    workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz,
+                                    stream, flags, workspaceBytes, swigluLimit, scenarioMode, offload);
+}
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 } // namespace operators
 } // namespace zbal

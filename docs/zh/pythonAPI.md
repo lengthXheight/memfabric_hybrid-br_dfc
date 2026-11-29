@@ -739,3 +739,57 @@ class OffloadConfig:
 |rank_id属性|本地rank id（SHARED场景使用）|
 |scene属性|内存池场景，取值参考Scene枚举，默认LOCAL|
 |store_url属性|SHARED场景下共享池建立时的显式config store地址（如`tcp://127.0.0.1:8500`），同组各rank需保持一致；为空时回退为推导端口`8500 + device_id // world_size`|
+
+## DFC 接口
+
+### 1. dispatch_ffn_combine
+
+```python
+Buffer.dispatch_ffn_combine(x, topk_idx, weight1, scale1, weight2, scale2, topk_weights,
+                            max_output_size, num_experts, quant_mode=1, swiglu_limit=0.0,
+                            mode="prefill") -> (Tensor, Tensor)
+```
+
+|参数/返回值|含义|
+|-|-|
+|mode|`prefill` / `decode`|
+|quant_mode|1 = int8，6 = MX fp8 / W4A8（以路由表为准）|
+|返回值|`(output, expert_token_nums)`|
+
+启用 W2 卸载时，先用 `prepare_host_w2` 为当前 Buffer 登记一组权重，再调用同一个
+`dispatch_ffn_combine`。支持 INT8/MX FP8 的 balanced prefill，要求启用 `ZBAL_DFC_BALANCE`。
+`ZBAL_OFF_W2_RATIO < 100` 时传入真实 `weight2/scale2` 并保留至异步算子结束。
+比例为 100 时可将两者都传为 `None`。
+
+### 2. prepare_host_w2
+
+```python
+Buffer.prepare_host_w2(weight2: Tensor, scale2: Tensor) -> None
+```
+
+集合接口：每个 rank 调用一次，建立 SHARED 池并把 w2/scale2 上传到宿主内存。
+W2 搬运固定使用尾部 8 条 AIV lane（对应 4 个 block）和 8 KiB 分块，至少需要 5 个 AIC block。
+均衡开关在初始化时读取，卸载比例在登记时读取。修改卸载比例前先调用
+`uninit_host_w2`，再重新估算工作区并登记，工作区已固定且容量不足时使用新的 Buffer。
+准备失败时会尝试回收已建立的池，清理未完成时可以再次调用 `uninit_host_w2`。
+
+### 3. uninit_host_w2
+
+```python
+Buffer.uninit_host_w2() -> None
+```
+
+集合接口。各 rank 停止提交新算子，并确认所有 rank 的算子都已完成后再调用本接口。
+本接口同步本地设备、解除登记并释放 offload 池。
+
+### 4. get_dfc_workspace_size / malloc_dfc_workspace
+
+```python
+Buffer.get_dfc_workspace_size(bs, h, ffn_dim, num_local_experts, ep_rank_size, topk,
+                              max_output_size=None, mode="prefill", quant_mode=1,
+                              w2_offload=False) -> int
+Buffer.malloc_dfc_workspace(bytes_: int) -> None
+```
+
+开启卸载时，在启用 `ZBAL_DFC_BALANCE` 的条件下用 `w2_offload=True` 查询工作区。
+benchmark 用 `--backend zbal-dfc --w2-offload` 开启，普通 DFC 使用 `--backend zbal-dfc`。

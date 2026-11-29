@@ -272,15 +272,13 @@ public:
      *
      * @return 0 if successful
      */
-    virtual int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
-                                       const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
-                                       const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
-                                       const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
-                                       const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
-                                       int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
-                                       bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags,
-                                       int64_t workspaceBytes, float swigluLimit = 0.0f,
-                                       int64_t scenarioMode = 0) noexcept = 0;
+    int32_t DispatchFFNCombine(
+        const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
+        const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+        const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
+        const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+        bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
+        float swigluLimit = 0.0f, int64_t scenarioMode = 0, const DfcW2OffloadConfig *offload = nullptr);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
     /**
@@ -330,6 +328,16 @@ protected:
     bool initialized_{false};             /* flag for initialization */
 
 private:
+#if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
+    virtual int32_t LaunchDispatchFFNCombine(
+        const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
+        const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+        const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
+        const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+        bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
+        float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept = 0;
+#endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
+
     static CommunicatorPtr CreateInner(zbal_backend_t backendType, const CommGroupOptions &options, bool isWorldGroup);
     static ZResult DestroyInner(CommunicatorPtr &comm);
     static void DestroyAllInner();

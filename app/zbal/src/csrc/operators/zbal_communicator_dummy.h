@@ -159,18 +159,18 @@ public:
     }
 
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-    int32_t DispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
-                               const zbal_tensor_info_t *weight2, const zbal_tensor_info_t *expertIds,
-                               const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
-                               const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output,
-                               const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
-                               int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, bool isTransposeB,
-                               bool isWeightNz, aclrtStream stream, int64_t flags,
-                               int64_t workspaceBytes, float swigluLimit, int64_t scenarioMode) noexcept override
+    int32_t LaunchDispatchFFNCombine(
+        const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1, const zbal_tensor_info_t *weight2,
+        const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
+        const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
+        const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
+        bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
+        float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept override
     {
         (void)workspaceBytes;
         (void)scenarioMode;
         (void)swigluLimit;
+        (void)offload;
         (void)x;
         (void)weight1;
         (void)weight2;

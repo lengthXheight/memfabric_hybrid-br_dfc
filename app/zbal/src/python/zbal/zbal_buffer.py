@@ -6,7 +6,8 @@ import torch.distributed as dist
 
 from zbal.zbal import deepep_adaptor
 from zbal.zbal.deepep_adaptor import Config, EventHandle
-from .zbal_utils import EventOverlap
+from .zbal_dfc_w2_pool import HostW2Pool
+from .zbal_utils import EventOverlap, _pack_scale
 
 
 def _world_comm_name() -> str:
@@ -93,6 +94,7 @@ class Buffer:
             except Exception as e:
                 print("get_hccl_comm_name failed", e)
                 moe_all_to_all_group_name = ""
+        self._host_w2 = None
         self.runtime = deepep_adaptor.Buffer(
             self.rank,
             self.group_size,
@@ -193,6 +195,7 @@ class Buffer:
         max_output_size: Optional[int] = None,
         mode: str = "prefill",
         quant_mode: int = 1,
+        w2_offload: bool = False,
     ) -> int:
         """
         Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.
@@ -217,6 +220,8 @@ class Buffer:
                 both the row capacity and the prefetch slot budget.
             quant_mode: route whose payload widths size the row and slot buffers,
                 1 (default, int8/fp8 = 8 bit) or 6 (MXFP4 W4A8 = 4-bit weights).
+            w2_offload: True sizes the per-group GMM2 host-offload slots and sync
+                tail used by dispatch_ffn_combine with a registered W2 pool.
 
         Returns:
             workspace bytes, a multiple of 2 MiB.
@@ -237,6 +242,7 @@ class Buffer:
             max_output_size,
             1 if mode == "decode" else 0,
             quant_mode,
+            1 if w2_offload else 0,
         )
 
     def get_send_token_idx(self) -> torch.Tensor:
@@ -763,8 +769,8 @@ class Buffer:
             topk_idx: torch.Tensor,
             weight1: torch.Tensor,
             scale1: torch.Tensor,
-            weight2: torch.Tensor,
-            scale2: torch.Tensor,
+            weight2: Optional[torch.Tensor],
+            scale2: Optional[torch.Tensor],
             topk_weights: torch.Tensor,
             max_output_size: int,
             num_experts: int,
@@ -780,8 +786,8 @@ class Buffer:
             topk_idx: top-K expert IDs.
             weight1: GMM1 expert weight (INT8 zN, MXFP8 ND, or packed E2M1 for W4A8).
             scale1: GMM1 weight scale (float32, int64-packed, or e8m0 bytes).
-            weight2: GMM2 expert weight, same flavor as weight1.
-            scale2: GMM2 weight scale, same flavors as scale1.
+            weight2: GMM2 expert weight, same flavor as weight1. May be None with full W2 offload.
+            scale2: GMM2 weight scale. May be None with full W2 offload.
             topk_weights: per-token expert weights.
             max_output_size: reserved max output rows. With expert balance on (prefill) this
                 is the group-wide row bound — tokens x topk x ep_rank_size, identical on every
@@ -799,24 +805,10 @@ class Buffer:
         # W4A8 weight/scale dtype checks live in the C++ route validation (ValidateW4A8).
         topk_idx = topk_idx.int()
 
-        # The NPU kernel expects int64-packed scales (bit-cast from float32).
-        # Convert transparently if the caller supplies float scales.
-        def _pack_scale(scale):
-            if scale.dtype == torch.uint8:
-                # MXFP8 e8m0 scale bytes (pre-packed layout) reach the kernel
-                # verbatim — converting them to float here would destroy the
-                # byte layout the MX GEMMs read. The runtime dtype map has no
-                # uint8, so alias through int8 (same bytes).
-                return scale.view(torch.int8)
-            if scale.dtype in (torch.int64, torch.int8):
-                return scale
-            if scale.dtype != torch.float32:
-                scale = scale.float()
-            import numpy as np
-            packed = torch.from_numpy(
-                np.frombuffer(scale.cpu().numpy().tobytes(), dtype=np.int32).astype(np.int64)
-            ).to(scale.device)
-            return packed
+        if self._host_w2 is not None:
+            weight2, scale2 = self._host_w2.inputs(weight2, scale2, x.device)
+        elif weight2 is None or scale2 is None:
+            raise ValueError("dispatch_ffn_combine requires weight2 and scale2 without a registered W2 pool")
 
         scale1 = _pack_scale(scale1)
         scale2 = _pack_scale(scale2)
@@ -826,6 +818,8 @@ class Buffer:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"dispatch_ffn_combine: mode must be 'prefill' or 'decode', got {mode!r}")
         scenario_mode = 1 if mode == "decode" else 0
+        if self._host_w2 is not None and scenario_mode != 0:
+            raise ValueError("DFC W2 offload requires prefill")
 
         if scenario_mode == 1 and scale1.dtype == torch.int8 and weight1.dtype == torch.uint8:
             raise ValueError("dispatch_ffn_combine: decode mode with fp8 weights is not available until P1")
@@ -846,3 +840,32 @@ class Buffer:
         )
 
         return output, expert_token_nums
+
+    def prepare_host_w2(self, weight2: torch.Tensor, scale2: torch.Tensor) -> None:
+        """Collectively upload one W2/scale2 pair and enable offload on this Buffer."""
+        if self._host_w2 is not None:
+            raise RuntimeError(f"prepare_host_w2: call uninit_host_w2 first, rankId={self.rank}")
+        if weight2.device.type != "npu" or weight2.device != scale2.device:
+            raise RuntimeError(
+                f"prepare_host_w2: expected both tensors on the same NPU, "
+                f"got {weight2.device}/{scale2.device}, rankId={self.rank}"
+            )
+        if weight2.ndim != 3 or weight2.numel() == 0 or not weight2.is_contiguous() or not scale2.is_contiguous():
+            raise RuntimeError(
+                f"prepare_host_w2: expected nonempty 3D contiguous W2 and contiguous scale2, rankId={self.rank}"
+            )
+        packed_s2 = _pack_scale(scale2)
+        pool = HostW2Pool(self.rank, self.group_size, weight2.device)
+        self._host_w2 = pool
+        try:
+            pool.prepare(self.runtime, weight2, packed_s2)
+        except BaseException:
+            if not pool.needs_cleanup:
+                self._host_w2 = None
+            raise
+
+    def uninit_host_w2(self) -> None:
+        """Collectively synchronize and release this Buffer's W2 pool."""
+        if self._host_w2 is not None:
+            self._host_w2.close(self.runtime)
+            self._host_w2 = None

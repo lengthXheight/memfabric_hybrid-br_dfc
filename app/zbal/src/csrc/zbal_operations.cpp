@@ -9,11 +9,9 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include <cmath>
 #include "zbal_common_includes.h"
 #include "zbal_communicator.h"
 #include "zbal_init_state.h"
-#include "zbal_quant_route.h"
 
 using namespace zbal;
 using namespace zbal::operators;
@@ -432,29 +430,7 @@ ZBAL_API int32_t zbal_dispatch_ffn_combine(
     int64_t isTransposeB, int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
     int64_t workspaceBytes, int64_t scenarioMode, float swigluLimit)
 {
-    // swigluLimit is a W4A8-only clamp: finite, non-negative, and zero on every other route.
-    ZBAL_VALIDATE_RETURN(std::isfinite(swigluLimit), "DFC swigluLimit non-finite=" << swigluLimit, Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(swigluLimit >= 0.0f, "DFC swigluLimit negative=" << swigluLimit, Z_INVALID_PARAM);
-    const bool clampOk = swigluLimit == 0.0f || zbal::quant::AllowsSwigluClamp(quantMode);
-    ZBAL_VALIDATE_RETURN(clampOk, "DFC clamp needs W4A8, quantMode=" << quantMode, Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(x != nullptr, "DFC x is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(weight1 != nullptr, "DFC weight1 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(weight2 != nullptr, "DFC weight2 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(expertIds != nullptr, "DFC expertIds is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(scale1 != nullptr, "DFC scale1 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(scale2 != nullptr, "DFC scale2 is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(probs != nullptr, "DFC probs is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(output != nullptr, "DFC output is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(expertTokenNums != nullptr, "DFC expertTokenNums is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(workspace != nullptr, "DFC workspace is null", Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(maxOutputSize > 0, "DFC maxOutputSize is invalid=" << maxOutputSize, Z_INVALID_PARAM);
-    ZBAL_VALIDATE_RETURN(numExperts > 0, "DFC numExperts is invalid=" << numExperts, Z_INVALID_PARAM);
-
-    // shape is uint32 and truncates workspaces above 4 GiB, so the caller passes the true byte count
-    if (workspaceBytes <= 0) {
-        workspaceBytes = static_cast<int64_t>(workspace->shape[0]);
-    }
-
+    ZBAL_VALIDATE_RETURN(comm != nullptr, "DFC communicator is null", Z_INVALID_PARAM);
     auto innerComm = reinterpret_cast<Communicator *>(comm);
     return innerComm->DispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                          workspace, maxOutputSize, numExperts, quantMode,
