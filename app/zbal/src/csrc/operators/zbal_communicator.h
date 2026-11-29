@@ -278,7 +278,9 @@ public:
         const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
         const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
         bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-        float swigluLimit = 0.0f, int64_t scenarioMode = 0, const DfcW2OffloadConfig *offload = nullptr);
+        float swigluLimit = 0.0f, int64_t scenarioMode = 0, const zbal_tensor_info_t *sharedWeight1 = nullptr,
+        const zbal_tensor_info_t *sharedScale1 = nullptr, const zbal_tensor_info_t *sharedWeight2 = nullptr,
+        const zbal_tensor_info_t *sharedScale2 = nullptr, const DfcW2OffloadConfig *offload = nullptr);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
     /**
@@ -335,7 +337,9 @@ private:
         const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
         const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
         bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-        float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept = 0;
+        float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
+        const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
+        const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload) noexcept = 0;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
     static CommunicatorPtr CreateInner(zbal_backend_t backendType, const CommGroupOptions &options, bool isWorldGroup);

@@ -428,14 +428,17 @@ ZBAL_API int32_t zbal_dispatch_ffn_combine(
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     int64_t isTransposeB, int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
-    int64_t workspaceBytes, int64_t scenarioMode, float swigluLimit)
+    int64_t workspaceBytes, int64_t scenarioMode, float swigluLimit,
+    const zbal_tensor_info_t *sharedWeight1, const zbal_tensor_info_t *sharedScale1,
+    const zbal_tensor_info_t *sharedWeight2, const zbal_tensor_info_t *sharedScale2)
 {
     ZBAL_VALIDATE_RETURN(comm != nullptr, "DFC communicator is null", Z_INVALID_PARAM);
     auto innerComm = reinterpret_cast<Communicator *>(comm);
     return innerComm->DispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                          workspace, maxOutputSize, numExperts, quantMode,
                                          static_cast<bool>(isTransposeB), static_cast<bool>(isWeightNz), stream, flags,
-                                         workspaceBytes, swigluLimit, scenarioMode);
+                                         workspaceBytes, swigluLimit, scenarioMode, sharedWeight1, sharedScale1,
+                                         sharedWeight2, sharedScale2);
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 

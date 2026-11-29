@@ -95,6 +95,10 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
                                  const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes,
                                  bool needTilingCopy = true, int64_t scenarioMode = 0, float swigluLimit = 0.0f,
+                                 const zbal_tensor_info_t *sharedWeight1 = nullptr,
+                                 const zbal_tensor_info_t *sharedScale1 = nullptr,
+                                 const zbal_tensor_info_t *sharedWeight2 = nullptr,
+                                 const zbal_tensor_info_t *sharedScale2 = nullptr,
                                  const zbal::DfcW2OffloadConfig *offload = nullptr);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 

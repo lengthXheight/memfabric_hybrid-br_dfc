@@ -26,6 +26,7 @@ struct PrefillDispatchStage {
                                       GM_ADDR localTokenPerExpert, uint64_t moeWsOff)
     {
         // Moe output goes to local workspace (follows fused_deep_moe EXEC_FLAG_DEEP_FUSE).
+        // Shared expert (approach B): reuse the routed int8 quant of x.
         moe_init_routing_quant<ElementD2>(
             reinterpret_cast<GM_ADDR>(params.ptrA), params.expertIdx, params.moeInitRoutingQuantScale,
             workspaceInfo.ptrMoeExpandedX, workspaceInfo.expandedRowIdx,
@@ -33,7 +34,8 @@ struct PrefillDispatchStage {
             nullptr,  // dynamicQuantScale: MX consumes the block scale in-row
             reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint8_t *>(params.ptrWorkspace) + moeWsOff),
             &params.moeInitRoutingQuantTilingData,
-            params.initRoutingQuantTilingKey, params.profBuf, params.profTracePerCore);
+            params.initRoutingQuantTilingKey, workspaceInfo.ptrAShared, workspaceInfo.ptrASharedScale,
+            params.sharedExpert != 0, params.profBuf, params.profTracePerCore);
     }
 };
 

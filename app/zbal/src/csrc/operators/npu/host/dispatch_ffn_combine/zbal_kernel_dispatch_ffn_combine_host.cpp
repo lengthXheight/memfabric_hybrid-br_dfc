@@ -419,15 +419,34 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     }
     // Dispatch-ready handshake: one 32B flag block per plan group (device WorkspaceInfo tail).
     const size_t dispatchReadySize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 8 * sizeof(uint32_t));
-    // SwiGLU-chunk counters: one 32B slot per chunk (device WorkspaceInfo tail, same order).
-    const size_t swigluDoneSize = zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES));
+    // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots (device WorkspaceInfo tail, same order).
+    const size_t swigluDoneSize =
+        zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES)) +
+        zbal::dfc::Align512(static_cast<size_t>(zbal::dfc::DfcGmm2ProgressBytes(launchedAic)));
+    // Shared-expert workspace regions appended after the routed regions; must match WorkspaceInfo and adaptor copy.
+    // The A5 fp8 mirror keeps per-32 e8m0 rows; the int8 route keeps one float scale per token row.
+    const size_t sharedAScaleRow = route.id == zbal::quant::RouteId::Mx8
+                                       ? zbal::dfc::MxScaleTensorRow(K)
+                                       : sizeof(float);
+    const size_t sharedS2ScaleRow = route.id == zbal::quant::RouteId::Mx8
+                                        ? zbal::dfc::MxScaleTensorRow(k2)
+                                        : sizeof(float);
+    size_t sharedRegionSize = zbal::dfc::Align512(static_cast<size_t>(M) * aRowBytes) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * sharedAScaleRow) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * N * TOKEN_DTYPE_BYTE_SIZE) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * permutedStride) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * sharedS2ScaleRow) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * n2 * TOKEN_DTYPE_BYTE_SIZE) +
+                              zbal::dfc::Align512(static_cast<size_t>(M) * n2 * TOKEN_DTYPE_BYTE_SIZE);
+
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize +
                           tokenPerExpertSize + perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize +
                           xScale2Size + eprCumsumSize + softFlagBaseSize +
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize;
+                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
+                          sharedRegionSize;
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
@@ -492,6 +511,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
                                  bool isWeightNz, void *tilingDevBuf, const std::string &groupName,
                                  aclrtStream stream, const CommGroupInfo &epGroupInfo, int64_t flags,
                                  int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode, float swigluLimit,
+                                 const zbal_tensor_info_t *sharedWeight1, const zbal_tensor_info_t *sharedScale1,
+                                 const zbal_tensor_info_t *sharedWeight2, const zbal_tensor_info_t *sharedScale2,
                                  const DfcW2OffloadConfig *offload)
 {
     (void)groupName;
@@ -546,6 +567,76 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     }
     if (validateRet != 0) {
         return validateRet;
+    }
+
+    // Shared-expert fusion (approach B): prefill and decode. A3 serves the int8 route on the legacy (2201)
+    // kernel; A5 serves int8 and MX fp8 on the 3510 official legs. Reject other routes.
+    const bool sharedOn = (sharedWeight1 != nullptr) || (sharedScale1 != nullptr) || (sharedWeight2 != nullptr) ||
+                          (sharedScale2 != nullptr);
+    if (sharedOn) {
+        ZBAL_VALIDATE_RETURN(sharedWeight1 != nullptr && sharedScale1 != nullptr && sharedWeight2 != nullptr &&
+                                 sharedScale2 != nullptr,
+                             "DFC shared expert needs all four tensors (sharedWeight1/sharedScale1/sharedWeight2/"
+                             "sharedScale2)",
+                             -1);
+#ifdef ZBAL_ASCEND_NPU_A5
+        ZBAL_VALIDATE_RETURN(route.id == zbal::quant::RouteId::Int8 || route.id == zbal::quant::RouteId::Mx8,
+                             "DFC A5 shared expert supports the int8 and fp8 routes only, quantMode=" << quantMode,
+                             -1);
+#else
+        ZBAL_VALIDATE_RETURN(route.id == zbal::quant::RouteId::Int8,
+                             "DFC shared expert ships for the int8 route only, quantMode=" << quantMode, -1);
+#endif
+        // Same dtypes as the routed pair; checked by element count only.
+        ZBAL_VALIDATE_RETURN(sharedWeight1->dataType == weight1->dataType,
+                             "DFC sharedWeight1 dtype mismatch, got " << sharedWeight1->dataType << ", expect "
+                                                                      << weight1->dataType, -1);
+        ZBAL_VALIDATE_RETURN(sharedWeight2->dataType == weight2->dataType,
+                             "DFC sharedWeight2 dtype mismatch, got " << sharedWeight2->dataType << ", expect "
+                                                                      << weight2->dataType, -1);
+        ZBAL_VALIDATE_RETURN(sharedScale1->dataType == scale1->dataType,
+                             "DFC sharedScale1 dtype mismatch, got " << sharedScale1->dataType << ", expect "
+                                                                     << scale1->dataType, -1);
+        ZBAL_VALIDATE_RETURN(sharedScale2->dataType == scale2->dataType,
+                             "DFC sharedScale2 dtype mismatch, got " << sharedScale2->dataType << ", expect "
+                                                                     << scale2->dataType, -1);
+        const auto numel = [](const zbal_tensor_info_t *t) -> int64_t {
+            int64_t count = 1;
+            for (uint16_t d = 0; d < t->dim; ++d) {
+                count *= static_cast<int64_t>(t->shape[d]);
+            }
+            return count;
+        };
+        const int64_t n2 = static_cast<int64_t>(dims.k);
+        const int64_t k2 = static_cast<int64_t>(dims.n) / 2;
+        const int64_t w1Expect = static_cast<int64_t>(dims.n) * static_cast<int64_t>(dims.k);
+        const int64_t w2Expect = n2 * k2;
+        ZBAL_VALIDATE_RETURN(numel(sharedWeight1) == w1Expect, "DFC sharedWeight1 numel mismatch, got "
+                                                                   << numel(sharedWeight1) << ", expect " << w1Expect,
+                             -1);
+        ZBAL_VALIDATE_RETURN(numel(sharedWeight2) == w2Expect, "DFC sharedWeight2 numel mismatch, got "
+                                                                   << numel(sharedWeight2) << ", expect " << w2Expect,
+                             -1);
+        if (route.id == zbal::quant::RouteId::Mx8) {
+            // MX fp8 keeps one e8m0 byte per 32 elements, padded to the routed Align8 scale-row slot.
+            const int64_t s1Expect = static_cast<int64_t>(dims.n) *
+                                     static_cast<int64_t>(zbal::dfc::MxScaleSlotRow(dims.k));
+            const int64_t s2Expect = n2 * static_cast<int64_t>(zbal::dfc::MxScaleSlotRow(k2));
+            ZBAL_VALIDATE_RETURN(numel(sharedScale1) >= s1Expect,
+                                 "DFC sharedScale1 numel too small for MX e8m0 rows, got " << numel(sharedScale1)
+                                                                                          << ", need " << s1Expect,
+                                 -1);
+            ZBAL_VALIDATE_RETURN(numel(sharedScale2) >= s2Expect,
+                                 "DFC sharedScale2 numel too small for MX e8m0 rows, got " << numel(sharedScale2)
+                                                                                          << ", need " << s2Expect,
+                                 -1);
+        } else {
+            ZBAL_VALIDATE_RETURN(numel(sharedScale1) >= static_cast<int64_t>(dims.n),
+                                 "DFC sharedScale1 numel too small, got " << numel(sharedScale1) << ", need " << dims.n,
+                                 -1);
+            ZBAL_VALIDATE_RETURN(numel(sharedScale2) >= n2, "DFC sharedScale2 numel too small, got "
+                                                                << numel(sharedScale2) << ", need " << n2, -1);
+        }
     }
 
     // ===== 2. Prepare: build the tiling data, prove the workspace fits, ship it to the device =====
@@ -614,6 +705,13 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.smemId = 0;  // zbal creates exactly one smem shm per process, so its id is always 0
     const bool weightUdmaSupported = info.dataOpType == ZBAL_DATA_OP_MTE;
     info.weightUdma = weightUdmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
+
+    // Shared expert (validated above): weights come via tiling.
+    info.sharedExpert = sharedOn ? 1U : 0U;
+    info.sharedW1Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedWeight1->data) : 0;
+    info.sharedS1Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedScale1->data) : 0;
+    info.sharedW2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedWeight2->data) : 0;
+    info.sharedS2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedScale2->data) : 0;
 
     auto &coc = tilingData.cocTiling;
     coc.m0 = GMM_L1M;                            // unused on device; epilogue uses a local m0=16

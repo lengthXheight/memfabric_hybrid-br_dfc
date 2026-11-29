@@ -55,7 +55,11 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
         .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine,
              py::arg("x"), py::arg("expert_ids"), py::arg("weight1"), py::arg("scale1"), py::arg("weight2"),
              py::arg("scale2"), py::arg("expert_scales"), py::arg("max_output_size"), py::arg("num_experts"),
-             py::arg("quant_mode") = 1, py::arg("swiglu_limit") = 0.0f, py::arg("scenario_mode") = 0)
+             py::arg("quant_mode") = 1, py::arg("swiglu_limit") = 0.0f, py::arg("scenario_mode") = 0,
+             py::arg("shared_weight1") = py::none(), py::arg("shared_scale1") = py::none(),
+             py::arg("shared_weight2") = py::none(), py::arg("shared_scale2") = py::none(),
+             "Fused dispatch + FFN + combine. Passing all four shared_* tensors enables the fused shared expert "
+             "(prefill int8 only).")
         .def("_register_dfc_w2_pool", &zbal::adaptor::deep_ep::Buffer::RegisterDfcW2Pool)
         .def("_clear_dfc_w2_pool", &zbal::adaptor::deep_ep::Buffer::ClearDfcW2Pool)
         .def(

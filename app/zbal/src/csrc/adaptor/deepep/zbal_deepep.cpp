@@ -205,8 +205,24 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     // Dispatch-ready handshake: one 32B flag block per plan group.
     size_t dispatchReadySize = Align512(planListCap * 8 * sizeof(uint32_t));
-    // SwiGLU-chunk counters: one 32B slot per chunk.
-    size_t swigluDoneSize = Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES));
+    // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots.
+    size_t swigluDoneSize = Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES)) +
+                            Align512(static_cast<size_t>(zbal::dfc::DfcGmm2ProgressBytes(launchedAic)));
+    // Shared-expert workspace regions (always reserved); must cover the device and host size calculations.
+    // The fp8 route keeps per-32 e8m0 rows (MxScaleTensorRow) and int8 one float per token row. This sizing
+    // path cannot see the weight dtype (int8 and fp8 carry the same 8-bit payload widths), so it reserves the
+    // wider MX scale rows for both: the surplus is M*(MxScaleTensorRow()-4) bytes, and the host validates the
+    // launch against its own route-aware requirement, so a conservative answer here is always safe.
+    const size_t sharedAScaleRow = zbal::dfc::MxScaleTensorRow(K);
+    const size_t sharedS2ScaleRow = zbal::dfc::MxScaleTensorRow(k2);
+    const size_t sharedPermutedStride = Align512(PayloadBytes(k2, route.aPayloadBits));
+    const size_t sharedRegionSize = Align512(static_cast<size_t>(M) * PayloadBytes(K, route.aPayloadBits)) +
+                                    Align512(static_cast<size_t>(M) * sharedAScaleRow) +
+                                    Align512(static_cast<size_t>(M) * N * sizeof(int16_t)) +
+                                    Align512(static_cast<size_t>(M) * sharedPermutedStride) +
+                                    Align512(static_cast<size_t>(M) * sharedS2ScaleRow) +
+                                    Align512(static_cast<size_t>(M) * K * sizeof(int16_t)) +
+                                    Align512(static_cast<size_t>(M) * K * sizeof(int16_t));
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize + xScale2Size +
@@ -214,7 +230,8 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize;
+                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
+                          sharedRegionSize;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
@@ -1036,7 +1053,9 @@ void Buffer::ClearDfcW2Pool() noexcept
 std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     const at::Tensor &x, const at::Tensor &expert_ids, const at::Tensor &weight1, const at::Tensor &scale1,
     const at::Tensor &weight2, const at::Tensor &scale2, const at::Tensor &expert_scales, int64_t max_output_size,
-    int64_t num_experts, int64_t quant_mode, float swiglu_limit, int64_t scenario_mode) const
+    int64_t num_experts, int64_t quant_mode, float swiglu_limit, int64_t scenario_mode,
+    const std::optional<at::Tensor> &shared_weight1, const std::optional<at::Tensor> &shared_scale1,
+    const std::optional<at::Tensor> &shared_weight2, const std::optional<at::Tensor> &shared_scale2) const
 {
     const zbal::quant::Route route = zbal::quant::RouteOf(quant_mode, WeightKindOfTorch(weight1.scalar_type()));
     const bool balance = EnvHelper::DfcBalanceEnabled(scenario_mode);
@@ -1046,6 +1065,21 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     CheckDfcW2(!offload || scenario_mode == 0, rank, "DFC W2 offload requires prefill, got scenario", scenario_mode);
     auto acl_stream = c10_npu::getCurrentNPUStream().stream(false);
     int64_t flags = 0;
+
+    // Shared expert: all four tensors together (int8 on A3 and A5, fp8/MX on A5; the C host gates the arch).
+    // Prefill and decode share the same fused chain; decode's one-core dispatch mirrors x's int8 quant into
+    // shared-A.
+    const bool shared_on = shared_weight1.has_value() || shared_scale1.has_value() || shared_weight2.has_value() ||
+                           shared_scale2.has_value();
+    if (shared_on) {
+        TORCH_CHECK(shared_weight1.has_value() && shared_scale1.has_value() && shared_weight2.has_value() &&
+                    shared_scale2.has_value(),
+                    "dispatch_ffn_combine: shared expert needs all four tensors "
+                    "(shared_weight1/shared_scale1/shared_weight2/shared_scale2)");
+        TORCH_CHECK(route.id == zbal::quant::RouteId::Int8 || route.id == zbal::quant::RouteId::Mx8,
+                    "dispatch_ffn_combine: shared expert ships for the int8 and fp8 routes only, quant_mode=",
+                    quant_mode);
+    }
 
     int64_t bs = x.size(0);
     int64_t h = x.size(1);
@@ -1114,6 +1148,13 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     auto output_info = transfer_tensor_info(output);
     auto expert_token_nums_info = transfer_tensor_info(expert_token_nums);
     auto workspace_info = transfer_tensor_info(workspace);
+    // Shared expert weights are read locally only (no peer GVA prefetch), so they need no symmetric-pool checks.
+    // Empty when the shared branch is off, so the launch hands over nullptr; captured by value to survive the
+    // queued handler outliving this frame.
+    auto shared_weight1_info = shared_on ? std::make_optional(transfer_tensor_info(*shared_weight1)) : std::nullopt;
+    auto shared_scale1_info = shared_on ? std::make_optional(transfer_tensor_info(*shared_scale1)) : std::nullopt;
+    auto shared_weight2_info = shared_on ? std::make_optional(transfer_tensor_info(*shared_weight2)) : std::nullopt;
+    auto shared_scale2_info = shared_on ? std::make_optional(transfer_tensor_info(*shared_scale2)) : std::nullopt;
 
     const bool is_weight_nz = route.launchWeightNz;
     const bool is_transpose_b = route.launchTransposeB;
@@ -1126,12 +1167,17 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
                                      scale2_info, expert_scales_info, output_info, expert_token_nums_info,
                                      workspace_info, max_output_size, num_experts, quant_mode, is_transpose_b,
                                      is_weight_nz, acl_stream, flags, workspaceBytes, scenario_mode, swiglu_limit,
+                                     shared_weight1_info, shared_scale1_info, shared_weight2_info, shared_scale2_info,
                                      offload, launch_ret]() mutable -> int {
         auto comm = reinterpret_cast<zbal::operators::Communicator *>(comm_);
         *launch_ret = comm->DispatchFFNCombine(
             &x_info, &weight1_info, &weight2_info, &expert_ids_info, &scale1_info, &scale2_info, &expert_scales_info,
             &output_info, &expert_token_nums_info, &workspace_info, max_output_size, num_experts, quant_mode,
             is_transpose_b, is_weight_nz, acl_stream, flags, workspaceBytes, swiglu_limit, scenario_mode,
+            shared_weight1_info ? &*shared_weight1_info : nullptr,
+            shared_scale1_info ? &*shared_scale1_info : nullptr,
+            shared_weight2_info ? &*shared_weight2_info : nullptr,
+            shared_scale2_info ? &*shared_scale2_info : nullptr,
             offload ? &*offload : nullptr);
         return *launch_ret;
     };

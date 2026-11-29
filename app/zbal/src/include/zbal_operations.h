@@ -337,6 +337,17 @@ int32_t zbal_combine_low_latency(const zbal_tensor_info_t *expandX, const zbal_t
  * @param workspaceBytes      [in] true workspace byte count; <=0 falls back to workspace->shape[0]
  * @param scenarioMode        [in] scenario policy: 0 = prefill, 1 = decode
  * @param swigluLimit         [in] W4A8 gate upper/up symmetric clamp; finite >= 0, 0 disables
+ * @param sharedWeight1       [in] optional shared-expert w1: one routed expert slice of weight1, same shape and
+ *                             format as weight1 ([h, ffnDim] on int8, [ffnDim, h] on A5 fp8); all four shared_*
+ *                             tensors are needed to enable the branch (prefill int8 on A3, prefill fp8/MX on A5),
+ *                             nullptr disables it
+ * @param sharedScale1        [in] optional shared-expert w1 scales: [ffnDim] per-channel on int8, or e8m0 rows
+ *                             [ffnDim, Align8(h/32)] on A5 fp8
+ * @param sharedWeight2       [in] optional shared-expert w2: one routed expert slice of weight2, same shape and
+ *                             format as weight2 ([ffnDim/2, h] on int8, [h, ffnDim/2] on A5 fp8). Only the element
+ *                             count is checked, so a transposed copy is accepted and computes garbage
+ * @param sharedScale2        [in] optional shared-expert w2 scales: [h] per-channel on int8, or e8m0 rows
+ *                             [h, Align8((ffnDim/2)/32)] on A5 fp8
  * @return 0 if successful
  */
 int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor_info_t *weight1,
@@ -346,7 +357,11 @@ int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor
                                   const zbal_tensor_info_t *expertTokenNums, const zbal_tensor_info_t *workspace,
                                   int64_t maxOutputSize, int64_t numExperts, int64_t quantMode, int64_t isTransposeB,
                                   int64_t isWeightNz, zbal_comm_t comm, aclrtStream stream, int64_t flags,
-                                  int64_t workspaceBytes, int64_t scenarioMode = 0, float swigluLimit = 0.0f);
+                                  int64_t workspaceBytes, int64_t scenarioMode = 0, float swigluLimit = 0.0f,
+                                  const zbal_tensor_info_t *sharedWeight1 = nullptr,
+                                  const zbal_tensor_info_t *sharedScale1 = nullptr,
+                                  const zbal_tensor_info_t *sharedWeight2 = nullptr,
+                                  const zbal_tensor_info_t *sharedScale2 = nullptr);
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 #ifdef __cplusplus

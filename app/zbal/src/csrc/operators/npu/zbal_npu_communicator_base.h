@@ -88,7 +88,9 @@ public:
         const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
         const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
         bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-        float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept override;
+        float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
+        const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
+        const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload) noexcept override;
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 
 protected:

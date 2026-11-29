@@ -118,7 +118,8 @@ struct Legs {
                                             __gm__ int8_t *bSlab, __gm__ uint64_t *qScale, __gm__ half *cSlab,
                                             bool bypassL2, uint32_t coreIdx, uint32_t coreNum,
                                             uint32_t &startCoreIdx, bool isGmm2,
-                                            uint32_t tileM, uint32_t tileN, int32_t expertPerRank = 0)
+                                            uint32_t tileM, uint32_t tileN, int32_t expertPerRank = 0,
+                                            bool bypassA = false)
     {
         const uint32_t mTotal = problemShape.m();
         const uint32_t nTotal = problemShape.n();
@@ -134,6 +135,10 @@ struct Legs {
         }
         AscendC::GlobalTensor<int8_t> ogmA;
         ogmA.SetGlobalBuffer(aRows);
+        if (bypassA) {
+            // Shared A was just MTE3-written by the AIV quant/SwiGLU; bypass L2 so no stale line is read back.
+            ogmA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        }
         AscendC::GlobalTensor<half> ogmC;
         ogmC.SetGlobalBuffer(cSlab);
         // Combine reader sits on another block and sees only GM, so the fixpipe write bypasses this AIC's L2.

@@ -50,6 +50,14 @@ struct DispatchFFNCombineInfo {
     uint32_t w2OffloadRatio;   // 0..100: trailing groups served from the pool
     uint64_t w2PoolGva;        // this rank's host-pool w2 region base
     uint64_t w2PoolS2Gva;      // this rank's host-pool scale2 region base
+    // Shared-expert fusion (approach B): 1 = enabled, 0 = routed only. int8 on A3/A5, MX fp8 on A5.
+    uint32_t sharedExpert;
+    // Shared weights reuse the routed weight layout of the active route: int8 [K, N] / [k2, n2], A5 fp8 [N, K] /
+    // [n2, k2]. A5 scales are e8m0 rows padded to Align8(ceil(K, 32)) / Align8(ceil(k2, 32)).
+    uintptr_t sharedW1Gva;  // shared expert w1 device GVA
+    uintptr_t sharedS1Gva;  // shared expert w1 scales
+    uintptr_t sharedW2Gva;  // shared expert w2 device GVA
+    uintptr_t sharedS2Gva;  // shared expert w2 scales
 };
 
 struct CoCTiling {

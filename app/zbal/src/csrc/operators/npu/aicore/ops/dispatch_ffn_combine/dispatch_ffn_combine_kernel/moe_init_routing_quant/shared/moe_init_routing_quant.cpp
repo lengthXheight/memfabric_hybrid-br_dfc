@@ -37,8 +37,9 @@ __aicore__ inline void moe_init_routing_quant(GM_ADDR x, GM_ADDR expertIdx, GM_A
                                               GM_ADDR expandedRowIdx, GM_ADDR expertTokensCountOrCumsum,
                                               GM_ADDR expertTokensBeforeCapacity, GM_ADDR dynamicQuantScale,
                                               GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData,
-                                              uint64_t tilingKey, __gm__ uint64_t *profBuf = nullptr,
-                                              uint64_t profTracePerCore = 0)
+                                              uint64_t tilingKey, GM_ADDR sharedAGm = nullptr,
+                                              GM_ADDR sharedScaleGm = nullptr, bool sharedExpert = false,
+                                              __gm__ uint64_t *profBuf = nullptr, uint64_t profTracePerCore = 0)
 {
     if (g_coreType == AIC) {
         return;
@@ -56,12 +57,12 @@ __aicore__ inline void moe_init_routing_quant(GM_ADDR x, GM_ADDR expertIdx, GM_A
         if (tilingKey == 23000) {
             MoeFullLoadDynamicMxQuant<DTYPE_X, fp8_e4m3fn_t> op;
             op.Init(x, expertIdx, expandedX, expandedRowIdx, expertTokensCountOrCumsum, scale, dynamicQuantScale,
-                    workspace, tilingData, &sortPipe);
+                    workspace, tilingData, &sortPipe, sharedAGm, sharedScaleGm, sharedExpert);
             op.Process();
         } else {
             MoeFullLoadDynamicMxQuant<DTYPE_X, fp8_e5m2_t> op;
             op.Init(x, expertIdx, expandedX, expandedRowIdx, expertTokensCountOrCumsum, scale, dynamicQuantScale,
-                    workspace, tilingData, &sortPipe);
+                    workspace, tilingData, &sortPipe, sharedAGm, sharedScaleGm, sharedExpert);
             op.Process();
         }
         sortPipe.Destroy();
@@ -73,7 +74,7 @@ __aicore__ inline void moe_init_routing_quant(GM_ADDR x, GM_ADDR expertIdx, GM_A
         TPipe sortPipe;
         MoeFullLoadDynamicInt8Quant<DTYPE_X> op;
         op.Init(x, expertIdx, expandedX, expandedRowIdx, expertTokensCountOrCumsum, scale, dynamicQuantScale, workspace,
-                tilingData, &sortPipe);
+                tilingData, &sortPipe, sharedAGm, sharedScaleGm, sharedExpert);
         op.Process();
         sortPipe.Destroy();
         return;
@@ -126,7 +127,7 @@ __aicore__ inline void moe_init_routing_quant(GM_ADDR x, GM_ADDR expertIdx, GM_A
         TPipe gatherPipe;
         MoeGatherDynamicInt8Quant<DTYPE_X> gatherDynamicInt8QuantOp;
         gatherDynamicInt8QuantOp.Init(x, scale, expandedRowIdx, expandedX, dynamicQuantScale, workspace, tilingData,
-                                      &gatherPipe);
+                                      &gatherPipe, sharedAGm, sharedScaleGm, sharedExpert);
         gatherDynamicInt8QuantOp.Process();
         gatherPipe.Destroy();
         zbal::ZBAL_PROF_STOP_LANE(profBuf, profTracePerCore, profLane, ZBAL_PROF_DFC_INIT_GATHER);
@@ -138,11 +139,13 @@ __aicore__ inline void moe_init_routing_quant(GM_ADDR x, GM_ADDR expertIdx, GM_A
         TPipe gatherPipe;
         if (tilingKey == 13000 || tilingKey == 13010) {
             MoeGatherDynamicMxQuant<DTYPE_X, fp8_e4m3fn_t> gatherDynamicMxQuantOp;
-            gatherDynamicMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe);
+            gatherDynamicMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe,
+                                        sharedAGm, sharedScaleGm, sharedExpert);
             gatherDynamicMxQuantOp.Process();
         } else {
             MoeGatherDynamicMxQuant<DTYPE_X, fp8_e5m2_t> gatherDynamicMxQuantOp;
-            gatherDynamicMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe);
+            gatherDynamicMxQuantOp.Init(x, scale, expandedRowIdx, expandedX, workspace, tilingData, &gatherPipe,
+                                        sharedAGm, sharedScaleGm, sharedExpert);
             gatherDynamicMxQuantOp.Process();
         }
         gatherPipe.Destroy();

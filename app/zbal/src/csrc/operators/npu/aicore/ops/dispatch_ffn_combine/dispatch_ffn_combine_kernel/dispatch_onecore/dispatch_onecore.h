@@ -11,6 +11,8 @@
  */
 
 // Two-pass counting sort on one AIV core (no mrgsort); fullload contract: expandedX stride cols+512, count window.
+// Shared expert: the prefill gather mirrors x's routed quant into shared-A; decode quantizes here instead, so this
+// stage writes the same dense [m, K] int8 mirror plus the per-token scale once per token row.
 
 #ifndef ZBAL_DFC_DISPATCH_ONECORE_H
 #define ZBAL_DFC_DISPATCH_ONECORE_H
@@ -59,6 +61,15 @@ struct DispatchOneCore {
         expandedRowIdxTensor.SetGlobalBuffer(expandedRowIdxGm);
         GlobalTensor<int32_t> windowTensor;
         windowTensor.SetGlobalBuffer(windowGm);
+        // Shared expert: prefill's gather mirrors x into shared-A while quantizing; decode has no gather, so the
+        // one-core stage publishes the same dense [m, K] int8 rows and per-token scales the shared GMM1 consumes.
+        const bool mirrorShared = params.sharedExpert != 0;
+        GlobalTensor<int8_t> sharedATensor;
+        GlobalTensor<float> sharedScaleTensor;
+        if (mirrorShared) {
+            sharedATensor.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared));
+            sharedScaleTensor.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspaceInfo.ptrASharedScale));
+        }
 
         TPipe pipe;
         TQue<QuePosition::VECIN, 1> idxInQueue;
@@ -153,6 +164,15 @@ struct DispatchOneCore {
                         QuantRow(srcRow, cols, rowT2, rowF32, tmpF32, rowHalf, rowI8, xTensor);
                         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
                         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                        // One mirror per token row (rows repeat across slots): int8 payload at [row, K] and the
+                        // float scale QuantRow parked at byte cols, same contract as the prefill int8 gather.
+                        if (mirrorShared) {
+                            LocalTensor<float> scaleLocal = rowI8[cols].template ReinterpretCast<float>();
+                            DataCopyExtParams mirrorRowParams{1, static_cast<uint32_t>(cols), 0, 0, 0};
+                            DataCopyPad(sharedATensor[srcRow * cols], rowI8, mirrorRowParams);
+                            DataCopyExtParams mirrorScaleParams{1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+                            DataCopyPad(sharedScaleTensor[srcRow], scaleLocal, mirrorScaleParams);
+                        }
                         cachedRow = srcRow;
                     }
                     DataCopyPad(expandedXTensor[static_cast<int64_t>(dest) * (cols + 512)], rowI8, xOutParams);

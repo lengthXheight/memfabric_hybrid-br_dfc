@@ -165,12 +165,18 @@ public:
         const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
         const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
         bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-        float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept override
+        float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
+        const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
+        const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload) noexcept override
     {
         (void)workspaceBytes;
         (void)scenarioMode;
         (void)swigluLimit;
         (void)offload;
+        (void)sharedWeight1;
+        (void)sharedScale1;
+        (void)sharedWeight2;
+        (void)sharedScale2;
         (void)x;
         (void)weight1;
         (void)weight2;
@@ -188,6 +194,10 @@ public:
         (void)isWeightNz;
         (void)stream;
         (void)flags;
+        (void)sharedWeight1;
+        (void)sharedScale1;
+        (void)sharedWeight2;
+        (void)sharedScale2;
 
         return Z_OK;
     }

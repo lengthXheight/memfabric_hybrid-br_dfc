@@ -365,7 +365,9 @@ int32_t Communicator::DispatchFFNCombine(
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-    float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload)
+    float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
+    const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
+    const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload)
 {
     // swigluLimit is a W4A8-only clamp: finite, non-negative, and zero on every other route.
     ZBAL_VALIDATE_RETURN(std::isfinite(swigluLimit), "DFC swigluLimit non-finite=" << swigluLimit, Z_INVALID_PARAM);
@@ -392,7 +394,8 @@ int32_t Communicator::DispatchFFNCombine(
 
     return LaunchDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                     workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz,
-                                    stream, flags, workspaceBytes, swigluLimit, scenarioMode, offload);
+                                    stream, flags, workspaceBytes, swigluLimit, scenarioMode, sharedWeight1,
+                                    sharedScale1, sharedWeight2, sharedScale2, offload);
 }
 #endif // ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED
 } // namespace operators

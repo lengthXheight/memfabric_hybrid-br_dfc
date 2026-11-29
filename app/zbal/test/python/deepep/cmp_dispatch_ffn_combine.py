@@ -16,6 +16,8 @@ runs second via init_dist("zbal").  Results merged into a single report.
 Usage:
   python cmp_dispatch_ffn_combine.py                                # DSv3-style
   python cmp_dispatch_ffn_combine.py -p 4 -t 32 --hidden 2048 --ffn-dim 1536 -e 64 -k 8
+  python cmp_dispatch_ffn_combine.py --backend zbal-dfc --perf-compare-shared -t 32   # serial vs fused
+  bash run_shared_compare.sh 0,1,2,3,4,5,6,7                        # shared-expert sweep driver
   ZBAL_DFC_BALANCE=0 python cmp_dispatch_ffn_combine.py ...         # prefill expert balance off
                                                                    # (unset -> on, decode always off)
 """
@@ -36,7 +38,7 @@ import torch
 import torch.distributed as dist
 import torch_npu
 
-from utils import bench_kineto, hash_tensor, init_dist
+from utils import bench_kineto, calc_diff, hash_tensor, init_dist
 from fp4_reference import fp4_roundtrip, prepare_w1_fp4, self_check_fp4
 
 torch_npu.npu.config.allow_internal_format = True
@@ -300,6 +302,17 @@ def _zn_swizzle_into(dst_flat, src2d):
     k, n = src2d.shape
     assert k % 16 == 0 and n % 32 == 0, f"zN swizzle needs K%16==0/N%32==0, got K={k} N={n}"
     dst_flat.view(n // 32, k // 16, 16, 32).copy_(src2d.view(k // 16, 16, n // 32, 32).permute(2, 0, 1, 3))
+
+
+def _zn_unswizzle(payload2d):
+    """Inverse of _zn_swizzle_into: rebuild one expert's logical [K, N] weights from its zN bytes.
+
+    The kernel ABI payload is zN-swizzled, so its bytes are not indexable as [K, N]; aclnn
+    grouped matmul (the standalone shared-expert arm) needs the logical matrix back.
+    """
+    k, n = payload2d.shape
+    assert k % 16 == 0 and n % 32 == 0, f"zN unswizzle needs K%16==0/N%32==0, got K={k} N={n}"
+    return payload2d.reshape(n // 32, k // 16, 16, 32).permute(1, 2, 0, 3).reshape(k, n).contiguous()
 
 
 def _zn_payload_into(dst, src):
@@ -656,7 +669,8 @@ def reference_swiglu(y):
 
 
 def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_w1_bank=None, x_mx=None,
-                           fp8_w2_bank=None, return_pairs=False, rank=None, dtype_aligned=False):
+                           fp8_w2_bank=None, return_pairs=False, rank=None, dtype_aligned=False,
+                           shared_bank=None):
     """Pure-torch fp32 reference of the dispatch_ffn_combine math chain.
 
     bank: rank_q -> (w1 int8 [nle,h,ffn], s1_f [nle,ffn], w2 [nle,ffn//2,h],
@@ -668,7 +682,10 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
     int8 w1/w2) and x_mx (MX-quantize-dequant emulated x). The GMM2 leg
     mirrors the kernel's full fp8 chain: the SwiGLU output is MX-emulated
     before @ dequant-w2.  Experts run one owner and one expert at a time, keeping weight transforms
-    lazy to bound the transient fp32 working set."""
+    lazy to bound the transient fp32 working set.
+
+    shared_bank: (w1 [h,ffn], s1 [ffn], w2 [ffn//2,h], s2 [h]) of the fused shared expert, applied once
+    per token without routing weight (int8 on A3 and A5, MX fp8 on A5)."""
     # A3's device-side fp32 reference faults (507057) after the exact DFC op - run on host there.
     use_cpu = reference_on_cpu()
     out_dev = x.device
@@ -765,6 +782,24 @@ def reference_dispatch_ffn(x, eid, esc, bank, num_ranks, nle, fp8_fmt=None, fp8_
             if fp8_w2_bank is not None:
                 fp8_w2_bank.pop(q, None)
             torch.npu.empty_cache()
+    if shared_bank is not None:
+        # Shared expert: every token takes this rank's expert-0 weights once, without routing weight.
+        if fp8_fmt is None:
+            w1_s, s1_s, w2_s, s2_s = (t.to(device=dev, dtype=torch.float32) for t in shared_bank)
+            y1_s = (src @ w1_s) * s1_s
+            hid_s = reference_swiglu(y1_s)
+            out += (hid_s @ w2_s) * s2_s
+        else:
+            # A5 MXFP8: weights, A and the SwiGLU output all carry a per-32 e8m0 round-trip,
+            # so mirror the routed leg's dequant-quant chain instead of folding scales.
+            w1s = (shared_bank[0].to(device=dev, dtype=torch.float32)
+                   * shared_bank[1].to(device=dev, dtype=torch.float32).unsqueeze(0))
+            w2s = (shared_bank[2].to(device=dev, dtype=torch.float32)
+                   * shared_bank[3].to(device=dev, dtype=torch.float32).unsqueeze(0))
+            w1_s = mx_quant_along(w1s, fp8_fmt, axis=0)[2]
+            w2_s = mx_quant_along(w2s, fp8_fmt, axis=0)[2]
+            hid_s = mx_quant_along(reference_swiglu(src @ w1_s), fp8_fmt, axis=1)[2]
+            out += hid_s @ w2_s
     if use_cpu:
         out = out.to(out_dev)
         if contribs is not None:
@@ -1126,8 +1161,10 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     esc = torch.full((bs, tk), 0.25, dtype=torch.float32, device="npu")
     amp = torch.ones(bs, dtype=torch.float32)
     if family == "mixed":
-        amp = torch.where(torch.arange(bs) % 3 == 2, torch.zeros(bs), torch.ones(bs))
-        esc = (0.25 * 2.0 ** (torch.arange(tk, device="npu") % 3)).repeat(bs, 1)
+        # Same bf16 default dtype hazard as esc below: amp feeds unit-weight terms that land in fp32 accumulators.
+        amp = torch.where(torch.arange(bs) % 3 == 2, torch.zeros(bs), torch.ones(bs)).to(torch.float32)
+        # The bf16 default dtype makes the scalar-promoted powers bf16; the op's ABI requires fp32 weights.
+        esc = (0.25 * 2.0 ** (torch.arange(tk, device="npu") % 3)).repeat(bs, 1).to(torch.float32)
     # The hot-column write must be dtype-uniform: aclnnIndexPutImpl rejects a
     # tensor value whose dtype differs from self on both SoCs' op-plugin builds
     # (A5 EZ1001, A3 ERR01002), so cast to X_DTYPE before the write. Under the
@@ -1185,12 +1222,13 @@ def _exact_pack(w1, w2, nle, h, ffn):
     return w1p, s1, w2p, s2
 
 
-def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, cols2=None):
+def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, cols2=None, shared=False):
     """Closed-form expected output, from the construction formulas alone.
     Per pick (t, s) the contribution is esc[t,s] * amp[t] * unit, at column
     enc(p_t, gl) (sign-flipped by column parity when col_sign); cols2 adds the
     sat family's secondary hot at AMP/2. Base-family values stay bit-identical
-    to the constant-weight form (esc=0.25 and amp=1 multiply by exact ones)."""
+    to the constant-weight form (esc=0.25 and amp=1 multiply by exact ones).
+    shared adds the shared expert's one-per-token unit-weight term."""
     g2 = ffn // 2
     m = g2 // nle
     gl = eid.to(torch.int64) % nle
@@ -1211,6 +1249,13 @@ def _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle, col_sign=False, c
             w_ = w_ * torch.where(gl % 2 == 0, 1.0, -1.0)
         flat = (torch.arange(bs, device="npu").unsqueeze(1) * h + q_).flatten()
         exp.view(-1).index_add_(0, flat, w_.flatten())
+    if shared:
+        # Shared expert == local expert 0 taken once per token with weight unit*amp (same column and parity flip).
+        q0 = (cols.to(torch.int64) % m) * nle
+        w0 = par["unit"] * amp
+        if col_sign:
+            w0 = w0 * torch.where(q0 % 2 == 0, 1.0, -1.0)
+        exp.view(-1).index_add_(0, torch.arange(bs, device="npu") * h + q0, w0)
     return exp.to(X_DTYPE)
 
 
@@ -1377,13 +1422,19 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
 
     if offload:
         buf.prepare_host_w2(w2p, s2)
+    # Shared expert: local expert 0 doubles as the shared slab.
+    shared_kwargs = {}
+    if args.shared_expert:
+        shared_kwargs = dict(shared_weight1=w1p[0], shared_scale1=s1[:ffn],
+                             shared_weight2=w2p[0], shared_scale2=s2[:h])
 
     def fn(synchronize_ranks=True):
         if synchronize_ranks:
             dist.barrier()
         return buf.dispatch_ffn_combine(x=x, topk_idx=eid, weight1=w1p, scale1=s1, weight2=w2p, scale2=s2,
                                         topk_weights=esc, max_output_size=maxout, num_experts=ne,
-                                        quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT)
+                                        quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT,
+                                        **shared_kwargs)
 
     fn()  # warmup call discarded (first-call workspace state is a known bug class)
     torch.npu.synchronize()
@@ -1400,7 +1451,8 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
     got, tok_nums = out[0].contiguous(), out[1].to(torch.int64)
     exp = _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle,
                           col_sign=(args.exact_family == "mixed"),
-                          cols2=(cols - 1 if args.exact_family == "sat" else None))
+                          cols2=(cols - 1 if args.exact_family == "sat" else None),
+                          shared=args.shared_expert)
     bad = int((got != exp).sum())
     exp_counts = full_counts[rank * nle:(rank + 1) * nle]
     counts_bad = int((tok_nums != exp_counts.to(tok_nums.device)).sum())
@@ -1421,6 +1473,7 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
     flavor = (("w4a8" if W4A8 else W1_FP8_FMT if W1_FP8_FMT is not None else "int8")
               + ("+bal" if BALANCE_ON else "")
               + (f"+{args.exact_family}" if args.exact_family != "base" else "")
+              + ("+shared" if args.shared_expert else "")
               + (f"+{pattern}" if pattern is not None else ""))
     xdtype = "fp16" if X_DTYPE == torch.float16 else "bf16"
     verdict = "PASS" if bad == 0 and counts_bad == 0 else "FAIL"
@@ -1946,6 +1999,315 @@ def run_sglang_ag_rs(local_rank, num_local_ranks, args):
 # ---------------------------------------------------------------------------
 # Step 2: zbal backends
 # ---------------------------------------------------------------------------
+# v2's optional kwargs and compiled binaries differ per SoC/build. Facts learned the hard way:
+#   * dequant_dtype must always be passed (its default is a Byte sentinel that fails validation);
+#   * weight must be 3-D [groups, K, N], and weight_scale a 2-D [groups, N] block;
+#   * the fused int8 kernel is not built for every layout ("Cannot find binary for op
+#     GroupedMatmulSwigluQuantV2"), while the ND variant at least clears parameter checks.
+# So walk form x weight-layout once, ending in the split recipe run_deep_ep_staged falls back to.
+_SHARED_GMM1_FORMS = (
+    ("kw_dequant", dict(dequant_mode=0, dequant_dtype=torch.float32)),
+    ("kw_a5", dict(dequant_mode=0, dequant_dtype=torch.float32, quant_mode=0,
+                   quant_dtype=torch.int8)),
+    ("kw_a3", dict(dequant_mode=0)),
+)
+_shared_gmm1_pick = {"idx": 0, "done": False, "impls": None}
+
+
+def _shared_gmm1_attempts(forced):
+    if forced == "split":
+        return [("split", None, True)]
+    attempts = []
+    for name, form in _SHARED_GMM1_FORMS:
+        # nz pins the fused op to the zN payload the DFC kernel itself consumes, so the
+        # operator never has to turn ND into NZ on every call; auto probes ND first.
+        if forced != "nz":
+            attempts.append((f"{name}/nd", form, False))
+        attempts.append((f"{name}/nz", form, True))
+    if forced != "fused":
+        attempts.append(("split", None, True))
+    return attempts
+
+
+def _shared_gmm1_run(x_i8, layout, x_scale, group_list, form, use_nz):
+    if form is not None:
+        return torch_npu.npu_grouped_matmul_swiglu_quant_v2(
+            x=x_i8, weight=[layout["w1_nz"] if use_nz else layout["w1_nd"]],
+            weight_scale=[layout["s1"].reshape(1, -1)], x_scale=x_scale,
+            group_list_type=1, group_list=group_list, **form)
+    # split: int8 GMM1 (NZ weights) + npu_dequant_swiglu_quant, same as the staged fallback.
+    h = torch_npu.npu_grouped_matmul(
+        x=[x_i8], weight=[layout["w1_nz"]], split_item=2, group_list_type=1, group_type=0,
+        group_list=group_list, output_dtype=torch.int32)[0]
+    # Same per-group 2-D scale layout staged uses; group_index is rejected with a 1-D scale.
+    return torch_npu.npu_dequant_swiglu_quant(
+        x=h, weight_scale=layout["s1"].reshape(1, -1), activation_scale=x_scale, bias=None,
+        quant_scale=None, quant_offset=None, group_index=group_list,
+        activate_left=True, quant_mode=1)
+
+
+def _shared_gmm1_swiglu(x_i8, layout, x_scale, group_list):
+    """GMM1 + SwiGLU + per-token INT8 quant; resolves the working impl on the first call."""
+    pick = _shared_gmm1_pick
+    if pick["done"]:
+        _, form, use_nz = pick["impls"][pick["idx"]]
+        return _shared_gmm1_run(x_i8, layout, x_scale, group_list, form, use_nz)
+    if pick["impls"] is None:
+        # ZBAL_SHARED_GMM1=split|fused|nz|auto (split/fused/nz pin one recipe; auto probes).
+        forced = os.environ.get("ZBAL_SHARED_GMM1", "auto").strip().lower() or "auto"
+        pick["impls"] = _shared_gmm1_attempts(forced)
+    # One-shot snapshot: aclnn parameter errors (EZ00xx/161002) always name one of these.
+    logging.info(f"[shared] gmm1 probe x={x_i8.dtype}{tuple(x_i8.shape)} "
+                 f"x_scale={x_scale.dtype}{tuple(x_scale.shape)} "
+                 f"w1_nz={layout['w1_nz'].dtype}{tuple(layout['w1_nz'].shape)} "
+                 f"s1={layout['s1'].dtype}{tuple(layout['s1'].shape)} "
+                 f"group_list={group_list.dtype}{tuple(group_list.shape)}")
+    last = None
+    while pick["idx"] < len(pick["impls"]):
+        name, form, use_nz = pick["impls"][pick["idx"]]
+        try:
+            out = _shared_gmm1_run(x_i8, layout, x_scale, group_list, form, use_nz)
+        except (RuntimeError, TypeError) as exc:
+            # Keep the aclnn tail: it names the offending parameter or the missing kernel.
+            logging.warning(f"[shared] gmm1 impl '{name}' rejected: "
+                            f"{' '.join(str(exc).split())[:1000]}")
+            last = exc
+            pick["idx"] += 1
+            continue
+        logging.info(f"[shared] gmm1 impl={name}")
+        pick["done"] = True
+        return out
+    raise last
+
+
+def _unpack_int64_scale(packed):
+    """zbal/DFC ABI carries each float32 scale as an int64 bit-cast; ops want float32 back."""
+    return packed.to(torch.int32).view(torch.float32).contiguous()
+
+
+_SHARED_LAYOUT_CACHE = {}
+
+
+def _shared_layout(w1, s1, w2, s2, out_dtype):
+    """Per-call ABI conversion, cached by tensor identity so the timed loop stays clean.
+
+    Both are aclnn parameter rules rather than perf knobs: weights must be 3-D [1, K, N]
+    (a plain 2-D ND weight trips EZ1001 "weight[0] dim num should be 3"), and the packed
+    int64 scales must be real float32. NZ variants are built too, since which weight
+    layout the fused kernel has a binary for depends on the SoC.
+    """
+    key = (w1.data_ptr(), s1.data_ptr(), w2.data_ptr(), s2.data_ptr(), out_dtype)
+    hit = _SHARED_LAYOUT_CACHE.get(key)
+    if hit is None:
+        w1_3d = w1.unsqueeze(0).contiguous()
+        w2_3d = w2.unsqueeze(0).contiguous()
+        hit = {
+            "w1_nd": w1_3d,
+            "w1_nz": torch_npu.npu_format_cast(w1_3d, 29),
+            "s1": _unpack_int64_scale(s1),
+            "w2_nd": w2_3d,
+            "w2_nz": torch_npu.npu_format_cast(w2_3d, 29),
+            "s2": _unpack_int64_scale(s2).to(out_dtype),
+        }
+        _SHARED_LAYOUT_CACHE.clear()
+        _SHARED_LAYOUT_CACHE[key] = hit
+    return hit
+
+
+def standalone_shared_expert(x, w1, s1, w2, s2):
+    """sglang-style standalone shared expert: dense MLP over all local tokens.
+
+    Mirrors the model-layer path the DFC kernel replaces: per-token INT8 quant
+    (the same 127/amax recipe as the dispatch stage), one-group GMM1 + SwiGLU +
+    INT8 quant, then GMM2 + per-token dequant. w1/w2 are local expert 0's plain
+    ND weights, s1/s2 its int64-packed per-channel scales.
+    """
+    layout = _shared_layout(w1, s1, w2, s2, x.dtype)
+    # dst_type must be explicit: some builds default npu_dynamic_quant to uint8.
+    x_i8, x_scale = torch_npu.npu_dynamic_quant(x, dst_type=torch.int8)
+    if x_i8.dtype != torch.int8:
+        # Same 8-bit payload, reinterpret in place: A8W8 grouped matmul only takes qint8.
+        x_i8 = x_i8.view(torch.int8)
+    x_scale = x_scale.reshape(-1).to(torch.float32)
+    group_list = torch.tensor([x.shape[0]], dtype=torch.int64, device=x.device)
+    hidden, hidden_scale = _shared_gmm1_swiglu(x_i8, layout, x_scale, group_list)
+    # WeightNz grouped matmul wants a 2-D [groups, N] per-channel scale in the output dtype
+    # (float32 scale with a bf16/fp16 output is rejected), same layout staged applies for int8.
+    return torch.ops.npu.npu_grouped_matmul(
+        x=[hidden], weight=[layout["w2_nz"]], scale=[layout["s2"].reshape(1, -1)],
+        per_token_scale=[hidden_scale],
+        split_item=2, group_list_type=1, group_type=0, group_list=group_list,
+        output_dtype=x.dtype)[0]
+
+
+def _shared_float_ref(x, w1, s1, w2, s2):
+    """Float32 oracle for the shared MLP: INT8 quantization error excluded, layout errors exposed.
+
+    Same math the fused epilogue states: y1 = (x @ W1) * s1, SwiGLU on the two halves of y1,
+    y2 = (SwiGLU @ W2) * s2. Only used on the parity-failure path, never on the timed arms.
+    """
+    g2 = w1.shape[1] // 2
+    y1 = (x.float() @ w1.float()) * s1
+    hidden = torch.nn.functional.silu(y1[:, :g2]) * y1[:, g2:]
+    return (hidden @ w2.float()) * s2
+
+
+def shared_gmm1_name():
+    """Resolved standalone GMM1 recipe ('kw_dequant/nz', 'split', ...); '-' before the probe."""
+    pick = _shared_gmm1_pick
+    if pick["done"] and pick["impls"]:
+        return pick["impls"][pick["idx"]][0]
+    return "-"
+
+
+def _arm_us(fn, num_iters):
+    """Mean device-timeline interval (µs) of one fn() call, barrier excluded.
+
+    The per-iteration dist.barrier() sits outside the measured event pair, so it never
+    enters the number while the ranks still start every iteration together. This is the
+    same accounting deep-ep-staged uses per stage, and unlike a profiler pass it costs one
+    forward sweep and cannot pick up msprof housekeeping (Computing / DAVID_EVENT_*).
+    """
+    evs = [[torch.npu.Event(enable_timing=True) for _ in range(2)] for _ in range(num_iters)]
+    for ev in evs:
+        dist.barrier()
+        ev[0].record()
+        fn()
+        ev[1].record()
+    torch.npu.synchronize()
+    return sum(ev[0].elapsed_time(ev[1]) for ev in evs) * 1e3 / num_iters
+
+
+def run_shared_compare(rank, num_ranks, args, buf, x, eid, esc, w1_nz, s1, w2_nz, s2, max_out, ne):
+    """Time serial (shared MLP + DFC + add) against the fused shared-expert DFC.
+
+    Both arms consume byte-identical x/routing/weights (local expert 0 doubles as
+    the shared slab in each) and carry one dist.barrier() per iteration, recorded
+    outside the timed event pair, so the delta is the fusion gain rather than a
+    launch/topology difference.
+    """
+    h, ffn = args.hidden, args.ffn_dim
+    # The op ABI stores zN-swizzled weight bytes, so the standalone arm must un-swizzle expert 0
+    # back to the logical [K, N] matrix before handing it to aclnn grouped matmul; the fused arm
+    # keeps the raw slab (the kernel reads zN directly).
+    shared_w1 = _zn_unswizzle(w1_nz[0])
+    shared_w2 = _zn_unswizzle(w2_nz[0])
+    shared_kw = dict(shared_weight1=w1_nz[0], shared_scale1=s1[:ffn],
+                     shared_weight2=w2_nz[0], shared_scale2=s2[:h])
+
+    def _dfc(extra):
+        out = buf.dispatch_ffn_combine(
+            x=x, topk_idx=eid, weight1=w1_nz, scale1=s1, weight2=w2_nz, scale2=s2,
+            topk_weights=esc, max_output_size=max_out, num_experts=ne,
+            quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT, **extra)
+        return out[0] if isinstance(out, tuple) else out
+
+    def dfc_fn():
+        return _dfc({})
+
+    def shared_fn():
+        return standalone_shared_expert(x, shared_w1, s1[:ffn], shared_w2, s2[:h])
+
+    def serial_fn():
+        shared_out = standalone_shared_expert(x, shared_w1, s1[:ffn], shared_w2, s2[:h])
+        routed = _dfc({})
+        routed.add_(shared_out)  # model-layer y = routed + shared, inside the timed step
+        return routed
+
+    def fused_fn():
+        return _dfc(shared_kw)
+
+    # Parity gate: a perf delta is meaningless if the two arms compute different math.
+    # Clone every ref: dispatch_ffn_combine returns views into its resident workspace, so the
+    # next arm would otherwise overwrite what the previous one handed back.
+    dist.barrier()
+    fused_cold = fused_fn().clone()
+    serial_cold = serial_fn().clone()
+    # Call-1 effect: a known failure class is the kernel's first launch reading a cold workspace, so
+    # re-sample both arms warm and gate the verdict on the second pair; the cold pair stays as evidence.
+    fused_ref = fused_fn().clone()
+    serial_ref = serial_fn().clone()
+    dfc_ref = dfc_fn().clone()
+    torch.npu.synchronize()
+    diff = calc_diff(fused_ref, serial_ref)
+    diff_cold = calc_diff(fused_cold, serial_cold)
+    print(f"SHAREDCMP_DIFF rank={rank} diff={diff:.3e} diff_cold={diff_cold:.3e}",
+          file=sys.stdout, flush=True)
+    # Known call-1 effect, tracked on every run: the first shared-enabled launch reads a cold shared
+    # workspace, so it differs from the steady state; a plain launch (serial's own DFC) does not.
+    print(f"SHAREDCMP_COLD rank={rank} "
+          f"diff_fused_cold_vs_warm={calc_diff(fused_cold, fused_ref):.3e} "
+          f"diff_serial_cold_vs_warm={calc_diff(serial_cold, serial_ref):.3e}",
+          file=sys.stdout, flush=True)
+    if diff > 1e-2:
+        # Isolate the divergence: the shared term of each arm (out - routed) against each other,
+        # so a wrong shared slab is distinguishable from a routed arm that is not reproducible.
+        share_f = fused_ref - dfc_ref
+        share_s = serial_ref - dfc_ref
+        print(f"SHAREDCMP_BREAKDOWN rank={rank} "
+              f"diff_fused_vs_dfc={calc_diff(fused_ref, dfc_ref):.3e} "
+              f"diff_serial_vs_dfc={calc_diff(serial_ref, dfc_ref):.3e} "
+              f"diff_shared_term={calc_diff(share_f, share_s):.3e} "
+              f"norm_shared_fused={share_f.float().norm():.2f} "
+              f"norm_shared_serial={share_s.float().norm():.2f} "
+              f"norm_dfc={dfc_ref.float().norm():.2f}", file=sys.stdout, flush=True)
+        # Which shared slab is the wrong one: the serial (aclnn) one or the fused (kernel) one.
+        ref = _shared_float_ref(x, shared_w1, _unpack_int64_scale(s1)[:ffn],
+                                shared_w2, _unpack_int64_scale(s2)[:h])
+        print(f"SHAREDCMP_TORCHREF rank={rank} "
+              f"diff_shared_serial_vs_ref={calc_diff(share_s.float(), ref):.3e} "
+              f"diff_shared_fused_vs_ref={calc_diff(share_f.float(), ref):.3e} "
+              f"norm_ref={ref.norm():.2f}", file=sys.stdout, flush=True)
+        # Missing-vs-wrong: a zero row means the fused add never covered it, a garbage row means the
+        # routed baseline differs between the two DFC calls (then out - routed is not the shared term).
+        ref_row = ref.abs().sum(dim=1)
+        got_row = share_f.float().abs().sum(dim=1)
+        zero_rows = got_row < 0.05 * ref_row
+        garbage_rows = (share_f.float() - ref).abs().sum(dim=1) > 0.5 * ref_row
+        ref_col = ref.abs().sum(dim=0)
+        zero_cols = share_f.float().abs().sum(dim=0) < 0.05 * ref_col
+        zi, gi, ci = (m.nonzero().flatten() for m in (zero_rows, garbage_rows, zero_cols))
+        print(f"SHAREDCMP_ROWGAP rank={rank} zero_rows={int(zero_rows.sum())}/{ref_row.numel()} "
+              f"garbage_rows={int(garbage_rows.sum())} "
+              f"zero_head={zi[:6].tolist()} zero_tail={zi[-6:].tolist()} "
+              f"garbage_head={gi[:6].tolist()} zero_cols={int(zero_cols.sum())}/{ref_col.numel()} "
+              f"col_head={ci[:6].tolist()} col_tail={ci[-6:].tolist()}", file=sys.stdout, flush=True)
+        # Determinism: identical inputs must give identical output. A nonzero repeat diff means the
+        # fused shared path races (then out - routed is meaningless and the perf numbers are too).
+        repeat_f = calc_diff(fused_ref, fused_fn().clone())
+        repeat_d = calc_diff(dfc_ref, dfc_fn().clone())
+        print(f"SHAREDCMP_REPEAT rank={rank} diff_fused_repeat={repeat_f:.3e} "
+              f"diff_dfc_repeat={repeat_d:.3e}", file=sys.stdout, flush=True)
+
+    arms = [("dfc", dfc_fn), ("serial", serial_fn), ("fused", fused_fn), ("shared", shared_fn)]
+    stats = {}
+    for name, fn in arms:
+        for _ in range(args.num_warmups):
+            fn()
+        torch.npu.synchronize()
+        # One event pair per iteration with the barrier outside it: the ranks still start
+        # together, but the barrier never lands inside the measured interval.
+        avg_us = _arm_us(fn, args.num_iters)
+        gathered = [None] * num_ranks
+        dist.all_gather_object(gathered, avg_us, group=_stats_gloo_group())
+        stats[name] = max(gathered)
+        print(f"SHAREDCMP_ARM rank={rank} arm={name} avg_us={stats[name]:.1f} metric=event_us",
+              file=sys.stdout, flush=True)
+
+    dfc_avg = stats["dfc"]
+    shared_avg = stats["shared"]
+    fused_avg = stats["fused"]
+    serial_avg = stats["serial"]
+    gain_avg = 100.0 * (1.0 - fused_avg / serial_avg) if serial_avg > 0 else 0.0
+    if rank == 0:
+        print(f"RESULT_SHAREDCMP tokens={args.num_tokens} mode={args.mode} ep={num_ranks} "
+              f"dfc_avg_us={dfc_avg:.1f} shared_avg_us={shared_avg:.1f} fused_avg_us={fused_avg:.1f} "
+              f"serial_avg_us={serial_avg:.1f} gain_avg_pct={gain_avg:.2f} diff={diff:.3e} "
+              f"metric=event_us shared_gmm1={shared_gmm1_name()}",
+              file=sys.stdout, flush=True)
+    dist.barrier()
+
+
 def run_cmp_zbal(local_rank, num_local_ranks, args):
     """Benchmark a single zbal backend in its own spawn process."""
     global W1_FP8_FMT, X_DTYPE, MODE, W4A8, SWIGLU_LIMIT
@@ -2008,15 +2370,6 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
         _routing_stat_line(f"perf-{args.perf_routing}", rank, eid, ne)
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
-    # Allocate the resident workspace up front: the pool was sized for it, so a bad
-    # estimate fails fast here instead of at the first launch.
-    buf.malloc_dfc_workspace(pool_ctx["ws_bytes"])
-    logging.info(f"[rank {rank}] dfc resident workspace allocated "
-                 f"{pool_ctx['ws_bytes']} bytes, capacity={buf.dfc_workspace_bytes}")
-    report_pool_stats(rank, "perf-weights",
-                      _pool_resident_bytes(buf.dfc_workspace_bytes, w1_nz, s1, w2_nz, s2))
-    if BALANCE_ON:
-        logging.info(f"[rank {rank}] expert balance ON")
     if offload:
         buf.prepare_host_w2(w2_nz, s2)
     n_calls = 0
@@ -2026,10 +2379,14 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
         dist.barrier()
         if CMP_DEBUG and n_calls < 2:
             logging.info(f"[rank {rank}] {backend_name} call {n_calls}: barrier ok")
+        # Shared expert: local expert 0 doubles as the shared slab.
+        shared_kw = (dict(shared_weight1=w1_nz[0], shared_scale1=s1[:ffn],
+                          shared_weight2=w2_nz[0], shared_scale2=s2[:h])
+                     if args.shared_expert else {})
         out = buf.dispatch_ffn_combine(
             x=x, topk_idx=eid, weight1=w1_nz, scale1=s1, weight2=w2_nz, scale2=s2,
             topk_weights=esc, max_output_size=max_out, num_experts=ne, quant_mode=6 if W4A8 else 1,
-            mode=MODE, swiglu_limit=SWIGLU_LIMIT)
+            mode=MODE, swiglu_limit=SWIGLU_LIMIT, **shared_kw)
         if CMP_DEBUG and n_calls < 2:
             logging.info(f"[rank {rank}] {backend_name} call {n_calls}: host call returned")
             torch.npu.synchronize()
@@ -2040,6 +2397,11 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
     # Kernel entries are Dfc<Quant><Dtype><Prefill|Decode> since the entry rename; match by the common
     # prefix (override with ZBAL_CMP_KERNEL_PREFIX if a future rename changes it).
     kernel_name = os.environ.get("ZBAL_CMP_KERNEL_PREFIX", "Dfc")
+
+    if args.perf_compare_shared:
+        run_shared_compare(rank, num_ranks, args, buf, x, eid, esc, w1_nz, s1, w2_nz, s2,
+                           max_out, ne)
+        return
 
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] Buffer created, entering kineto_stats")
@@ -2060,6 +2422,10 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
         # Steady-state measurement (warmup discarded, matching perf methodology):
         # call-1-only failures are a known bug class (kernel reading its own
         # uninitialized workspace); ZBAL_CMP_FIRST_CALL=1 captures the first call.
+        # The counts ground truth must come from the routing the op consumed: the DeepEP/zbal pool reuses
+        # device buffers around the call, so reading topk_idx back afterwards can observe zeroed/stale storage.
+        eid_truth = eid.clone()
+        torch.npu.synchronize()
         if os.environ.get("ZBAL_CMP_FIRST_CALL", "") != "1":
             fn()
             torch.npu.synchronize()
@@ -2097,10 +2463,19 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
         # Legacy FP8 attribution needs every pair; W4A8 only consumes them for an explicit pair dump.
         want_pairs = (W1_FP8_FMT is not None and not W4A8) or os.environ.get("ZBAL_CMP_PAIRS") is not None
         _t0 = time.time()
+        # Shared expert reference weights: the op consumes expert 0 of this rank, i.e. the same values
+        # bank[rank][*][0] carries (quantization error is inside the rtol budget). fp8 folds the
+        # per-channel scale here and lets the reference apply the MX round-trip.
+        shared_bank = None
+        if args.shared_expert:
+            if W4A8:
+                raise SystemExit("--shared-expert has no W4A8 leg; drop --w4a8")
+            wb = bank[rank]
+            shared_bank = (wb[0][0], wb[1][0], wb[2][0], wb[3][0])
         ref = reference_dispatch_ffn(x, eid, esc, bank, num_ranks, ne // num_ranks,
                                      fp8_fmt=W1_FP8_FMT, fp8_w1_bank=fp8_w1_bank, x_mx=x_mx,
                                      fp8_w2_bank=fp8_w2_bank, return_pairs=want_pairs, rank=rank,
-                                     dtype_aligned=args.check_device_reference)
+                                     dtype_aligned=args.check_device_reference, shared_bank=shared_bank)
         _phase(rank, "ref", _t0)
         if args.check_device_reference:
             ref, contribs, aligned = ref
@@ -2133,7 +2508,7 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
                   f"own_pairs={int(own.sum().item())}/{int(own.numel())} rows={nrow}",
                   file=sys.stdout, flush=True)
         if W4A8:
-            counts_ok = precision_counts_check(rank, out[1], eid, ne, num_ranks)
+            counts_ok = precision_counts_check(rank, out[1], eid_truth, ne, num_ranks)
             if not precision_ok or not counts_ok:
                 raise AssertionError(f"W4A8 precision/counts failed on rank {rank}")
         else:
@@ -2143,7 +2518,7 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
             try:
                 if W1_FP8_FMT is not None:
                     dead_pair_attribution(rank, out_t, ref, contribs, eid, args.precision_rtol)
-                precision_counts_check(rank, out[1], eid, ne, num_ranks)
+                precision_counts_check(rank, out[1], eid_truth, ne, num_ranks)
             except Exception as exc:  # diagnostics must never crash an already-printed verdict
                 print(f"POSTDIAG_SKIP rank={rank} {type(exc).__name__}: {_one_line(exc)}",
                       file=sys.stdout, flush=True)
@@ -2371,6 +2746,15 @@ if __name__ == "__main__":
                              "fails with a nonzero exit code, so it can gate CI/RC directly). Honors --perf-routing "
                              "(deterministic skew routing; counts/maxOutputSize derive from the same generators) "
                              "and --exact-family")
+    parser.add_argument("--shared-expert", action="store_true",
+                        help="enable the fused shared expert (--check-exact/--check-precision): feeds the four "
+                             "shared tensors from local expert 0 and adds its one-per-token term to the reference; "
+                             "works on prefill and decode (int8 on A3 and A5, MX fp8 with --w1-fp8 on A5)")
+    parser.add_argument("--perf-compare-shared", action="store_true",
+                        help="perf-only (zbal-dfc INT8): time standalone shared-expert MLP + DFC + add (serial) "
+                             "against the fused shared-expert DFC on identical inputs; prints SHAREDCMP_* lines and "
+                             "a RESULT_SHAREDCMP summary with the fusion gain. Timings are device-timeline "
+                             "event intervals with the per-step barrier outside the measured pair")
     parser.add_argument("--exact-family", choices=["base", "mixed", "sat"], default="base",
                         help="--check-exact value-table family: base = the certified round-robin table; "
                              "mixed = zero rows (dispatch-quant zero-amax path) + alternating-sign w2 diagonal "
@@ -2419,6 +2803,17 @@ if __name__ == "__main__":
         parser.error("--check-exact and --check-precision are separate modes; pick one")
     if args.exact_family != "base" and not args.check_exact:
         parser.error("--exact-family applies to --check-exact only")
+    if args.shared_expert and args.exact_family == "sat":
+        # The shared slab keeps up=1 on the block's slot-0 row (sat only zeroes its gate), so the
+        # half-amplitude secondary also lands in a shared up column and breaks the closed form.
+        parser.error("--exact-family sat is incompatible with --shared-expert")
+    if args.shared_expert and args.w4a8:
+        parser.error("--shared-expert has no W4A8 leg: use the int8 route or --w1-fp8 (MX fp8) on A5")
+    if args.perf_compare_shared and (args.backend != "zbal-dfc" or args.check_hash
+                                     or args.check_precision or args.check_exact):
+        parser.error("--perf-compare-shared requires --backend zbal-dfc and excludes --check-* modes")
+    if args.perf_compare_shared and (args.w4a8 or args.w1_fp8 is not None):
+        parser.error("--perf-compare-shared covers the INT8 route only (no --w4a8/--w1-fp8)")
     if args.exact_family == "sat" and args.w1_fp8 is None and not args.w4a8:
         # W4A8 activations are MX e4m3, so a half-amplitude payload stays exact there; only the
         # int8 per-token 127 scale cannot represent it.

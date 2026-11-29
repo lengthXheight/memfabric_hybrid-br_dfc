@@ -173,6 +173,11 @@ private:
     bool weightUdma_ = false;
     // dfc w2 host offload, copied from tiling in Init.
     DfcW2OffloadPolicy w2Offload_;
+    uint32_t sharedExpert_ = 0;           // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
+    GM_ADDR sharedW1GM_ = nullptr;        // shared expert w1
+    GM_ADDR sharedS1GM_ = nullptr;        // shared expert w1 scales
+    GM_ADDR sharedW2GM_ = nullptr;        // shared expert w2
+    GM_ADDR sharedS2GM_ = nullptr;        // shared expert w2 scales
 };
 
 template <TemplateMMA2AClass>
@@ -237,6 +242,11 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     w2Offload_.ratio = tiling->dispatchFFNCombineInfo.w2OffloadRatio;
     w2Offload_.poolW2Gva = tiling->dispatchFFNCombineInfo.w2PoolGva;
     w2Offload_.poolS2Gva = tiling->dispatchFFNCombineInfo.w2PoolS2Gva;
+    sharedExpert_ = tiling->dispatchFFNCombineInfo.sharedExpert;
+    sharedW1GM_ = reinterpret_cast<GM_ADDR>(tiling->dispatchFFNCombineInfo.sharedW1Gva);
+    sharedS1GM_ = reinterpret_cast<GM_ADDR>(tiling->dispatchFFNCombineInfo.sharedS1Gva);
+    sharedW2GM_ = reinterpret_cast<GM_ADDR>(tiling->dispatchFFNCombineInfo.sharedW2Gva);
+    sharedS2GM_ = reinterpret_cast<GM_ADDR>(tiling->dispatchFFNCombineInfo.sharedS2Gva);
 
     // epMetaGM is only dereferenced on AIV: the zbal metadata region is not mapped for AIC.
     epMetaGM_ = epMetaGM;
@@ -434,6 +444,12 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.dataOpType = dataOpType_;
     params.smemId = smemId_;
     params.weightUdma = weightUdma_;
+    // Shared-expert fusion (approach B): int8 on A3, MX fp8 on A5; 0/nullptr disables it.
+    params.sharedExpert = sharedExpert_;
+    params.sharedW1 = sharedW1GM_;
+    params.sharedS1 = sharedS1GM_;
+    params.sharedW2 = sharedW2GM_;
+    params.sharedS2 = sharedS2GM_;
     // MX: SetMMLayoutTransform now lives in the official block constructor.
     MatmulKernel kernel(params);
     kernel(params);

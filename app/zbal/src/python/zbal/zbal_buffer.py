@@ -777,6 +777,10 @@ class Buffer:
             quant_mode: int = 1,
             swiglu_limit: float = 0.0,
             mode: str = "prefill",
+            shared_weight1: Optional[torch.Tensor] = None,
+            shared_scale1: Optional[torch.Tensor] = None,
+            shared_weight2: Optional[torch.Tensor] = None,
+            shared_scale2: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
@@ -797,6 +801,11 @@ class Buffer:
             quant_mode: 1 = INT8 (default), 6 = W4A8; FP8 is selected by weight dtype.
             swiglu_limit: W4A8-only SwiGLU clamp, 0 disables it.
             mode: scenario selection, "prefill" (default) or "decode".
+            shared_weight1: optional shared-expert w1, one routed expert slice of weight1.
+            shared_scale1: optional shared-expert w1 per-channel scales.
+            shared_weight2: optional shared-expert w2, one routed expert slice of weight2.
+            shared_scale2: optional shared-expert w2 per-channel scales; give all four or none (prefill and
+                decode; INT8 on A3, MX fp8 on A5).
 
         Returns:
             output: combined output tokens, same shape and dtype as x.
@@ -812,6 +821,11 @@ class Buffer:
 
         scale1 = _pack_scale(scale1)
         scale2 = _pack_scale(scale2)
+        # Shared scales use the same packing.
+        if shared_scale1 is not None:
+            shared_scale1 = _pack_scale(shared_scale1)
+        if shared_scale2 is not None:
+            shared_scale2 = _pack_scale(shared_scale2)
 
         # Scenario mode is caller-declared - never inferred from shapes - and
         # selects a launch symbol (a TU compiled against its ScenarioPolicy).
@@ -837,6 +851,10 @@ class Buffer:
             quant_mode,
             swiglu_limit,
             scenario_mode,
+            shared_weight1,
+            shared_scale1,
+            shared_weight2,
+            shared_scale2,
         )
 
         return output, expert_token_nums

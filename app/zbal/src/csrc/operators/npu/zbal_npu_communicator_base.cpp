@@ -410,8 +410,9 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     // 8192 slots cover every token count a long serving run produces; past that the LRU recycles instead of failing.
     static constexpr uint32_t kMaxSlots = 8192;
 
-    // Tiling embeds the offload pool addresses and ratio.
-    using SlotKey = std::pair<std::array<int64_t, 7>, std::array<uint64_t, 2>>;
+    // One key for every route: routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits,
+    // sharedExpert flag, w2 offload ratio; the two GVAs are the offload pool bases this tiling embeds.
+    using SlotKey = std::pair<std::array<int64_t, 8>, std::array<uint64_t, 2>>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
     void *devBuf = nullptr;              
@@ -440,26 +441,26 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     }
 };
 
-// Fills the key with only the dimensions the route's tiling depends on.
+// Fills the key with only the dimensions the route's tiling depends on. sharedExpert rides its own key slot so a
+// shared-expert launch and a routed-only launch on the same shape never share a cached tiling.
 static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::Route &route, int64_t tokenCount,
                                                              int64_t balance, int64_t maxOutputSize,
                                                              int64_t scenarioMode, float swigluLimit,
-                                                             const DfcW2OffloadConfig *offload)
+                                                             const DfcW2OffloadConfig *offload, int64_t sharedExpert)
 {
     const int64_t routeId = static_cast<int64_t>(route.id);
     uint32_t limitBits = 0;
     if (route.dedicatedTilingKey) {
         std::memcpy(&limitBits, &swigluLimit, sizeof(limitBits));
     }
-    return {{routeId, tokenCount, balance,
-             maxOutputSize, scenarioMode, limitBits,
+    return {{routeId, tokenCount, balance, maxOutputSize, scenarioMode, limitBits, sharedExpert,
              offload ? offload->ratio : 0},
             {offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0}};
 }
 
 static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const zbal::quant::Route &route,
                                     const zbal_tensor_info_t *x, int64_t maxOut, int64_t scenarioMode,
-                                    float swigluLimit, const DfcW2OffloadConfig *offload,
+                                    float swigluLimit, const DfcW2OffloadConfig *offload, int64_t sharedExpert,
                                     uint32_t &slotIdx, bool &needTilingCopy,
                                     DispatchFFNCombineTilingState::SlotKey &slotKey)
 {
@@ -468,7 +469,7 @@ static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const
     slotIdx = 0;
     needTilingCopy = true;
     slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), balance, maxOut, scenarioMode, swigluLimit,
-                             offload);
+                             offload, sharedExpert);
 
     auto it = tiling.keyToSlot.find(slotKey);
     if (it != tiling.keyToSlot.end()) {
@@ -478,14 +479,21 @@ static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const
         return 0;
     }
 
-    if (tiling.nextSlot < State::kMaxSlots) {
+    // Shared-expert launches always use the last tiling slot and re-upload it every call.
+    if (sharedExpert != 0) {
+        slotIdx = State::kMaxSlots - 1;
+        return 0;
+    }
+
+    // kMaxSlots - 1 is reserved for the shared-expert re-upload slot above.
+    if (tiling.nextSlot < State::kMaxSlots - 1) {
         slotIdx = tiling.nextSlot;
         return 0;
     }
 
-    // Ring full: recycle the least recently used slot. The reuse distance is kMaxSlots launches, far beyond the
-    // in-flight queue, so no enqueued kernel still reads the recycled slot.
-    for (uint32_t s = 1; s < State::kMaxSlots; s++) {
+    // Ring full: recycle the least recently used routed slot. The reuse distance is kMaxSlots launches, far beyond
+    // the in-flight queue, so no enqueued kernel still reads the recycled slot.
+    for (uint32_t s = 1; s < State::kMaxSlots - 1; s++) {
         if (tiling.lastUse[s] < tiling.lastUse[slotIdx]) {
             slotIdx = s;
         }
@@ -500,7 +508,9 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-    float swigluLimit, int64_t scenarioMode, const DfcW2OffloadConfig *offload) noexcept
+    float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
+    const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
+    const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload) noexcept
 {
     // dfc w2 offload carries a different tiling (pool bases, copy-lane split,
     // ratio), so it owns a separate tiling-cache state.
@@ -523,8 +533,9 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     bool needTilingCopy = true;
     DispatchFFNCombineTilingState::SlotKey slotKey{};
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKindOf(weight1->dataType));
+    const int64_t sharedExpert = (sharedWeight1 != nullptr) ? 1 : 0;
     int32_t ret = ResolveDfcTilingSlot(tiling, route, x, maxOutputSize, scenarioMode, swigluLimit, offload,
-                                       slotIdx, needTilingCopy, slotKey);
+                                       sharedExpert, slotIdx, needTilingCopy, slotKey);
     if (ret != 0) {
         return ret;
     }
@@ -534,11 +545,13 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     ret = ZBALOpDispatchFFNCombine(
         x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums, workspace,
         maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr, options_.name,
-        stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit,
-        offload);
+        stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit, sharedWeight1,
+        sharedScale1, sharedWeight2, sharedScale2, offload);
 
-    // commit tiling if op succeeds; slotIdx == nextSlot marks a fresh slot, anything lower is an LRU recycle
-    if (ret == 0 && needTilingCopy) {
+    // commit tiling if op succeeds; slotIdx == nextSlot marks a fresh slot, anything lower is an LRU recycle.
+    // Shared-expert launches never commit: their tiling embeds the shared weight GVAs, and a committed key would
+    // make the next same-shape call skip the reserved re-upload slot and read the first call's stale weights.
+    if (ret == 0 && needTilingCopy && sharedExpert == 0) {
         tiling.keyToSlot[slotKey] = slotIdx;
         tiling.slotKey[slotIdx] = slotKey;
         tiling.lastUse[slotIdx] = ++tiling.useSeq;

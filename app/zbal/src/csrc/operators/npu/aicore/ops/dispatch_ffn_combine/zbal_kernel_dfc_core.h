@@ -91,10 +91,15 @@ constexpr uint32_t MMAD_SAFE_M = 128;
 // (see dispatch_combine_low_latency), and the extra words give every counter its own aligned slot.
 constexpr int32_t DFC_READY_FLAG_INTS = 8;
 
-// Give the GMM2 progress flag its own cache line in the existing SwiGLU workspace padding.
-constexpr uint64_t DFC_GMM2_READY_BYTES = 64;
-constexpr uint64_t DFC_GMM2_READY_OFFSET = zbal::dfc::AlignUpTo(DFC_SWIGLU_DONE_BYTES, DFC_GMM2_READY_BYTES);
-static_assert(DFC_GMM2_READY_OFFSET + DFC_GMM2_READY_BYTES <= Align512(DFC_SWIGLU_DONE_BYTES), "GMM2 flag must fit");
+// GMM2 -> Combine release, two channels over the same boundary:
+//   - per-AIC progress slots (below) for balanced MX prefill and the w2-offload path, where the AIC must be able to
+//     run groups ahead of Combine: the consumer requires every slot, so no cross-core barrier and no flag credit is
+//     involved (SyncAll<true> is isAIVOnly and orders no AIC store).
+//   - the hardware reverse flag for the lockstep paths (decode, int8, w4a8): its wait sleeps on the flag instead of
+//     polling GM, which is the cheaper wait when the lead stays short.
+constexpr uint64_t DFC_GMM2_PROGRESS_OFFSET = Align512(DFC_SWIGLU_DONE_BYTES);
+constexpr int64_t DFC_GMM2_PROGRESS_WORDS =
+    static_cast<int64_t>(zbal::dfc::DFC_GMM2_PROGRESS_STRIDE / sizeof(uint32_t));
 
 // N2: number of leading groups whose GMM1 B1 weights are prefetched into L2
 
@@ -202,6 +207,13 @@ public:
         bool weightUdma = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
+        // Shared-expert fusion (approach B): prefill and decode, int8 on A3/A5 or MX fp8 on A5; independent of
+        // the balance plan.
+        uint32_t sharedExpert = 0;
+        GM_ADDR sharedW1 = nullptr;  // shared expert w1
+        GM_ADDR sharedS1 = nullptr;  // shared expert w1 scales
+        GM_ADDR sharedW2 = nullptr;  // shared expert w2
+        GM_ADDR sharedS2 = nullptr;  // shared expert w2 scales
         //--------------
         GM_ADDR expertIdx;
         GM_ADDR moeInitRoutingQuantScale;
@@ -327,13 +339,15 @@ public:
 
 private:
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-    static constexpr bool kUseGmm2WorkspaceFlag =
-        ScenarioPolicy::kExpertBalance && !kIsW4A8 && Gemm::Tile::IsMxFp8Payload<ElementA>::value;
     // Official 3510 legs drive this instance's resource, workspace, core identity and plan/wait helpers, so befriended.
     template <class> friend struct official::Legs;
     using OfficialLegs = official::Legs<DispatchFFNCombineKernel>;
+    // Balanced MX prefill is the boundary whose AIC outruns Combine by many groups, so it releases through the
+    // per-AIC progress slots; decode/int8/w4a8 keep the hardware reverse flag (cheaper wait in lockstep).
+    static constexpr bool kUseGmm2ProgressSlots =
+        ScenarioPolicy::kExpertBalance && !kIsW4A8 && Gemm::Tile::IsMxFp8Payload<ElementA>::value;
 #else
-    static constexpr bool kUseGmm2WorkspaceFlag = false;
+    static constexpr bool kUseGmm2ProgressSlots = false;
 #endif
 
     CATLASS_DEVICE void initBuffer(Params const &params)
@@ -351,6 +365,16 @@ private:
             reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrPerTokenScale2));
         gmXScale2.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrXScale2));
         eprCumsum.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrEprCumsum));
+        // Shared-expert workspace regions (always reserved).
+        gmAShared.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared));
+        gmASharedScale.SetGlobalBuffer(
+            reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrASharedScale));
+        gmCShared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrCShared));
+        gmPermutedShared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD1 *>(workspaceInfo.ptrPermutedShared));
+        gmScale2Shared.SetGlobalBuffer(
+            reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrScale2Shared));
+        gmC2Shared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC2Shared));
+        gmSharedOut.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2 *>(workspaceInfo.ptrSharedOut));
     }
 
     // Row base of gmPermutedToken: MX fp8 rows are 512B-padded (k2 rounded up), int8 rows keep the plain k2 stride.
@@ -569,9 +593,11 @@ private:
         return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchReady);
     }
 
-    CATLASS_DEVICE __gm__ uint32_t *Gmm2ReadyGroupsAddr() const
+    // AIC: this core's GMM2 progress slot (rounds retired); one cache line per launched AIC core.
+    CATLASS_DEVICE __gm__ uint32_t *Gmm2ProgressAddr() const
     {
-        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_READY_OFFSET);
+        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_PROGRESS_OFFSET) +
+               static_cast<int64_t>(coreIdx) * DFC_GMM2_PROGRESS_WORDS;
     }
 
     // Invalidate before reading flags published by another core.
@@ -680,25 +706,28 @@ private:
         }
     }
 
-    CATLASS_DEVICE static bool UseGmm2WorkspaceFlag(Params const &params)
+    // AIC: drain the fixpipe behind this core's C2 stores, then publish the round count it retired in its own slot.
+    // The store rides behind the drain, so a consumer that sees the count sees this core's rows as well.
+    CATLASS_DEVICE void PublishGmm2Retired(uint32_t retiredRounds)
     {
-        return kUseGmm2WorkspaceFlag || W2OffloadOn(params);
+        AscendC::PipeBarrier<PIPE_FIX>();
+        ZbalStateFlagSet(Gmm2ProgressAddr(), retiredRounds);
     }
 
+    // w2 offload always publishes in the slots: its AIV copy lanes cannot take part in a per-core flag ack.
+    CATLASS_DEVICE static bool UseGmm2ProgressSlots(Params const &params)
+    {
+        return kUseGmm2ProgressSlots || W2OffloadOn(params);
+    }
+
+    // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
+    // so the slot channel has every core publish its own progress; the flag channel counts the sets per core.
     CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group)
     {
-        const bool workspaceFlag = UseGmm2WorkspaceFlag(params);
-        if (workspaceFlag) {
-            AscendC::PipeBarrier<PIPE_ALL>();
+        if (UseGmm2ProgressSlots(params)) {
+            PublishGmm2Retired(group + 1);
         } else {
             AscendC::PipeBarrier<PIPE_FIX>();
-        }
-        AscendC::SyncAll<true>();
-        if (workspaceFlag) {
-            if (coreIdx == 0) {
-                ZbalStateFlagSet(Gmm2ReadyGroupsAddr(), group + 1);
-            }
-        } else {
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(gmm2CombineFlag_);
         }
     }
@@ -789,26 +818,46 @@ private:
         }
     }
 
-    // MXFP8 prefill polls the completed group count. The hardware path consumes one flag per group and lets
-    // W4A8 advance this cursor from its slab prologue.
+    // Consumer: every AIC core's slot must reach wantRounds, because each core retires rounds in order and publishes
+    // only after its fixpipe drained. The GM scan is the expensive part of this channel, so remember the smallest
+    // value a completed scan ever saw: slots are monotone, so that floor covers every later group until the consumer
+    // catches up with the producer, and a scan then costs nothing again.
+    CATLASS_DEVICE void WaitGmm2Retired(Params const &params, uint32_t wantRounds)
+    {
+        auto *base = reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_PROGRESS_OFFSET);
+        const uint32_t aicNum = params.aivNum / 2U;
+        while (gmm2SlotFloor_ < wantRounds) {
+            uint32_t floor = 0xFFFFFFFFU;
+            for (uint32_t c = 0; c < aicNum; ++c) {
+                const uint32_t retired = ReadWorkspaceFlag(base + static_cast<int64_t>(c) * DFC_GMM2_PROGRESS_WORDS);
+                if (retired < floor) {
+                    floor = retired;
+                }
+            }
+            if (floor >= wantRounds) {
+                gmm2SlotFloor_ = floor;
+            } else {
+                SPIN_WAIT_CYCLES();
+            }
+        }
+    }
+
+    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, the flag
+    // consumes one round per core set, and syncLoopIdx keeps the cursor monotone across calls.
     CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
     {
-        (void)params;
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
         }
-        if (UseGmm2WorkspaceFlag(params)) {
-            const uint32_t requiredGroups = targetGroup + 1;
-            auto *readyGroups = Gmm2ReadyGroupsAddr();
-            while (ReadWorkspaceFlag(readyGroups) < requiredGroups) {
-                SPIN_WAIT_CYCLES();
-            }
-            syncLoopIdx = static_cast<int32_t>(requiredGroups);
+        if (UseGmm2ProgressSlots(params)) {
+            WaitGmm2Retired(params, targetGroup + 1U);
         } else {
-            for (; syncLoopIdx <= static_cast<int32_t>(targetGroup); syncLoopIdx++) {
+            while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
                 Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(gmm2CombineFlag_);
+                ++syncLoopIdx;
             }
         }
+        syncLoopIdx = static_cast<int32_t>(targetGroup) + 1;
     }
 
     CATLASS_DEVICE void SwigluWaitGmm1(Params const &params)
@@ -1154,6 +1203,7 @@ private:
                                       currentM, static_cast<uint64_t>(preCurrentmSum), eid2,
                                       static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
+            // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
             ReleaseGmm2Group(params, groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
@@ -1234,6 +1284,262 @@ private:
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(stage);
         }
     }
+
+    // Shared-expert GEMM1 (A5 MX fp8): one full {m, N, K} GEMM over the MX-quantized shared-A mirror.
+    // Shared weights are plain slabs: w1 [N, K] fp8 + e8m0 rows [N, Align8(K/32)].
+    CATLASS_DEVICE
+    void Gmm1SharedMx(Params const &params)
+    {
+        static_assert(!kIsW4A8, "DFC A5 shared expert covers the fp8 and int8 routes only");
+        // Wait for the early-release flag set by the routed quant after it mirrored shared-A.
+        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        using OffArch = Arch::Ascend950;
+        using OffElem = ElementA;
+        using OffScale = float8_e8m0_t;
+        using OffC = half;  // gmCShared is fp16: the AIV SwiGLU decodes it via the kernel-level CType
+        using TagB = Catlass::layout::ColumnMajor;
+        using TagC = Catlass::layout::RowMajor;
+        const uint32_t nTotal = params.problemShape.n();
+        const uint32_t kTotal = params.problemShape.k();
+        const uint32_t m = params.problemShape.m();
+        const uint32_t kb = (kTotal + 31) / 32;
+        // Mirror rows are dense K; e8m0 rows are 32B-padded like the routed A-scale rows.
+        const uint32_t kbRow = static_cast<uint32_t>(Align32(kb));
+        const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
+        auto layoutScaleB = tla::MakeLayout(
+            tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
+            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
+            tla::MakeShape(kb, nTotal));
+        auto layoutScaleA = tla::MakeLayout(
+            tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+            tla::MakeShape(static_cast<uint32_t>(1), kb));
+        using ScaleLA = decltype(layoutScaleA);
+        using ScaleLB = decltype(layoutScaleB);
+        using OffBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
+        static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC shared L0C tile exceeds L0C");
+        static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC shared L1 usage exceeds L1");
+        static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE,
+                      "DFC shared L0A tile exceeds L0A");
+        static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE,
+                      "DFC shared L0B tile exceeds L0B");
+        Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
+        OffBlock offBlock(offResource);
+
+        AscendC::GlobalTensor<OffElem> ogmA;
+        ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrAShared));
+        // Shared-A was just MTE3-written by the AIV quant; bypass L2 so no stale line is read back.
+        ogmA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<OffScale> ogmScaleA;
+        ogmScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(workspaceInfo.ptrASharedScale));
+        ogmScaleA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<OffElem> ogmB;
+        // Shared weights stay local and reused by every block: keep the L2 hint default.
+        ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(params.sharedW1));
+        AscendC::GlobalTensor<OffScale> ogmScaleB;
+        ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.sharedS1));
+        AscendC::GlobalTensor<OffC> ogmC;
+        ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrCShared));
+        ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+        auto layA = tla::MakeLayout(tla::MakeShape(m, kTotal), tla::MakeStride(kTotal, Int<1>{}));
+        auto layScaleA = tla::MakeLayout(
+            tla::MakeShape(m, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+            tla::MakeShape(m, kb));
+        auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
+        auto tScaleA = tla::MakeTensor(ogmScaleA, layScaleA, Arch::PositionGM{});
+        auto tScaleB = tla::MakeTensor(ogmScaleB, layoutScaleB, Arch::PositionGM{});
+        auto tB = tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
+        auto tC = tla::MakeTensor(ogmC, tla::MakeLayout<OffC, TagC>(m, nTotal), Arch::PositionGM{});
+
+        BlockScheduler blockScheduler;
+        blockScheduler.Update(GemmCoord{m, nTotal, kTotal}, MakeCoord(L1TileShape::M, L1TileShape::N));
+        const uint32_t coreLoops = blockScheduler.GetCoreLoops();
+        for (uint32_t loopIdx = coreIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+            GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
+            const uint32_t mOff = blockCoord.m() * L1TileShape::M;
+            const uint32_t nOff = blockCoord.n() * L1TileShape::N;
+            auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
+            auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
+            auto tbScB = tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, blockShape.n()));
+            auto tbB = tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, blockShape.n()));
+            auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(blockShape.m(), blockShape.n()));
+            offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+        }
+        // AIC-grid barrier first, then release the shared SwiGLU.
+        AscendC::PipeBarrier<PIPE_FIX>();
+        AscendC::SyncAll<true>();
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+    }
+
+    // Shared-expert GEMM2 (A5 MX fp8): {m, hidden, ffn/2} over the shared SwiGLU fp8 rows + e8m0 scales.
+    // Shared w2 is a plain slab: [hidden, ffn/2] fp8 + e8m0 rows [hidden, Align8((ffn/2)/32)].
+    CATLASS_DEVICE
+    void Gmm2SharedMx(Params const &params)
+    {
+        static_assert(!kIsW4A8, "DFC A5 shared expert covers the fp8 and int8 routes only");
+        // Only the shared SwiGLU produces this input; routed rounds are waited by the combine epilogue.
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        using OffArch = Arch::Ascend950;
+        using OffElem = ElementA;
+        using OffScale = float8_e8m0_t;
+        using OffC = half;  // same fp16 gmC2 contract as the routed GMM2
+        using TagB = Catlass::layout::ColumnMajor;
+        using TagC = Catlass::layout::RowMajor;
+        const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
+        const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
+        const uint32_t m = params.problemShape.m();
+        const uint32_t kb = (kTotal + 31) / 32;
+        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal));  // shared SwiGLU row stride
+        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));            // shared e8m0 row stride
+        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));             // python pads B pairs
+        struct MkScaleA {
+            uint32_t kb;
+            uint32_t kbRow;
+            CATLASS_DEVICE auto operator()(uint32_t rows) const
+            {
+                return tla::MakeLayout(
+                    tla::MakeShape(rows, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+                    tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+                    tla::MakeShape(rows, kb));
+            }
+        };
+        struct MkScaleB {
+            uint32_t kb;
+            uint32_t pairsB;
+            uint32_t nTotal;
+            CATLASS_DEVICE auto operator()() const
+            {
+                return tla::MakeLayout(
+                    tla::MakeShape(tla::MakeShape(Int<2>{}, (pairsB + 1) / 2), nTotal),
+                    tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), pairsB),
+                    tla::MakeShape(kb, nTotal));
+            }
+        };
+        MkScaleA mkScaleA{kb, kbRowA};
+        MkScaleB mkScaleB{kb, pairsB, nTotal};
+        auto layoutScaleA = mkScaleA(1);
+        auto layoutScaleB = mkScaleB();
+        using ScaleLA = decltype(layoutScaleA);
+        using ScaleLB = decltype(layoutScaleB);
+        using OffBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
+        static_assert(OffBlock::L0C_TILE_SIZE <= OffArch::L0C_SIZE, "DFC shared L0C tile exceeds L0C");
+        static_assert(OffBlock::L1_USED_SIZE <= OffArch::L1_SIZE, "DFC shared L1 usage exceeds L1");
+        static_assert(OffBlock::L0A_TILE_SIZE * OffBlock::L0A_STAGES <= OffArch::L0A_SIZE,
+                      "DFC shared L0A tile exceeds L0A");
+        static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE,
+                      "DFC shared L0B tile exceeds L0B");
+        Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
+        OffBlock offBlock(offResource);
+
+        AscendC::GlobalTensor<OffElem> ogmA;
+        ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrPermutedShared));
+        // Rows were just MTE3-written by the AIV SwiGLU; bypass L2 to avoid stale reads.
+        ogmA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<OffScale> ogmScaleA;
+        ogmScaleA.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(workspaceInfo.ptrScale2Shared));
+        ogmScaleA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::GlobalTensor<OffElem> ogmB;
+        ogmB.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(params.sharedW2));
+        AscendC::GlobalTensor<OffScale> ogmScaleB;
+        ogmScaleB.SetGlobalBuffer(reinterpret_cast<__gm__ OffScale *>(params.sharedS2));
+        AscendC::GlobalTensor<OffC> ogmC;
+        ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC2Shared));
+        ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+
+        auto layA = tla::MakeLayout(tla::MakeShape(m, kTotal), tla::MakeStride(permStride, Int<1>{}));
+        auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
+        auto tScaleA = tla::MakeTensor(ogmScaleA, mkScaleA(m), Arch::PositionGM{});
+        auto tScaleB = tla::MakeTensor(ogmScaleB, mkScaleB(), Arch::PositionGM{});
+        auto tB = tla::MakeTensor(ogmB, tla::MakeLayout<OffElem, TagB>(kTotal, nTotal), Arch::PositionGM{});
+        auto tC = tla::MakeTensor(ogmC, tla::MakeLayout<OffC, TagC>(m, nTotal), Arch::PositionGM{});
+
+        BlockScheduler blockScheduler;
+        blockScheduler.Update(GemmCoord{m, nTotal, kTotal}, MakeCoord(L1TileShape::M, L1TileShape::N));
+        const uint32_t coreLoops = blockScheduler.GetCoreLoops();
+        for (uint32_t loopIdx = coreIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+            GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
+            const uint32_t mOff = blockCoord.m() * L1TileShape::M;
+            const uint32_t nOff = blockCoord.n() * L1TileShape::N;
+            auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
+            auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
+            auto tbScB = tla::GetTile(tScaleB, tla::MakeCoord(0, nOff), tla::MakeShape(kb, blockShape.n()));
+            auto tbB = tla::GetTile(tB, tla::MakeCoord(0, nOff), tla::MakeShape(kTotal, blockShape.n()));
+            auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(blockShape.m(), blockShape.n()));
+            offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
+        }
+        // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
+        ReleaseGmm2Group(params, PlanGroupCount(params));
+    }
+
+    // Shared-expert GEMM1 (A5 int8): one full {m, N, K} GEMM over the per-token int8 shared-A mirror.
+    // Shared weights are plain slabs: w1 zN int8 [N, K] + one packed dequant scale per column.
+    CATLASS_DEVICE
+    void Gmm1SharedInt8(Params const &params)
+    {
+        // Wait for the early-release flag set by the routed quant after it mirrored shared-A.
+        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        using OffArch = Arch::Ascend950;
+        using OffBlock = typename OfficialLegs::OffI8Block;
+        Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
+        OffBlock offBlock(offResource);
+
+        const uint32_t m = params.problemShape.m();
+        const uint32_t nTotal = params.problemShape.n();
+        const uint32_t kTotal = params.problemShape.k();
+        // Shared weights stay local and reused by every block: keep the default L2 hint on B/Q.
+        uint32_t startCoreIdx = 0;
+        OfficialLegs::Int8TileLoop(offBlock, GemmCoord{m, nTotal, kTotal},
+                                   reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared),
+                                   reinterpret_cast<__gm__ int8_t *>(params.sharedW1),
+                                   reinterpret_cast<__gm__ uint64_t *>(params.sharedS1),
+                                   reinterpret_cast<__gm__ half *>(workspaceInfo.ptrCShared),
+                                   /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/false,
+                                   OfficialLegs::OFFICIAL_INT8_TILE_M, OfficialLegs::OFFICIAL_INT8_TILE_N,
+                                   /*expertPerRank=*/0, /*bypassA=*/true);
+        // AIC-grid barrier first, then release the shared SwiGLU.
+        AscendC::PipeBarrier<PIPE_FIX>();
+        AscendC::SyncAll<true>();
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+    }
+
+    // Shared-expert GEMM2 (A5 int8): {m, hidden, ffn/2} over the shared SwiGLU int8 rows (dense k2 stride).
+    // Shared w2 is a plain slab: zN int8 [hidden, ffn/2] + one packed dequant scale per column.
+    CATLASS_DEVICE
+    void Gmm2SharedInt8(Params const &params)
+    {
+        // Only the shared SwiGLU produces this input; routed rounds are waited by the combine epilogue.
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        using OffArch = Arch::Ascend950;
+        using OffBlock = typename OfficialLegs::OffI8Gmm2Block;
+        Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
+        OffBlock offBlock(offResource);
+
+        const uint32_t m = params.problemShape.m();
+        const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
+        const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
+        uint32_t startCoreIdx = 0;
+        OfficialLegs::Int8TileLoop(offBlock, GemmCoord{m, nTotal, kTotal},
+                                   reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrPermutedShared),
+                                   reinterpret_cast<__gm__ int8_t *>(params.sharedW2),
+                                   reinterpret_cast<__gm__ uint64_t *>(params.sharedS2),
+                                   reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2Shared),
+                                   /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/true,
+                                   L1TileShape::M, L1TileShape::N, /*expertPerRank=*/0, /*bypassA=*/true);
+        // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
+        ReleaseGmm2Group(params, PlanGroupCount(params));
+    }
 #endif  // CATLASS_ARCH 3510
 
     // Prefetch the leading groups' B1 weights into the shared L2.
@@ -1254,6 +1560,71 @@ private:
         }
     }
 
+    // Shared-expert GMM1 (legacy int8 path, prefill and decode): full {m, N, K} GEMM over quantized shared x.
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+    CATLASS_DEVICE
+    void Gmm1Shared(Params const &params)
+    {
+        // Wait for the early-release flag set by the routed quant.
+        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        BlockScheduler blockScheduler;
+        BlockMmad blockMmad(resource);
+        AscendC::GlobalTensor<ElementB> gmB1;
+        AscendC::GlobalTensor<ElementScale> gmS;
+        // Shared weights are local tensors; L2 stays enabled.
+        gmB1.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(params.sharedW1));
+        gmS.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(params.sharedS1));
+        GemmCoord problemShape{params.problemShape.m(), params.problemShape.n(), params.problemShape.k()};
+        LayoutA layoutA = params.layoutA.GetTileLayout(problemShape.GetCoordMK());
+        LayoutB layoutB1 = params.layoutB1;
+        LayoutScale layoutScale = params.layoutScale1;
+        LayoutC layoutC = LayoutC(problemShape.m(), problemShape.n());
+        blockScheduler.Update(problemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
+        const uint32_t coreLoops = blockScheduler.GetCoreLoops();
+        for (uint32_t loopIdx = coreIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+            GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
+            MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
+            MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
+            MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
+            int64_t gmOffsetA = layoutA.GetOffset(offsetA);
+            int64_t gmOffsetB = layoutB1.GetOffset(offsetB);
+            int64_t gmOffsetC = layoutC.GetOffset(offsetC);
+            int64_t gmOffsetS = blockCoord.n() * L1TileShape::N;
+            for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
+                uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
+                // int8 route: MX scale tensors stay empty.
+                AscendC::GlobalTensor<uint8_t> gmMxScaleA;
+                AscendC::GlobalTensor<uint8_t> gmMxScaleB;
+                LayoutA layoutAChunk = params.layoutA.GetTileLayout(MakeCoord(mRows, params.problemShape.k()));
+                LayoutC layoutCChunk = LayoutC(mRows, problemShape.n());
+                auto *a1Ptr = reinterpret_cast<__gm__ ElementA *>(workspaceInfo.ptrAShared);
+                a1Ptr += gmOffsetA + (int64_t)mBase * params.problemShape.k();
+                AscendC::GlobalTensor<ElementA> gmChunkA;
+                gmChunkA.SetGlobalBuffer(a1Ptr);
+                gmChunkA.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                auto *c1Ptr = reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrCShared);
+                c1Ptr += gmOffsetC + (int64_t)mBase * problemShape.n();
+                AscendC::GlobalTensor<ElementC> gmChunkC;
+                gmChunkC.SetGlobalBuffer(c1Ptr);
+                gmChunkC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                blockMmad(gmChunkA, layoutAChunk, gmB1[gmOffsetB], layoutB1, gmChunkC, layoutCChunk, gmS[gmOffsetS],
+                          layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA,
+                          gmMxScaleB, 0, 0);
+            }
+        }
+        if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
+            blockMmad.SynchronizeBlock();
+        }
+        // AIC-grid barrier, then signal the shared SwiGLU.
+        AscendC::PipeBarrier<PIPE_FIX>();
+        AscendC::SyncAll<true>();
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+    }
+#endif
+
     CATLASS_DEVICE
     void GMM1(Params const &params)
     {
@@ -1265,12 +1636,27 @@ private:
             WaitDispatchStart();
             AscendC::PipeBarrier<PIPE_ALL>();
             if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
+                // Shared expert runs first so its C1 feeds the shared SwiGLU early (MX fp8 only, not W4A8).
+                if constexpr (!kIsW4A8) {
+                    if (params.sharedExpert != 0) {
+                        Gmm1SharedMx(params);
+                    }
+                }
                 Gmm1OfficialMx(params, coreIdx, coreNum, syncGroupIdx);
             } else {
+                // Shared expert runs first so its C1 feeds the shared SwiGLU early (int8 route).
+                if (params.sharedExpert != 0) {
+                    Gmm1SharedInt8(params);
+                }
                 OfficialLegs::Gmm1OfficialInt8(*this, params, coreIdx, coreNum, syncGroupIdx);
             }
         }
 #else
+        // Shared-expert branch: run the shared GMM1 before the routed pipeline.
+        if (params.sharedExpert != 0) {
+            Gmm1Shared(params);
+        }
+
         BlockScheduler blockScheduler;
         BlockMmad blockMmad(resource);
 
@@ -1464,8 +1850,18 @@ private:
         // 3510: fp8 uses Gmm2OfficialMx, int8 Gmm2OfficialInt8; legacy BlockMmad2 is not compiled under this arch.
         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value) {
             Gmm2OfficialMx(params);
+            // The shared GEMM2 appends one extra GMM2->Combine round after all routed groups (MX fp8 only).
+            if constexpr (!kIsW4A8) {
+                if (params.sharedExpert != 0) {
+                    Gmm2SharedMx(params);
+                }
+            }
         } else {
             OfficialLegs::Gmm2OfficialInt8(*this, params);
+            // The shared GEMM2 appends one extra GMM2->Combine round after all routed groups (int8 route).
+            if (params.sharedExpert != 0) {
+                Gmm2SharedInt8(params);
+            }
         }
 #else
         // Total span is opened in operator()<AIC> before the SwiGLU->GMM2 wait; work here is recorded per expert group.
@@ -1616,11 +2012,78 @@ private:
 
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
         }
+        // Append the shared GMM2 at the GMM2 queue tail.
+        if (params.sharedExpert != 0) {
+            Gmm2Shared(params, blockMmad);
+        }
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
             blockMmad.SynchronizeBlock();
         }
 #endif
     }
+
+    // Shared-expert GMM2 (legacy int8 path, prefill and decode): {m, n2, k2} over the shared SwiGLU rows at the
+    // queue tail.
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+    CATLASS_DEVICE
+    void Gmm2Shared(Params const &params, BlockMmad2 &blockMmad)
+    {
+        const uint32_t k2 = params.problemShape.n() / 2;
+        const uint32_t n2 = params.problemShape.k();
+        // Wait on the shared SwiGLU flag only.
+        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        BlockScheduler blockScheduler;
+        AscendC::GlobalTensor<typename BlockMmad2::ElementB> gmB2;
+        AscendC::GlobalTensor<ElementScale> gmS2;
+        // Shared weights are local tensors; L2 stays enabled.
+        gmB2.SetGlobalBuffer(reinterpret_cast<__gm__ typename BlockMmad2::ElementB *>(params.sharedW2));
+        gmS2.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale *>(params.sharedS2));
+        GemmCoord problemShape{params.problemShape.m(), n2, k2};
+        LayoutA layoutA = params.layoutA2.GetTileLayout(problemShape.GetCoordMK());
+        LayoutB layoutB2 = params.layoutB2;
+        LayoutScale layoutScale = params.layoutScale2;
+        LayoutC layoutC = LayoutC(problemShape.m(), problemShape.n());
+        blockScheduler.Update(problemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
+        const uint32_t coreLoops = blockScheduler.GetCoreLoops();
+        for (uint32_t loopIdx = coreIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
+            GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
+            MatrixCoord offsetA{blockCoord.m() * L1TileShape2::M, blockCoord.k() * L1TileShape2::K};
+            MatrixCoord offsetB{blockCoord.k() * L1TileShape2::K, blockCoord.n() * L1TileShape2::N};
+            MatrixCoord offsetC{blockCoord.m() * L1TileShape2::M, blockCoord.n() * L1TileShape2::N};
+            int64_t gmOffsetA = layoutA.GetOffset(offsetA);
+            int64_t gmOffsetB = layoutB2.GetOffset(offsetB);
+            int64_t gmOffsetC = layoutC.GetOffset(offsetC);
+            int64_t gmOffsetS = blockCoord.n() * L1TileShape2::N;
+            for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
+                uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
+                LayoutA layoutAChunk = params.layoutA2.GetTileLayout(MakeCoord(mRows, problemShape.k()));
+                LayoutC layoutCChunk = LayoutC(mRows, problemShape.n());
+                // int8 route: MX scale tensors stay empty.
+                AscendC::GlobalTensor<uint8_t> gmMxScaleA2;
+                AscendC::GlobalTensor<uint8_t> gmMxScaleB2;
+                auto *a2Ptr = reinterpret_cast<__gm__ ElementD1 *>(workspaceInfo.ptrPermutedShared);
+                a2Ptr += gmOffsetA + (int64_t)mBase * problemShape.k();
+                AscendC::GlobalTensor<ElementD1> gmChunkA2;
+                gmChunkA2.SetGlobalBuffer(a2Ptr);
+                gmChunkA2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                auto *c2Ptr = reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC2Shared);
+                c2Ptr += gmOffsetC + (int64_t)mBase * problemShape.n();
+                AscendC::GlobalTensor<ElementC> gmChunkC2;
+                gmChunkC2.SetGlobalBuffer(c2Ptr);
+                gmChunkC2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk,
+                          gmS2[gmOffsetS], layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0,
+                          gmMxScaleA2, gmMxScaleB2, 0, 0);
+            }
+        }
+        // One extra GMM2->Combine round for the shared dequant, on this TU's release channel.
+        blockMmad.SynchronizeBlock();
+        ReleaseGmm2Group(params, PlanGroupCount(params));
+    }
+#endif
 
     CATLASS_DEVICE
     void InitArithProgress(Params const &params)
@@ -2520,9 +2983,11 @@ private:
                 AscendC::DataCopy(readyGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
             }
 
-            // Reset the SwiGLU counters and, on MXFP8 prefill, the GMM2 progress flag in the padding.
-            const uint64_t progressBytes =
-                UseGmm2WorkspaceFlag(params) ? DFC_GMM2_READY_OFFSET + DFC_GMM2_READY_BYTES : DFC_SWIGLU_DONE_BYTES;
+            // Reset the SwiGLU chunk counters and the per-AIC GMM2 progress slots here: every core's first
+            // publication this launch then starts from zero and the combine's wait has a valid floor.
+            const uint64_t progressBytes = DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
+                                           DfcAlign512(static_cast<int64_t>(
+                                               zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
             const uint32_t progressInts = static_cast<uint32_t>(progressBytes / sizeof(int32_t));
             AscendC::GlobalTensor<int32_t> progressGm;
             progressGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrSwigluDone));
@@ -2608,6 +3073,12 @@ private:
         ProfStart(params, ZBAL_PROF_DFC_INIT_ROUTING);
         ScenarioPolicy::DispatchStage::template Run<ElementD2>(params, workspaceInfo, localTokenPerExpert, moeWsOff);
         ProfStop(params, ZBAL_PROF_DFC_INIT_ROUTING);
+
+        // Set the early-release flag after the routed quant mirrors x into shared-A.
+        if (params.sharedExpert != 0) {
+            AscendC::SyncAll<true>();
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(sharedQuantFlag_);
+        }
 
         ProfStart(params, ZBAL_PROF_DFC_CROSS_RANK_SYNC);
         AcquireTokenCounts(params);
@@ -2833,12 +3304,42 @@ private:
         // SwiGLU walks DFC_SWIGLU_CHUNKS row chunks, each released by one GMM1 signal, so only the tail chunk can be
         // exposed to GMM1's own tail. GMM2 takes one coarse release plus the per-chunk counters added below.
         const bool w2CopyLane = W2IsCopyLane(params);
+        // Dense compute-lane id for the row stripes; copy lanes never reach any epilogue work, so this is only
+        // consumed on compute lanes.
+        const uint32_t swigluLaneIdx = W2WorkLaneIdx(params);
+        // Shared-expert SwiGLU runs before the routed GMM1 wait. Every AIV lane joins the cross-core handshake so
+        // the 0x2 set/ack pairing stays intact; the w2 copy lanes skip only the epilogue work itself.
+        if (params.sharedExpert != 0) {
+            AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+            AscendC::SyncAll<true>();
+            if (!w2CopyLane && params.problemShape.m() > 0) {
+                if constexpr (!kMxRequant) {
+                    MatrixCoord offsetC{0U, 0U};
+                    MatrixCoord shapeC{params.problemShape.m(), params.problemShape.n()};
+                    LayoutC layoutC{params.problemShape.m(), params.problemShape.n()};
+                    int64_t gmOffsetC = layoutC.GetOffset(offsetC);
+                    int64_t gmOffsetD = 0;
+                    blockEpilogue1(gmCShared[gmOffsetC], shapeC, gmASharedScale[0], gmPermutedShared[gmOffsetD],
+                                   gmScale2Shared[0], params.epilogueCoreNum, swigluLaneIdx);
+                } else {
+                    // MX fp8: per-32 e8m0 rows land at xScale2Row stride; rows stay 512B-padded like
+                    // gmPermutedToken.
+                    MatrixCoord shapeC{params.problemShape.m(), params.problemShape.n()};
+                    AscendC::GlobalTensor<int8_t> gmScale2SharedMx;
+                    gmScale2SharedMx.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrScale2Shared));
+                    blockEpilogue1(gmCShared[0], shapeC, gmASharedScale[0], gmPermutedShared[0], gmScale2SharedMx[0],
+                                   params.epilogueCoreNum, swigluLaneIdx);
+                }
+            }
+            AscendC::SyncAll<true>();
+            // Signal the shared GMM2.
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        }
         const uint32_t balGroups = BalanceEnabled(params) ? PlanGroupCount(params)
                                                           : static_cast<uint32_t>(params.expertPerRank);
         const uint32_t nChunks = SwiGLUChunkCount(balGroups);
         const uint32_t half = nChunks / 2;
         uint32_t chunkRow[DFC_SWIGLU_CHUNKS + 1];
-        const uint32_t swigluLaneIdx = W2WorkLaneIdx(params);
         SwiGLUChunkRows(params, balGroups, nChunks, chunkRow);
         ProfStart(params, ZBAL_PROF_DFC_SWIGLU);
         for (uint32_t c = 0; !w2CopyLane && c < nChunks; ++c) {
@@ -2904,6 +3405,11 @@ private:
             ProfStart(params, ZBAL_PROF_DFC_COMBINE);
             Combine(params, blockEpilogue2, gmm2SyncIdx);
             ProfStop(params, ZBAL_PROF_DFC_COMBINE);
+        }
+
+        // Dequantize the shared C2 rows into ptrSharedOut.
+        if (params.sharedExpert != 0) {
+            SharedDequantOut(params, gmm2SyncIdx);
         }
 
         // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
@@ -2975,7 +3481,119 @@ private:
                                        reinterpret_cast<GM_ADDR>(params.ptrOutput), &tilingData,
                                        static_cast<int32_t>(coreIdx), static_cast<int32_t>(coreNum));
         kernelMoeTokenUnpermuteOp.Process();
+
+        // Shared-expert output add: out[t] += sharedOut[t] over this lane's unpermute rows.
+        if (params.sharedExpert != 0) {
+            SharedAccumulateOutput(params, tilingData);
+        }
         ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE);
+    }
+
+    // Shared-expert dequant (AIV): dequantize shared C2 rows into ptrSharedOut, one row stripe per lane.
+    CATLASS_DEVICE
+    void SharedDequantOut(Params const &params, int32_t &gmm2SyncIdx)
+    {
+        const uint32_t groups = PlanGroupCount(params);
+        CombineWaitGmm2Group(params, groups, gmm2SyncIdx);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        const uint32_t m = params.problemShape.m();
+        const uint32_t n2 = params.problemShape.k();
+        if (m == 0 || n2 == 0) {
+            return;
+        }
+        constexpr uint32_t kDequantChunk = 16384;
+        // UB staging: fp16 accum 32KB | float 64KB | D2 32KB | scale.
+        AscendC::LocalTensor<ElementC> ubC2 = resource.ubBuf.template GetBufferByByte<ElementC>(0);
+        AscendC::LocalTensor<float> ubF = resource.ubBuf.template GetBufferByByte<float>(32 * 1024);
+        AscendC::LocalTensor<ElementD2> ubD2 = resource.ubBuf.template GetBufferByByte<ElementD2>(96 * 1024);
+        const AscendC::DataCopyPadExtParams<ElementC> padC2{false, 0, 0, 0};
+        // MX fp8: gmC2Shared is already dequantized fp16 by the GMM2 fixpipe (block e8m0 scales folded in),
+        // so no per-row scale is applied here; the int8 route keeps the fp32 per-token scale.
+        constexpr bool kMxRequant = Gemm::Tile::IsMxFp8Payload<ElementD1>::value;
+        for (uint32_t row = coreIdx; row < m; row += coreNum) {
+            const int64_t rowOff = static_cast<int64_t>(row) * n2;
+            float scale2 = 1.0f;
+            if constexpr (!kMxRequant) {
+                AscendC::LocalTensor<float> ubScale = resource.ubBuf.template GetBufferByByte<float>(128 * 1024);
+                const AscendC::DataCopyExtParams scaleParams{1U, sizeof(float), 0U, 0U, 0U};
+                const AscendC::DataCopyPadExtParams<float> padScale{false, 0, 0, 0};
+                AscendC::DataCopyPad(ubScale, gmScale2Shared[row], scaleParams, padScale);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+                scale2 = ubScale.GetValue(0);
+            }
+            for (uint32_t base = 0; base < n2; base += kDequantChunk) {
+                const uint32_t cnt = (n2 - base < kDequantChunk) ? (n2 - base) : kDequantChunk;
+                const uint32_t copyBytes = static_cast<uint32_t>(cnt * sizeof(ElementC));
+                const AscendC::DataCopyExtParams copyParams{1U, copyBytes, 0U, 0U, 0U};
+                AscendC::DataCopyPad(ubC2, gmC2Shared[rowOff + base], copyParams, padC2);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::Cast(ubF, ubC2, AscendC::RoundMode::CAST_NONE, cnt);
+                if constexpr (!kMxRequant) {
+                    AscendC::Muls(ubF, ubF, scale2, cnt);
+                }
+                AscendC::Cast(ubD2, ubF, AscendC::RoundMode::CAST_TRUNC, cnt);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                const uint32_t storeBytes = static_cast<uint32_t>(cnt * sizeof(ElementD2));
+                const AscendC::DataCopyExtParams storeParams{1U, storeBytes, 0U, 0U, 0U};
+                AscendC::DataCopyPad(gmSharedOut[rowOff + base], ubD2, storeParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
+    }
+
+    // Shared-expert output add (AIV lanes): out[t] += sharedOut[t] right after the routed unpermute. The row range
+    // mirrors KernelMoeTokenUnpermute::Init so a lane only touches rows it wrote itself.
+    CATLASS_DEVICE
+    void SharedAccumulateOutput(Params const &params, MoeTokenUnpermuteTilingData const &unpermuteTiling)
+    {
+        const uint32_t n2 = params.problemShape.k();
+        // Same per-lane token split as KernelMoeTokenUnpermute::Init.
+        const int64_t baseLen = unpermuteTiling.tokens_core_length;
+        const int64_t remain = unpermuteTiling.tokens_core_remain;
+        const int64_t lane = static_cast<int64_t>(coreIdx);
+        const int64_t rows = baseLen + ((lane < remain) ? 1 : 0);
+        const int64_t rowStart = (lane < remain) ? (baseLen + 1) * lane
+                                                 : (baseLen + 1) * remain + baseLen * (lane - remain);
+        if (rows <= 0 || n2 == 0) {
+            return;
+        }
+        // Drain in-flight MTE3 stores before reusing UB.
+        AscendC::PipeBarrier<PIPE_ALL>();
+
+        constexpr uint32_t kAccChunk = 8192;
+        // UB reuse: out 16KB | shared 16KB | two float rows 32KB each.
+        AscendC::LocalTensor<ElementD2> ubOut = resource.ubBuf.template GetBufferByByte<ElementD2>(0);
+        AscendC::LocalTensor<ElementD2> ubShared = resource.ubBuf.template GetBufferByByte<ElementD2>(16 * 1024);
+        AscendC::LocalTensor<float> ubF0 = resource.ubBuf.template GetBufferByByte<float>(32 * 1024);
+        AscendC::LocalTensor<float> ubF1 = resource.ubBuf.template GetBufferByByte<float>(64 * 1024);
+        AscendC::GlobalTensor<ElementD2> gmOut;
+        gmOut.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2 *>(params.ptrOutput));
+        const AscendC::DataCopyPadExtParams<ElementD2> padParams{false, 0, 0, 0};
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t rowOff = (rowStart + r) * static_cast<int64_t>(n2);
+            for (uint32_t base = 0; base < n2; base += kAccChunk) {
+                const uint32_t cnt = (n2 - base < kAccChunk) ? (n2 - base) : kAccChunk;
+                const uint32_t copyBytes = static_cast<uint32_t>(cnt * sizeof(ElementD2));
+                const AscendC::DataCopyExtParams copyParams{1U, copyBytes, 0U, 0U, 0U};
+                AscendC::DataCopyPad(ubOut, gmOut[rowOff + base], copyParams, padParams);
+                AscendC::DataCopyPad(ubShared, gmSharedOut[rowOff + base], copyParams, padParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+                AscendC::Cast(ubF0, ubOut, AscendC::RoundMode::CAST_NONE, static_cast<int32_t>(cnt));
+                AscendC::Cast(ubF1, ubShared, AscendC::RoundMode::CAST_NONE, static_cast<int32_t>(cnt));
+                AscendC::Add(ubF0, ubF0, ubF1, static_cast<int32_t>(cnt));
+                AscendC::Cast(ubOut, ubF0, AscendC::RoundMode::CAST_RINT, static_cast<int32_t>(cnt));
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopyPad(gmOut[rowOff + base], ubOut, copyParams);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
     }
 
     // Poll the own state window until all slotCount contiguous 32B slots at baseOffset carry this launch's flag.
@@ -3033,13 +3651,13 @@ private:
                 currentExpertM = params.maxOutputSize - preSrcExpertSum;
             }
             GemmCoord inGroupProblemShape{currentExpertM, n2, k2};  // M N K
-            // Wait this group's GMM2 round before touching C2. The AIC emits one round per group unconditionally, so
-            // waiting here (once per group, even when this block owns no tile) keeps the flag pair exactly 1:1.
+            // Wait this group's GMM2 round before touching C2. Every AIC core retires every group, so one wait here
+            // (even when this block owns no tile) covers all C2 writers.
             ProfStart(params, ZBAL_PROF_DFC_COMBINE_WAIT);
             CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
             ProfStop(params, ZBAL_PROF_DFC_COMBINE_WAIT);
             ProfStart(params, ZBAL_PROF_DFC_COMBINE_WORK);
-            // Match GMM2's L1TileShape2 grid; a coarser one leaves AIV tiles with no AIC setter, hanging their round.
+            // Same tile grid as GMM2: the per-lane split below assumes the AIC's L1TileShape2 tiling of this group.
             blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
             uint32_t coreLoops = blockScheduler.GetCoreLoops();
             uint32_t startLoopIdx =
@@ -3132,6 +3750,15 @@ private:
 
         // SwiGLU-chunk handshake (AIV -> AIC): one counter per SwiGLU chunk.
         GM_ADDR ptrSwigluDone;
+
+        // Shared-expert workspace regions, appended after the routed regions.
+        GM_ADDR ptrAShared;       // [m, K] quantized x
+        GM_ADDR ptrASharedScale;  // [m] per-token scales, or [m, MxScaleTensorRow(K)] e8m0 on MX fp8
+        GM_ADDR ptrCShared;       // [m, N] GMM1 accumulators
+        GM_ADDR ptrPermutedShared;  // [m, Align512(k2)] SwiGLU output
+        GM_ADDR ptrScale2Shared;    // [m] SwiGLU requant scales, or [m, MxScaleTensorRow(k2)] e8m0 on MX fp8
+        GM_ADDR ptrC2Shared;        // [m, n2] GMM2 accumulators
+        GM_ADDR ptrSharedOut;       // [m, n2] shared output
 
         CATLASS_DEVICE
         WorkspaceInfo() {}
@@ -3369,9 +3996,37 @@ private:
                 workspaceOffset += DfcAlign512(listCap * DFC_READY_FLAG_INTS * static_cast<int64_t>(sizeof(uint32_t)));
             }
 
-            // SwiGLU-chunk counters follow the dispatch-ready block; same host/adaptor tail order.
+            // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots; same host/adaptor tail order.
             ptrSwigluDone = params.ptrWorkspace + workspaceOffset;
-            workspaceOffset += DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES));
+            workspaceOffset += DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
+                               DfcAlign512(static_cast<int64_t>(
+                                   zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
+
+            // Shared-expert regions, appended after the routed regions.
+            {
+                const int64_t m64 = static_cast<int64_t>(params.problemShape.m());
+                // MX fp8 mirrors per-32 e8m0 rows; the int8 route keeps one float scale per token row.
+                constexpr bool kSharedMx = Gemm::Tile::IsMxFp8Payload<ElementA>::value;
+                const int64_t aScaleRow = kSharedMx
+                                              ? static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()))
+                                              : static_cast<int64_t>(sizeof(ElementPerTokenScale));
+                const int64_t s2ScaleRow = kSharedMx ? static_cast<int64_t>(MxScaleTensorRow(k2))
+                                                     : static_cast<int64_t>(sizeof(ElementPerTokenScale));
+                ptrAShared = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * params.problemShape.k() * sizeof(ElementA));
+                ptrASharedScale = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * aScaleRow);
+                ptrCShared = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * params.problemShape.n() * sizeof(ElementC));
+                ptrPermutedShared = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * DfcAlign512(k2));
+                ptrScale2Shared = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * s2ScaleRow);
+                ptrC2Shared = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementC));
+                ptrSharedOut = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
+            }
         }
     };
 
@@ -3431,8 +4086,12 @@ private:
     uint64_t frontPeerWaitCycles_{0};
     uint64_t frontBarrierCycles_{0};
 
-    // GMM2->Combine is AIC->AIV and keeps the reverse-ack id pair; Dispatch->GMM1 uses per-group workspace counters.
+    // GMM2->Combine: the lockstep paths count one reverse set per AIC core per group; the slot channel tracks the
+    // smallest progress a full scan has proven, per lane, so the next groups need no GM poll until it is caught up.
     ReverseFlag gmm2CombineFlag_{DFC_GMM2_COMBINE_FLAG_ID, DFC_GMM2_COMBINE_RV_FLAG_ID};
+    uint32_t gmm2SlotFloor_{0};
+    // The only other reverse-ack pair: the shared-expert quant release runs ahead of its AIC consumer.
+    ReverseFlag sharedQuantFlag_{DFC_SHARED_QUANT_FLAG_ID, DFC_SHARED_QUANT_RV_FLAG_ID};
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
@@ -3447,6 +4106,15 @@ private:
 
     AscendC::GlobalTensor<ElementPerTokenScale> gmPerTokenScale1;
     AscendC::GlobalTensor<ElementPerTokenScale> gmPerTokenScale2;
+
+    // Shared-expert tensors (prefill int8).
+    AscendC::GlobalTensor<int8_t> gmAShared; // shared A is always int8
+    AscendC::GlobalTensor<ElementPerTokenScale> gmASharedScale;
+    AscendC::GlobalTensor<ElementC> gmCShared;
+    AscendC::GlobalTensor<ElementD1> gmPermutedShared;
+    AscendC::GlobalTensor<ElementPerTokenScale> gmScale2Shared;
+    AscendC::GlobalTensor<ElementC> gmC2Shared;
+    AscendC::GlobalTensor<ElementD2> gmSharedOut;
 
     AscendC::GlobalTensor<int32_t> tokenPerExpert;
     AscendC::GlobalTensor<int32_t> cumsumMM;

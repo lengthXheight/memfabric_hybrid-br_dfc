@@ -38,7 +38,8 @@ public:
     __aicore__ inline MoeFullLoadDynamicMxQuant(){};
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
                                 GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth, GM_ADDR dynamicQuantScale,
-                                GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe);
+                                GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
+                                GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert);
     __aicore__ inline void Process();
 
 private:
@@ -83,6 +84,9 @@ private:
     GlobalTensor<float> quantSmoothGm;
 
     GlobalTensor<int8_t> expandedXGm_;
+    GlobalTensor<int8_t> sharedAGm_;
+    GlobalTensor<int8_t> sharedScaleGm_;
+    bool mirrorShared_ = false;
     GlobalTensor<int32_t> expandedRowIdxGm_;
     GlobalTensor<int32_t> expandedExpertIdxGm_;
     GlobalTensor<int32_t> expertTokensCountOrCumsumGm;
@@ -312,6 +316,16 @@ __aicore__ inline void MoeFullLoadDynamicMxQuant<T, FP8T>::CopyOutXQuant1H()
         Compute(smoothLocal);
 
         LocalTensor<int8_t> outLocal = inputXOutQueue.DeQue<int8_t>();
+
+        // Reuse this token's routed MX quant: mirror the fp8 row and its e8m0 tail into shared-A.
+        if (mirrorShared_) {
+            DataCopyExtParams mirrorParams{1, static_cast<uint32_t>(this->cols_), 0, 0, 0};
+            DataCopyPad(sharedAGm_[row * this->cols_], outLocal, mirrorParams);
+            // Scale rows are packed at the same Align32 stride the shared GMM1 e8m0 rows use.
+            DataCopyExtParams mirrorScaleParams{1, scaleTailBytes, 0, 0, 0};
+            DataCopyPad(sharedScaleGm_[row * scaleTailBytes], outLocal[this->scaleUBOffset_], mirrorScaleParams);
+        }
+
         while (curRowsStart <= curRowsEnd && curRowsStart / this->k_ == row) {
             int32_t outIndex = expandedRowIdx.GetValue(curRowsStart);
             curRowsStart++;
@@ -332,7 +346,8 @@ __aicore__ inline void
 MoeFullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
                                          GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
                                          GM_ADDR dynamicQuantScale, GM_ADDR workspace,
-                                         const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe)
+                                         const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
+                                         GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert)
 {
     // MX consumes the block scale in-row; dynamicQuantScale is unused, kept for signature parity with int8 siblings.
     (void)dynamicQuantScale;
@@ -395,6 +410,13 @@ MoeFullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR e
     pipe->InitBuffer(calcQueue, 1, AlignBytes(this->cols_, sizeof(float)));
     // row out buffer: fp8 payload + 256B-aligned e8m0 tail, stride cols+512 covers it (as int8 row).
     pipe->InitBuffer(inputXOutQueue, 1, AlignBytes(this->cols_scale_, sizeof(int8_t)));
+
+    // Shared-expert mirror: the shared GMM1 consumes the same MX quantization, so rows land in dense slabs.
+    this->mirrorShared_ = sharedExpert && sharedA != nullptr && sharedScale != nullptr;
+    if (this->mirrorShared_) {
+        sharedAGm_.SetGlobalBuffer((__gm__ int8_t *)sharedA);
+        sharedScaleGm_.SetGlobalBuffer((__gm__ int8_t *)sharedScale);
+    }
 }
 
 template <typename T, typename FP8T>
