@@ -199,6 +199,9 @@ static inline uint64_t BalanceResidentPlanInts(uint64_t r, uint64_t epr)
     offset += BalanceWindowInts(e);                       // allocMe
     offset += BalanceWindowInts(32);                      // acc32
     offset += BalanceWindowInts(listCap * r) * 2;         // stagingSrc, stagingOff
+    offset += BalanceWindowInts(listCap * 4);             // entryScratch
+    offset += BalanceWindowInts(listCap * r);             // entrySrcRows
+    offset += BalanceWindowInts(listCap) * 2;             // entryOrder, entryUsed
     return offset;
 }
 

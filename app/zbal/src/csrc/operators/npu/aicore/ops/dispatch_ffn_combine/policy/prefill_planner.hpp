@@ -55,6 +55,10 @@ struct BalancePlanLayout {
     uint32_t acc32;       // 32        vector accumulator for the column sums
     uint32_t stagingSrc;  // listCap*R entry src counts, block-copied out at the end
     uint32_t stagingOff;  // listCap*R entry src offsets, same
+    uint32_t entryScratch; // listCap*4 candidates {eid, rows, g0, slot} before the ready sort
+    uint32_t entrySrcRows; // listCap*R per-candidate per-source rows, the sort key
+    uint32_t entryOrder;   // listCap   sorted candidate indices
+    uint32_t entryUsed;    // listCap   selection-sort taken flags
     uint32_t totalInts;
 };
 
@@ -89,7 +93,11 @@ CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr,
     L.acc32 = L.allocMe + BalanceWindowInts(E);
     L.stagingSrc = L.acc32 + BalanceWindowInts(32);
     L.stagingOff = L.stagingSrc + BalanceWindowInts(listCap * R);
-    L.totalInts = L.stagingOff + BalanceWindowInts(listCap * R);
+    L.entryScratch = L.stagingOff + BalanceWindowInts(listCap * R);
+    L.entrySrcRows = L.entryScratch + BalanceWindowInts(listCap * 4);
+    L.entryOrder = L.entrySrcRows + BalanceWindowInts(listCap * R);
+    L.entryUsed = L.entryOrder + BalanceWindowInts(listCap);
+    L.totalInts = L.entryUsed + BalanceWindowInts(listCap);
     return L;
 }
 
@@ -397,6 +405,55 @@ CATLASS_DEVICE void BalanceBuildAllocMe(AscendC::LocalTensor<int32_t> &ub,
     }
 }
 
+// Per-source row split of one candidate, from the cross-rank cumsum ∩ [g0,g1). The staging pass below repeats the
+// same slicing after the sort; this pass only exists so the sorter can look at a candidate before emitting it.
+CATLASS_DEVICE void BalanceFillEntrySrc(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
+                                       uint32_t cand, uint32_t e, int32_t g0, int32_t rows,
+                                       uint32_t R, uint32_t E)
+{
+    const int32_t g1 = g0 + rows;
+    int32_t cum = 0;
+    for (uint32_t r = 0; r < R; r++) {
+        const uint32_t prefixRow = L.prefixAll + r * (E + 1);
+        const int32_t c = ub(prefixRow + e + 1) - ub(prefixRow + e);
+        const int32_t segStart = g0 > cum ? g0 : cum;
+        const int32_t segEnd = g1 < cum + c ? g1 : cum + c;
+        ub.SetValue(L.entrySrcRows + cand * R + r, segEnd > segStart ? segEnd - segStart : 0);
+        cum += c;
+    }
+}
+
+// Selection sort over [lo,hi): emit the candidate whose largest per-source row count is smallest, i.e. the group
+// whose slowest source needs to deliver the fewest rows on its own. No cross-entry accumulation, so the key is the
+// static per-group max. Big groups land behind the light ones and their pull overlaps their GMM1. Ties keep the
+// lower candidate index, so the plan stays deterministic.
+CATLASS_DEVICE void BalanceSortEntries(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
+                                      uint32_t lo, uint32_t hi, uint32_t R)
+{
+    for (uint32_t p = lo; p < hi; p++) {
+        uint32_t best = lo;
+        int32_t bestReady = 0x7fffffff;
+        for (uint32_t c = lo; c < hi; c++) {
+            if (ub(L.entryUsed + c) != 0) {
+                continue;
+            }
+            int32_t ready = 0;
+            for (uint32_t r = 0; r < R; r++) {
+                const int32_t rows = ub(L.entrySrcRows + c * R + r);
+                if (rows > ready) {
+                    ready = rows;
+                }
+            }
+            if (ready < bestReady) {
+                bestReady = ready;
+                best = c;
+            }
+        }
+        ub.SetValue(L.entryUsed + best, 1);
+        ub.SetValue(L.entryOrder + p, static_cast<int32_t>(best));
+    }
+}
+
 // build local/foreign experts token/weights/scales details, return listLen
 CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
                                              uint32_t R, uint32_t epr, uint32_t me, uint32_t slots)
@@ -414,6 +471,10 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
     AscendC::Duplicate(ub[L.stagingSrc], 0, static_cast<int32_t>(BalanceWindowInts(listCap * R)));
     AscendC::Duplicate(ub[L.stagingOff], 0, static_cast<int32_t>(BalanceWindowInts(listCap * R)));
     AscendC::Duplicate(ub[L.keepRows], 0, static_cast<int32_t>(BalanceWindowInts(epr)));
+    AscendC::Duplicate(ub[L.entryScratch], 0, static_cast<int32_t>(BalanceWindowInts(listCap * 4)));
+    AscendC::Duplicate(ub[L.entrySrcRows], 0, static_cast<int32_t>(BalanceWindowInts(listCap * R)));
+    AscendC::Duplicate(ub[L.entryOrder], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
+    AscendC::Duplicate(ub[L.entryUsed], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
@@ -435,11 +496,10 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         foreignCnt++;
     }
 
-    // Emit the local entries first, then the foreign ones; slot ids follow the foreign emission order and the
-    // budget bounds foreignCnt by slots.
-    uint32_t listLen = 0;
-    int32_t rowBase = 0;
+    // Park every candidate in entryScratch {eid, rows, g0, slot}: locals first (slot -1), then foreign experts in
+    // scan order. keepRows stays indexed by the local expert id, so it is independent of the emission order.
     const uint32_t myWin = L.allocAll + me * blockInts;
+    uint32_t candCnt = 0;
     for (uint32_t le = 0; le < epr; le++) {
         const int32_t kept = ub(myWin + le * R + me);
         // Home slice starts after receivers ranked below us: they own the head of the expert's global row sequence.
@@ -447,16 +507,13 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         for (uint32_t d = 0; d < me; d++) {
             g0Local += ub(myWin + le * R + d);
         }
-        const uint32_t ent = L.expertList + listLen * 4;
-        ub.SetValue(ent, static_cast<int32_t>(homeBase + le));
-        ub.SetValue(ent + 1, rowBase);
-        ub.SetValue(ent + 2, kept);
-        ub.SetValue(ent + 3, -1);  // local weight slab marker
-        ub.SetValue(L.listCumsum + listLen, rowBase);
-        ub.SetValue(L.g0List + listLen, g0Local);
+        ub.SetValue(L.entryScratch + candCnt * 4 + 0, static_cast<int32_t>(homeBase + le));
+        ub.SetValue(L.entryScratch + candCnt * 4 + 1, kept);
+        ub.SetValue(L.entryScratch + candCnt * 4 + 2, g0Local);
+        ub.SetValue(L.entryScratch + candCnt * 4 + 3, -1);  // local weight slab marker
         ub.SetValue(L.keepRows + le, kept);
-        rowBase += kept;
-        listLen++;
+        BalanceFillEntrySrc(ub, L, candCnt, homeBase + le, g0Local, kept, R, E);
+        candCnt++;
     }
     for (uint32_t f = 0; f < foreignCnt; f++) {
         const uint32_t e = static_cast<uint32_t>(ub(L.migMatrix + f));
@@ -467,14 +524,32 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         for (uint32_t d = 0; d < me; d++) {
             g0 += ub(ownerWin + rowOff + d);
         }
+        ub.SetValue(L.entryScratch + candCnt * 4 + 0, static_cast<int32_t>(e));
+        ub.SetValue(L.entryScratch + candCnt * 4 + 1, got);
+        ub.SetValue(L.entryScratch + candCnt * 4 + 2, g0);
+        ub.SetValue(L.entryScratch + candCnt * 4 + 3, static_cast<int32_t>(f));  // slot id: foreign scan order
+        BalanceFillEntrySrc(ub, L, candCnt, e, g0, got, R, E);
+        candCnt++;
+    }
+
+    // Emit locals first and foreign experts last, so a receiver runs its own experts' GMM1/GMM2 first and the
+    // migrated expert's last. Inside each run the order is ready-ascending: light groups start while a big group
+    // is still being pulled, so its latency hides behind their GEMM.
+    BalanceSortEntries(ub, L, 0, epr, R);
+    BalanceSortEntries(ub, L, epr, candCnt, R);
+
+    uint32_t listLen = 0;
+    int32_t rowBase = 0;
+    for (uint32_t pos = 0; pos < candCnt; pos++) {
+        const uint32_t c = static_cast<uint32_t>(ub(L.entryOrder + pos));
         const uint32_t ent = L.expertList + listLen * 4;
-        ub.SetValue(ent, static_cast<int32_t>(e));
+        ub.SetValue(ent, ub(L.entryScratch + c * 4 + 0));
         ub.SetValue(ent + 1, rowBase);
-        ub.SetValue(ent + 2, got);
-        ub.SetValue(ent + 3, static_cast<int32_t>(f));
+        ub.SetValue(ent + 2, ub(L.entryScratch + c * 4 + 1));
+        ub.SetValue(ent + 3, ub(L.entryScratch + c * 4 + 3));
         ub.SetValue(L.listCumsum + listLen, rowBase);
-        ub.SetValue(L.g0List + listLen, g0);
-        rowBase += got;
+        ub.SetValue(L.g0List + listLen, ub(L.entryScratch + c * 4 + 2));
+        rowBase += ub(L.entryScratch + c * 4 + 1);
         listLen++;
     }
 
