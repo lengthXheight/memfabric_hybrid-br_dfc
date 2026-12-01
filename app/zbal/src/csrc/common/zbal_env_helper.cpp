@@ -23,6 +23,7 @@ uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
 std::string EnvHelper::PROF_DIR = "/home/";
 bool EnvHelper::DFC_WEIGHT_UDMA = true;
 bool EnvHelper::DFC_BALANCE = true;
+bool EnvHelper::DFC_DYNAMIC_PULL = false;
 
 void EnvHelper::Initialize() noexcept
 {
@@ -32,6 +33,7 @@ void EnvHelper::Initialize() noexcept
     OP_DEFAULT_STREAM = (Func::GetEnv<uint32_t>(ENV_NAME_OP_DEFUALT_STREAM, 0) == 1);
     DFC_WEIGHT_UDMA = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_WEIGHT_UDMA, 1U) == 1U);
     DFC_BALANCE = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U);
+    DFC_DYNAMIC_PULL = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_DYNAMIC_PULL, 0U) == 1U);
 }
 
 void EnvHelper::DumpEnv() noexcept
@@ -42,6 +44,7 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_WEIGHT_UDMA << " = " << DFC_WEIGHT_UDMA);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_DYNAMIC_PULL << " = " << DFC_DYNAMIC_PULL);
 }
 
 // Prefill-only switch, on by default; decode never balances. Like the other switches the value is read once in
@@ -49,6 +52,11 @@ void EnvHelper::DumpEnv() noexcept
 bool EnvHelper::DfcBalanceEnabled(int64_t scenarioMode)
 {
     return scenarioMode == 0 && DFC_BALANCE;
+}
+
+bool EnvHelper::DfcDynamicPullEnabled()
+{
+    return DFC_DYNAMIC_PULL;
 }
 
 bool EnvHelper::DfcWeightUdmaEnabled()

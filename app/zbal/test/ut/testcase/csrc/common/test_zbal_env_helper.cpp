@@ -27,6 +27,7 @@ public:
         unsetenv(ENV_NAME_OP_DEFUALT_STREAM);
         unsetenv(ENV_NAME_DFC_WEIGHT_UDMA);
         unsetenv(ENV_NAME_DFC_BALANCE);
+        unsetenv(ENV_NAME_DFC_DYNAMIC_PULL);
     }
 
     void TearDown() override
@@ -37,6 +38,7 @@ public:
         unsetenv(ENV_NAME_OP_DEFUALT_STREAM);
         unsetenv(ENV_NAME_DFC_WEIGHT_UDMA);
         unsetenv(ENV_NAME_DFC_BALANCE);
+        unsetenv(ENV_NAME_DFC_DYNAMIC_PULL);
     }
 };
 
@@ -59,6 +61,20 @@ TEST_F(TestZBALEnvHelper, InitializeWithDefaultEnv)
     EXPECT_EQ(EnvHelper::PROF_TRACING_MAX_COUNT, 0u);
     // UDMA weight prefetch is on unless the env asks for the MTE path.
     EXPECT_TRUE(EnvHelper::DFC_WEIGHT_UDMA);
+}
+
+TEST_F(TestZBALEnvHelper, DfcDynamicPullIsOptIn)
+{
+    EnvHelper::Initialize();
+    EXPECT_FALSE(EnvHelper::DfcDynamicPullEnabled());
+
+    setenv(ENV_NAME_DFC_DYNAMIC_PULL, "1", 1);
+    EnvHelper::Initialize();
+    EXPECT_TRUE(EnvHelper::DfcDynamicPullEnabled());
+
+    setenv(ENV_NAME_DFC_DYNAMIC_PULL, "0", 1);
+    EnvHelper::Initialize();
+    EXPECT_FALSE(EnvHelper::DfcDynamicPullEnabled());
 }
 
 TEST_F(TestZBALEnvHelper, InitializeWithDfcWeightUdmaDisabled)

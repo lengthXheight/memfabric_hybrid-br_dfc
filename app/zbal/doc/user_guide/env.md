@@ -33,7 +33,21 @@
 | `DEEP_NORMAL_MODE_USE_INT8_QUANT` | MoE dispatch是否使用INT8量化     | `"1"` 启用，其他值不启用，默认关闭                |
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
 | `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关             | `0`（关闭）/ 非0（开启），默认 `1`；decode 恒不生效 |
+| `ZBAL_DFC_DYNAMIC_PULL`           | 按专家组有效行数分配 Pull AIV    | `0`（默认）关闭，`1` 开启 |
 | `ZBAL_DFC_WEIGHT_UDMA`            | 均衡搬迁的外来专家权重是否走 AIV UDMA（仅 A5 生效） | `1`（默认）启用；其他值回落到 AIV MTE 拷贝；mix alloc（vmm）下恒不启用 |
+
+### DFC 动态 Pull 验收
+
+在 A3 或 A5 主机加载 CANN 环境，安装本分支构建的 ZBAL wheel 及其 PyTorch NPU 依赖后运行。
+
+```bash
+bash app/zbal/test/python/deepep/run_dfc_dynamic_pull_acceptance.sh --chip A5 --devices 0,1,2,3
+```
+
+脚本对同一组输入分别关闭和开启 `ZBAL_DFC_DYNAMIC_PULL`，逐 rank 校验输出与专家计数。
+它还记录正常、偏斜及单源热点路由下的性能。可用 `--out` 指定一个新目录保存日志及对照表。
+`performance.tsv` 的 `max_us` 是所有 rank 和样本中的最大 kernel 时延。
+Dispatch 和 GMM1 Wait 的列使用单独 profiling 轮次采集的平均 tick。
 
 ## Memory / Allocator
 

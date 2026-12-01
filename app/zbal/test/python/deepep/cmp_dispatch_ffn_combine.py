@@ -1062,8 +1062,19 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
     per-process salted, so never seed from it). normal / dispersed are the two
     DSV4.1-measured layer classes kept as separate scenarios, with the skew
     calibrated to the real numbers."""
-    g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
     n = bs * topk
+    if pattern == "single-source":
+        if ne == nle or topk >= ne:
+            raise ValueError("single-source routing requires EP >= 2 and topk < num_experts")
+        # Rank 0 sends one pick per token to rank 1's first expert. All other picks avoid that expert.
+        hot_expert = nle
+        flat = (torch.arange(n, dtype=torch.int32, device="cpu") + rank * nle) % (ne - 1)
+        flat += flat >= hot_expert
+        if rank == 0:
+            flat[::topk] = hot_expert
+        return flat.reshape(bs, topk).to(out_device)
+
+    g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
     if pattern == "normal":
         # DSV4.1 smooth-layer class (30/40 of real layers): lognormal expert
         # tail sigma 0.90 on a group-common table.
@@ -2761,14 +2772,15 @@ if __name__ == "__main__":
                              "(negative gmC2/combine half-axis) + per-slot {0.25,0.5,1} topk weights; "
                              "sat = fp8-only second one-hot at amp/2 in the same MX block (block amax picked "
                              "from a neighbor, payload strictly below format max)")
-    parser.add_argument("--perf-routing", choices=["normal", "dispersed", "onesink"],
+    parser.add_argument("--perf-routing", choices=["normal", "dispersed", "onesink", "single-source"],
                         default=None,
                         help="override the perf-mode routing table; normal/dispersed are the two DSV4.1-"
                              "measured layer classes kept as separate scenarios with the skew calibrated to "
                              "the GSM8K numbers (top-10/384 share 22-64%, normalized entropy 0.59-0.85, "
                              "rank spread ~1.35x); onesink is the adversarial slot-budget shape (rank 0 "
                              "idle, every other rank feeds it); reuses the deterministic balance pattern "
-                             "generators so the skew shape is identical across balance on/off arms")
+                             "generators so the skew shape is identical across balance on/off arms. "
+                             "single-source sends the hot expert's picks from rank 0 alone")
     parser.add_argument("--precision-rtol", type=float, default=5e-2,
                         help="row-relative error threshold for --check-precision (default 5e-2: INT8 chain "
                              "noise reaches ~4e-2 at the extreme tail of 200K+ elements; real damage is O(1))")

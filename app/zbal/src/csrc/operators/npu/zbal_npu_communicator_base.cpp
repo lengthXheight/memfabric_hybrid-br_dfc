@@ -411,8 +411,8 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     static constexpr uint32_t kMaxSlots = 8192;
 
     // One key for every route: routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits,
-    // sharedExpert flag, w2 offload ratio; the two GVAs are the offload pool bases this tiling embeds.
-    using SlotKey = std::pair<std::array<int64_t, 8>, std::array<uint64_t, 2>>;
+    // sharedExpert flag, w2 offload ratio, dynamic pull; the two GVAs are the offload pool bases.
+    using SlotKey = std::pair<std::array<int64_t, 9>, std::array<uint64_t, 2>>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
     void *devBuf = nullptr;              
@@ -454,7 +454,7 @@ static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::
         std::memcpy(&limitBits, &swigluLimit, sizeof(limitBits));
     }
     return {{routeId, tokenCount, balance, maxOutputSize, scenarioMode, limitBits, sharedExpert,
-             offload ? offload->ratio : 0},
+             offload ? offload->ratio : 0, zbal::EnvHelper::DfcDynamicPullEnabled() ? 1 : 0},
             {offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0}};
 }
 

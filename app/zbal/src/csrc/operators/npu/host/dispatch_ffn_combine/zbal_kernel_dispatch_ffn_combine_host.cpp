@@ -686,6 +686,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.epRankId = epRankId;
     info.listLen = 1;
     info.balance = dims.balance ? 1U : 0U;
+    info.dynamicPull = zbal::EnvHelper::DfcDynamicPullEnabled() ? 1U : 0U;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, dims.epr);
     info.swigluLimit = swigluLimit;

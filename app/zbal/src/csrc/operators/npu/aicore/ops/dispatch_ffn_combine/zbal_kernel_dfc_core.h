@@ -18,6 +18,7 @@
 #include "catlass/catlass.hpp"
 // After catlass: zbal_dfc_layout.h marks its helpers __aicore__ when CATLASS_DEVICE is available.
 #include "zbal_dfc_layout.h"
+#include "zbal_dfc_pull.h"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
@@ -205,6 +206,7 @@ public:
         uint32_t dataOpType = 0;             // combine data path (zbal_data_op_type_t)
         uint32_t smemId = 0;                 // smem shm id backing the AIV-UDMA queue table
         bool weightUdma = false;
+        bool dynamicPull = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
         // Shared-expert fusion (approach B): prefill and decode, int8 on A3/A5 or MX fp8 on A5; independent of
@@ -615,11 +617,11 @@ private:
 
     // AIV: this lane's slice of the group is queued; the add rides the same MTE3 queue behind those copies, so the
     // counter reaching aivNum proves every lane's data landed without an explicit cross-core barrier.
-    CATLASS_DEVICE void AddDispatchReady(uint32_t group)
+    CATLASS_DEVICE void AddDispatchReady(uint32_t group, uint32_t increment)
     {
         AscendC::LocalTensor<int32_t> oneUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         for (int32_t i = 0; i < DFC_READY_FLAG_INTS; i++) {
-            oneUb.SetValue(i, i == 0 ? 1 : 0);
+            oneUb.SetValue(i, i == 0 ? static_cast<int32_t>(increment) : 0);
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -2680,17 +2682,6 @@ private:
         return false;
     }
 
-    // Fold one foreign token-pull into the launch counters (caller gates on profiling + lane 0).
-    CATLASS_DEVICE void AccountTokenCopy(int32_t rows, int32_t bytesPerRow, int64_t startCycles, uint32_t &cnt,
-                                         uint64_t &cycles, uint64_t &worstCycles, uint32_t &bytes) const
-    {
-        const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle() - startCycles);
-        cycles += elapsed;
-        worstCycles = elapsed > worstCycles ? elapsed : worstCycles;
-        bytes += static_cast<uint32_t>(rows) * static_cast<uint32_t>(bytesPerRow);
-        cnt++;
-    }
-
     // One plan segment's pull: gather tokens from source rank r's moe region
     CATLASS_DEVICE void BalancePullOneSrc(Params const &params, uint32_t rowStart, int32_t cnt, uint32_t r,
                                           int32_t srcRowOff, int64_t scaleRow)
@@ -2748,6 +2739,82 @@ private:
         }
     }
 
+    CATLASS_DEVICE void PullIdentitySlice(Params const &params, uint32_t group, uint32_t rowBase,
+                                         zbal::dfc::PullRows slice)
+    {
+        if (slice.Size() == 0) {
+            return;
+        }
+
+        // Find the first source whose inclusive prefix extends past the start of this slice.
+        uint32_t first = 0;
+        uint32_t last = static_cast<uint32_t>(params.EP);
+        while (first < last) {
+            const uint32_t mid = first + (last - first) / 2;
+            if (static_cast<uint32_t>(cumsumMM(mid * params.expertPerRank + group)) <= slice.begin) {
+                first = mid + 1;
+            } else {
+                last = mid;
+            }
+        }
+
+        uint32_t srcBegin = first == 0 ? 0 : cumsumMM((first - 1) * params.expertPerRank + group);
+        for (uint32_t src = first; src < static_cast<uint32_t>(params.EP) && srcBegin < slice.end; ++src) {
+            const uint32_t index = src * params.expertPerRank + group;
+            const uint32_t srcEnd = cumsumMM(index);
+            const auto overlap = zbal::dfc::IntersectPullRows(slice, {srcBegin, srcEnd});
+            if (overlap.Size() != 0) {
+                const uint32_t srcRow = static_cast<uint32_t>(eprCumsum(index)) + (overlap.begin - srcBegin);
+                PullIdentitySegment(params, rowBase + overlap.begin, srcRow, src, overlap.Size());
+            }
+            srcBegin = srcEnd;
+        }
+    }
+
+    struct TokenPullStats {
+        uint32_t count = 0;
+        uint32_t bytes = 0;
+        uint64_t cycles = 0;
+        uint64_t worstCycles = 0;
+    };
+
+    CATLASS_DEVICE void PullBalancedSegment(Params const &params, uint32_t rowStart, int32_t rows, uint32_t src,
+                                            int32_t srcRow, int64_t scaleRow, TokenPullStats *stats)
+    {
+        const bool account = stats != nullptr && src != params.rank;
+        int64_t start = 0;
+        if (account) {
+            ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
+            start = AscendC::GetSystemCycle();
+        }
+        BalancePullOneSrc(params, rowStart, rows, src, srcRow, scaleRow);
+        if (account) {
+            ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
+            const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle() - start);
+            stats->cycles += elapsed;
+            stats->worstCycles = elapsed > stats->worstCycles ? elapsed : stats->worstCycles;
+            stats->bytes += static_cast<uint32_t>(rows) * (params.problemShape.k() + ALIGN_512);
+            ++stats->count;
+        }
+    }
+
+    CATLASS_DEVICE void PullBalancedSlice(Params const &params, uint32_t rowBase, zbal::dfc::PullRows slice,
+                                         __gm__ const int32_t *srcCounts, __gm__ const int32_t *srcOffsets,
+                                         int64_t scaleRow, TokenPullStats *stats)
+    {
+        uint32_t srcBegin = 0;
+        for (uint32_t src = 0; src < static_cast<uint32_t>(params.EP) && srcBegin < slice.end; ++src) {
+            const uint32_t srcEnd = srcBegin + static_cast<uint32_t>(srcCounts[src]);
+            const auto overlap = zbal::dfc::IntersectPullRows(slice, {srcBegin, srcEnd});
+            if (overlap.Size() != 0) {
+                const int32_t srcRow = srcOffsets[src] + static_cast<int32_t>(overlap.begin - srcBegin);
+                PullBalancedSegment(params, rowBase + overlap.begin, static_cast<int32_t>(overlap.Size()), src,
+                                    srcRow, scaleRow, stats);
+            }
+            srcBegin = srcEnd;
+        }
+    }
+
     // Plan-driven pull: gather rows into gmA/gmXScale8 by the plan tables.
     CATLASS_DEVICE void DispatchPullBalanced(Params const &params)
     {
@@ -2784,13 +2851,9 @@ private:
         uint32_t weightBytes = 0;
         uint64_t weightCycles = 0;
         uint64_t weightWorstCycles = 0;
-        uint32_t pullCnt = 0;
-        uint32_t pullBytes = 0;
-        uint64_t pullCycles = 0;
-        uint64_t pullWorstCycles = 0;
+        TokenPullStats pullStats{};
+        TokenPullStats *stats = accountCopies ? &pullStats : nullptr;
         int64_t slabBytes[4] = {0, 0, 0, 0};
-        // Row bytes a foreign pull touches: dense payload plus the 512B-aligned e8m0 tail that rides each row.
-        const int32_t pullRowBytes = static_cast<int32_t>(params.problemShape.k() + ALIGN_512);
         if (accountCopies) {
             BalanceSlotStrides(params, slabBytes);
         }
@@ -2843,7 +2906,14 @@ private:
                 }
             }
 
-            if (pullSliced) {
+            uint32_t readyIncrement = 1;
+            if (params.dynamicPull) {
+                const uint32_t rows = zbal::dfc::ValidPullRows(rowBase, currentM, params.maxOutputSize);
+                const uint32_t active = zbal::dfc::ActivePullLanes(rows, laneNum);
+                const auto slice = zbal::dfc::SplitPullRows(rows, active, laneIdx);
+                PullBalancedSlice(params, rowBase, slice, srcCnt + listIdx * R, srcOff + listIdx * R, scaleRow, stats);
+                readyIncrement = zbal::dfc::PullReadyIncrement(laneIdx, active, laneNum, PlanSlot(params, listIdx) >= 0);
+            } else if (pullSliced) {
                 if (pullSlice < pullQ) {
                     const int32_t cnt = srcCnt[listIdx * R + pullSrc];
                     if (cnt > 0) {
@@ -2856,18 +2926,9 @@ private:
                         const uint32_t begin = pullSlice * per + (pullSlice < rem ? pullSlice : rem);
                         const uint32_t sliceCnt = per + (pullSlice < rem ? 1U : 0U);
                         if (sliceCnt > 0) {
-                            const bool foreignToken = pullSrc != static_cast<uint32_t>(params.rank);
-                            if (foreignToken && accountCopies) {
-                                ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                            }
-                            const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                            BalancePullOneSrc(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt), pullSrc,
-                                              srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin), scaleRow);
-                            if (foreignToken && accountCopies) {
-                                ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                                AccountTokenCopy(static_cast<int32_t>(sliceCnt), pullRowBytes, pullStart, pullCnt,
-                                                 pullCycles, pullWorstCycles, pullBytes);
-                            }
+                            PullBalancedSegment(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt),
+                                                pullSrc, srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin),
+                                                scaleRow, stats);
                         }
                     }
                 }
@@ -2881,29 +2942,22 @@ private:
                     for (uint32_t q = 0; q < r; q++) {
                         intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
                     }
-                    const bool foreignToken = r != static_cast<uint32_t>(params.rank);
-                    if (foreignToken && accountCopies) {
-                        ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                    }
-                    const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                    BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
-                    if (foreignToken && accountCopies) {
-                        ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                        AccountTokenCopy(cnt, pullRowBytes, pullStart, pullCnt, pullCycles, pullWorstCycles, pullBytes);
-                    }
+                    PullBalancedSegment(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow, stats);
                 }
             }
             ProfStop(params, ZBAL_PROF_DFC_DISPATCH_WORK);
             // Settle this lane's MTE3 pulls, then bump the group counter; no grid barrier, so fast lanes move on.
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_ACK);
-            AddDispatchReady(listIdx);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_ACK);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
+            if (readyIncrement != 0) {
+                ProfStart(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
+                ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                ProfStart(params, ZBAL_PROF_DFC_DISPATCH_ACK);
+                AddDispatchReady(listIdx, readyIncrement);
+                ProfStop(params, ZBAL_PROF_DFC_DISPATCH_ACK);
+                ProfStop(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
+            }
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
@@ -2919,8 +2973,8 @@ private:
             zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 2, weightCnt,
                                       weightCycles, weightWorstCycles, weightBytes);
             // Tag 3: same for the foreign token pulls (segments, cycles, worst, bytes): one row per rank in --values.
-            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 3, pullCnt,
-                                      pullCycles, pullWorstCycles, pullBytes);
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 3, pullStats.count,
+                                      pullStats.cycles, pullStats.worstCycles, pullStats.bytes);
         }
     }
     CATLASS_DEVICE
@@ -3159,9 +3213,7 @@ private:
 
         // Per-rank source-offset accumulator: each lane tracks one rank's cumulative offset, avoiding GM table lookups.
         int32_t prevSum = 0;
-        if (pullLaneIdx < params.EP) {
-            prevSum = eprCumsum(pullLaneIdx * params.expertPerRank);
-        } else if (pullSliced) {
+        if (!params.dynamicPull && (pullLaneIdx < R || pullSliced)) {
             prevSum = eprCumsum(static_cast<int32_t>(pullSrc) * params.expertPerRank);
         }
 
@@ -3191,9 +3243,21 @@ private:
         } else if (BalanceEnabled(params)) {
             DispatchPullBalanced(params);
         } else {
+            if (params.dynamicPull) {
+                const uint32_t prefixBytes = R * params.expertPerRank * sizeof(int32_t);
+                DcciPlanTable(workspaceInfo.ptrcumsumMM, prefixBytes);
+                DcciPlanTable(workspaceInfo.ptrEprCumsum, prefixBytes);
+            }
             for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
                 uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
-                if (pullSliced) {
+                uint32_t readyIncrement = 1;
+                if (params.dynamicPull) {
+                    const uint32_t rows = zbal::dfc::ValidPullRows(prevGroupSum1, currentM, params.maxOutputSize);
+                    const uint32_t active = zbal::dfc::ActivePullLanes(rows, params.epilogueCoreNum);
+                    const auto slice = zbal::dfc::SplitPullRows(rows, active, pullLaneIdx);
+                    PullIdentitySlice(params, groupIdx, prevGroupSum1, slice);
+                    readyIncrement = zbal::dfc::PullReadyIncrement(pullLaneIdx, active, params.epilogueCoreNum, false);
+                } else if (pullSliced) {
                     // Rows split evenly, remainder over the low slices
                     if (pullSlice < pullQ) {
                         const int32_t srcBaseRow = static_cast<int32_t>(pullSrc - 1) * params.expertPerRank + groupIdx;
@@ -3235,11 +3299,13 @@ private:
                     }
                 }
                 // Same settle-then-bump as the balanced pull: the drain retires this lane's copies, then the counter.
-                ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
-                AddDispatchReady(groupIdx);
+                if (readyIncrement != 0) {
+                    ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                    AddDispatchReady(groupIdx, readyIncrement);
+                }
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {

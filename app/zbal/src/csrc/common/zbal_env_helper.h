@@ -24,6 +24,7 @@
 #define ENV_NAME_OP_DEFUALT_STREAM  "ZBAL_OP_DEFUALT_STREAM"
 #define ENV_NAME_DFC_BALANCE        "ZBAL_DFC_BALANCE"
 #define ENV_NAME_DFC_WEIGHT_UDMA    "ZBAL_DFC_WEIGHT_UDMA"
+#define ENV_NAME_DFC_DYNAMIC_PULL   "ZBAL_DFC_DYNAMIC_PULL"
 
 namespace zbal {
 
@@ -39,6 +40,7 @@ public:
     static void DumpEnv() noexcept;
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
+    static bool DfcDynamicPullEnabled();
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     static int64_t DfcW2Ratio();
 #endif
@@ -50,6 +52,7 @@ public:
     static std::string PROF_DIR;            /* the dir of zbal perf */
     static bool DFC_WEIGHT_UDMA;            /* balanced weight prefetch over AIV UDMA */
     static bool DFC_BALANCE;                /* prefill expert balance, off in decode */
+    static bool DFC_DYNAMIC_PULL;           /* allocate token pull lanes per expert group */
 };
 } // namespace zbal
 
