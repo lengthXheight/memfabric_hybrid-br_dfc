@@ -291,7 +291,12 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
         W2CopyGroup(params, groupIdx);
         W2NotifyArrive(params, groupIdx);
+        // A copy block's AIC still runs GMM1, so its two copy lanes must also relay the dispatch bank: both subblocks
+        // of that block set once per group, exactly like a work block. Copy lanes never bump DispatchReady, so the
+        // global count the relay waits on comes from the work lanes alone.
+        RelayDispatchNotify(params, groupIdx);
     }
+    RelayDispatchDrain(params, groups);
 }
 
 } // namespace Catlass::Gemm::Kernel

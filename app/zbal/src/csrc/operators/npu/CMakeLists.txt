@@ -50,6 +50,7 @@ ascendc_include_directories(zbal_kernel PRIVATE
         ${ASCEND_HOME_PATH}/include/aclnn
         ${ASCEND_HOME_PATH}/include/aclnn/opdev
         ${ASCEND_HOME_PATH}/asc/include
+        ${ZBAL_BASE_DIR}/../../src/smem/include/device
         ${ZBAL_SRC_DIR}/include
         ${ZBAL_SRC_DIR}/csrc
         ${ZBAL_SRC_DIR}/csrc/common
