@@ -43,6 +43,76 @@ ZBAL_DFC_LAYOUT_FN uint64_t Align512(uint64_t bytes)
     return AlignUpTo(bytes, 512);
 }
 
+// Single-writer control records occupy separate cache lines across AIC/AIV.
+struct ReadySignal {
+    uint32_t value;
+    uint32_t padding[15];
+};
+
+struct ReadyGroup {
+    uint64_t cost;
+    uint64_t remaining;  // coordinator-owned count of unacknowledged tasks
+    uint32_t rowBase;
+    uint32_t rows;
+    uint32_t expert;
+    int32_t slot;
+    uint32_t order;      // group ID at this priority position
+    uint32_t hot;
+    uint32_t padding[6];
+};
+
+struct ReadySegment {
+    uint32_t srcRow;
+    uint32_t dstRow;
+    uint32_t rows;
+};
+
+struct ReadyTask {
+    uint64_t byteOffset;
+    uint32_t sequence;
+    uint32_t group;
+    uint32_t kind;       // 0 = token rows, 1..4 = W1/S1/W2/S2, 5 = stop
+    uint32_t source;
+    uint32_t srcRow;
+    uint32_t dstRow;
+    uint32_t length;     // rows for tokens, bytes for weights
+    uint32_t padding[7];
+};
+
+static_assert(sizeof(ReadyGroup) == 64 && sizeof(ReadyTask) == 64 && sizeof(ReadySignal) == 64);
+
+struct ReadyLayout {
+    uint64_t groups;
+    uint64_t segments;
+    uint64_t mail;
+    uint64_t ack;
+    uint64_t pulled;
+    uint64_t done;
+    uint64_t rounds;
+    uint64_t retired;
+    uint64_t bytes;
+};
+
+ZBAL_DFC_LAYOUT_FN ReadyLayout MakeReadyLayout(uint64_t groups, uint32_t ranks, uint32_t aivs)
+{
+    ReadyLayout l{};
+    l.groups = sizeof(ReadySignal);  // first word holds the number of non-empty groups
+    l.segments = l.groups + groups * sizeof(ReadyGroup);
+    l.mail = Align512(l.segments + groups * ranks * sizeof(ReadySegment));
+    l.ack = l.mail + aivs * sizeof(ReadyTask);
+    l.pulled = l.ack + aivs * sizeof(ReadySignal);
+    l.done = l.pulled + groups * sizeof(ReadySignal);
+    l.rounds = l.done + groups * sizeof(ReadySignal);
+    l.retired = l.rounds + groups * sizeof(ReadySignal);
+    l.bytes = Align512(l.retired + (aivs / 2) * sizeof(ReadySignal));
+    return l;
+}
+
+ZBAL_DFC_LAYOUT_FN uint64_t ReadyScheduleBytes(uint64_t groups, uint32_t ranks, uint32_t aivs)
+{
+    return MakeReadyLayout(groups, ranks, aivs).bytes;
+}
+
 // Row/M-tile granularity of the dispatch and UB scratch buffers.
 ZBAL_DFC_LAYOUT_FN uint64_t Align256(uint64_t bytes)
 {

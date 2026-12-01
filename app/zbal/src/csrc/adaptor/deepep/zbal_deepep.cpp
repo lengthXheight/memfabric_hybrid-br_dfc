@@ -102,7 +102,7 @@ static void CheckDfcW2Grid(uint32_t aicNum)
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
                                                      int64_t maxOutputSize, uint32_t aicNum, bool balance,
-                                                     const zbal::quant::Route &route, bool offload = false)
+                                                     const zbal::quant::Route &route, bool offload, bool readySched)
 {
     using zbal::dfc::Align128;
     using zbal::dfc::Align256;
@@ -233,6 +233,10 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
                           sharedRegionSize;
 
+    if (readySched) {
+        cocWorkspace += zbal::dfc::ReadyScheduleBytes(planListCap, EP, 2 * aicNum);
+    }
+
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
         static_cast<size_t>(aicNum * 2) * 2 * sizeof(int32_t) + 16 * 1024 * 1024;
@@ -339,8 +343,10 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
     if (w2Offload != 0) {
         CheckDfcW2Grid(aicNum);
     }
+    const bool readySched = EnvHelper::DfcReadySchedEnabled() && scenarioMode == 0 && w2Offload == 0 &&
+                            route.id == zbal::quant::RouteId::Int8;
     const size_t bytes = ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffnDim, numLocalExperts, epRankSize, topk, rows,
-                                                                aicNum, balance, route, w2Offload != 0);
+                                                                aicNum, balance, route, w2Offload != 0, readySched);
     return static_cast<int64_t>((bytes + kDfcWorkspaceAlignBytes - 1) / kDfcWorkspaceAlignBytes *
                                 kDfcWorkspaceAlignBytes);
 }
@@ -1110,9 +1116,11 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t ffn_dim = route.bWeightsNInDim1 ? weight1.size(1) : weight1.size(2);
     // dfc w2 offload: dedicated tail AIV lanes carry the pool slabs; the
     // workspace and the host tiling must agree on this split.
+    const bool readySched = EnvHelper::DfcReadySchedEnabled() && scenario_mode == 0 && !shared_on &&
+                            !w2OffloadOn && route.id == zbal::quant::RouteId::Int8;
     int64_t workspaceBytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
         bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance, route,
-        w2OffloadOn));
+        w2OffloadOn, readySched));
     // Resident workspace, sized once: a fresh >1GB symmetric map/unmap per launch is far too slow.
     at::Tensor &workspace = EnsureDfcWorkspace(workspaceBytes);
     workspaceBytes = dfcWorkspaceBytes_;

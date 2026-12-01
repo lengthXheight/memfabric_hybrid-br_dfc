@@ -23,6 +23,7 @@
 #define ENV_NAME_HCCL_OP            "ZBAL_HCCL_OP"
 #define ENV_NAME_OP_DEFUALT_STREAM  "ZBAL_OP_DEFUALT_STREAM"
 #define ENV_NAME_DFC_BALANCE        "ZBAL_DFC_BALANCE"
+#define ENV_NAME_DFC_READY_SCHED    "ZBAL_DFC_READY_SCHED"
 #define ENV_NAME_DFC_WEIGHT_UDMA    "ZBAL_DFC_WEIGHT_UDMA"
 
 namespace zbal {
@@ -39,6 +40,7 @@ public:
     static void DumpEnv() noexcept;
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
+    static bool DfcReadySchedEnabled();
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     static int64_t DfcW2Ratio();
 #endif

@@ -1062,8 +1062,17 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
     per-process salted, so never seed from it). normal / dispersed are the two
     DSV4.1-measured layer classes kept as separate scenarios, with the skew
     calibrated to the real numbers."""
-    g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
     n = bs * topk
+    if pattern == "single-source":
+        if nle == ne or topk >= ne:
+            raise ValueError("single-source routing requires multiple ranks and topk < num_experts")
+        # Only source 0 feeds the first expert on rank 1. The remaining picks skip that expert.
+        flat = (torch.arange(n, dtype=torch.int32, device="cpu") + rank * nle) % (ne - 1)
+        flat += flat >= nle
+        if rank == 0:
+            flat[::topk] = nle
+        return flat.reshape(bs, topk).to(out_device)
+    g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
     if pattern == "normal":
         # DSV4.1 smooth-layer class (30/40 of real layers): lognormal expert
         # tail sigma 0.90 on a group-common table.
@@ -1436,7 +1445,22 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
                                         quant_mode=6 if W4A8 else 1, mode=MODE, swiglu_limit=SWIGLU_LIMIT,
                                         **shared_kwargs)
 
-    fn()  # warmup call discarded (first-call workspace state is a known bug class)
+    if pattern == "single-source":
+        # Reuse the same workspace with a different hot expert. Rotating within each rank preserves capacity.
+        original_eid = eid
+        eid = eid - eid % nle + (eid + 1) % nle
+        warm_output, warm_counts = fn()
+        warm_expected = _exact_expected(par, eid, cols, esc, amp, bs, h, ffn, nle,
+                                        col_sign=(args.exact_family == "mixed"),
+                                        cols2=(cols - 1 if args.exact_family == "sat" else None),
+                                        shared=args.shared_expert)
+        counts = full_counts[rank * nle:(rank + 1) * nle].roll(1).to(eid.device)
+        if not torch.equal(warm_output, warm_expected) or not torch.equal(warm_counts.long(), counts):
+            raise AssertionError(f"rank {rank}: single-source warmup output or expert counts mismatch")
+        eid = original_eid
+        del warm_output, warm_expected, warm_counts
+    else:
+        fn()
     torch.npu.synchronize()
     # The maxOutputSize-sized workspace (~53 GiB at t=16384) lives in the same
     # exchange slice: drop the warmup's cached block so the measured call takes
@@ -2761,7 +2785,7 @@ if __name__ == "__main__":
                              "(negative gmC2/combine half-axis) + per-slot {0.25,0.5,1} topk weights; "
                              "sat = fp8-only second one-hot at amp/2 in the same MX block (block amax picked "
                              "from a neighbor, payload strictly below format max)")
-    parser.add_argument("--perf-routing", choices=["normal", "dispersed", "onesink"],
+    parser.add_argument("--perf-routing", choices=["normal", "dispersed", "onesink", "single-source"],
                         default=None,
                         help="override the perf-mode routing table; normal/dispersed are the two DSV4.1-"
                              "measured layer classes kept as separate scenarios with the skew calibrated to "

@@ -448,6 +448,10 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
                           w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
                           sharedRegionSize;
 
+    if (info.readySched) {
+        cocWorkspace += zbal::dfc::ReadyScheduleBytes(planListCap, EP, info.aivNum);
+    }
+
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topK * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topK * sizeof(int32_t) * 2 +
@@ -686,6 +690,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.epRankId = epRankId;
     info.listLen = 1;
     info.balance = dims.balance ? 1U : 0U;
+    info.readySched = zbal::EnvHelper::DfcReadySchedEnabled() && scenarioMode == 0 && !sharedOn &&
+                      !w2OffloadOn && route.id == zbal::quant::RouteId::Int8 && aivNum == 2 * aicNum && aivNum > 2;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, dims.epr);
     info.swigluLimit = swigluLimit;
@@ -704,7 +710,7 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     info.dataOpType = epGroupInfo.dataOpType;
     info.smemId = 0;  // zbal creates exactly one smem shm per process, so its id is always 0
     const bool weightUdmaSupported = info.dataOpType == ZBAL_DATA_OP_MTE;
-    info.weightUdma = weightUdmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
+    info.weightUdma = !info.readySched && weightUdmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
 
     // Shared expert (validated above): weights come via tiling.
     info.sharedExpert = sharedOn ? 1U : 0U;

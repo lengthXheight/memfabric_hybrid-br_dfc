@@ -186,12 +186,20 @@ struct Legs {
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
         uint32_t startCoreIdx1 = 0;
+        const uint32_t rounds = params.readySched ? kernel.BeginReadyRounds(params) : kernel.PlanGroupCount(params);
         const uint32_t groups1 = kernel.PlanGroupCount(params);
         const uint32_t nChunks = SwiGLUChunkCount(groups1);
         uint32_t chunkBounds[DFC_SWIGLU_CHUNKS] = {};
         uint32_t chunkCursor = 0;
-        kernel.SwiGLUBounds(params, groups1, nChunks, chunkBounds);
-        for (uint32_t groupIdx = 0; groupIdx < groups1; ++groupIdx) {
+        if (!params.readySched) {
+            kernel.SwiGLUBounds(params, groups1, nChunks, chunkBounds);
+        }
+        for (uint32_t round = 0; round < rounds; ++round) {
+            const uint32_t groupIdx = params.readySched ? kernel.ReadyGroupForRound(params, round, rounds) : round;
+            if (params.readySched) {
+                preCurrentmSum = kernel.readyQueues_.groups[groupIdx].rowBase;
+                gmGroupOffsetC = preCurrentmSum * nTotal;
+            }
             uint32_t currentM = kernel.PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
@@ -199,7 +207,9 @@ struct Legs {
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
             // wait current group dispatch done
-            kernel.Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+            if (!params.readySched) {
+                kernel.Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+            }
             // A = pull-gathered dense-K rows; B = zN int8 slab + per-column u64 scale; C fp16 feeds the AIV SwiGLU.
             const uint32_t eid1 = kernel.PlanExpert(params, groupIdx);
             const int32_t slot1 = kernel.PlanSlot(params, groupIdx);
@@ -213,6 +223,10 @@ struct Legs {
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC) + gmGroupOffsetC,
                          slot1 >= 0 || currentM <= OFFICIAL_INT8_TILE_M, coreIdx, coreNum, startCoreIdx1, false,
                          OFFICIAL_INT8_TILE_M, OFFICIAL_INT8_TILE_N);
+            if (params.readySched) {
+                kernel.RetireReadyRound(round, groupIdx);
+                continue;
+            }
             AscendC::PipeBarrier<PIPE_ALL>();
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
                 // notify swiglu that this chunk's output is retired
@@ -222,6 +236,9 @@ struct Legs {
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
         }
 
+        if (params.readySched) {
+            return;
+        }
         // already waited in preview for-loop, confirm again here
         kernel.Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
         kernel.ReleaseSwiglu(params, nChunks - 1);

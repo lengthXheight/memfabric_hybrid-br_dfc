@@ -33,6 +33,7 @@
 | `DEEP_NORMAL_MODE_USE_INT8_QUANT` | MoE dispatch是否使用INT8量化     | `"1"` 启用，其他值不启用，默认关闭                |
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
 | `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关             | `0`（关闭）/ 非0（开启），默认 `1`；decode 恒不生效 |
+| `ZBAL_DFC_READY_SCHED` | A3/A5 INT8 Prefill 按本轮各源读量调度 pull 和 GMM1。支持 BF16/FP16、驻留权重和 balance 开关 | `0`（默认）关闭；`1` 开启。共享专家和 W2 host offload 走原路径；调度开启时外来权重使用 MTE |
 | `ZBAL_DFC_WEIGHT_UDMA`            | 均衡搬迁的外来专家权重是否走 AIV UDMA（仅 A5 生效） | `1`（默认）启用；其他值回落到 AIV MTE 拷贝；mix alloc（vmm）下恒不启用 |
 
 ## Memory / Allocator

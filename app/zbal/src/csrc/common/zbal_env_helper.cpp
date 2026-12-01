@@ -51,6 +51,12 @@ bool EnvHelper::DfcBalanceEnabled(int64_t scenarioMode)
     return scenarioMode == 0 && DFC_BALANCE;
 }
 
+bool EnvHelper::DfcReadySchedEnabled()
+{
+    // Workspace queries may precede communicator initialization.
+    return Func::GetEnv<uint32_t>(ENV_NAME_DFC_READY_SCHED, 0U) == 1U;
+}
+
 bool EnvHelper::DfcWeightUdmaEnabled()
 {
 #if defined(ZBAL_ASCEND_NPU_A5)

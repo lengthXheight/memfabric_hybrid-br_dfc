@@ -18,6 +18,7 @@
 #include "catlass/catlass.hpp"
 // After catlass: zbal_dfc_layout.h marks its helpers __aicore__ when CATLASS_DEVICE is available.
 #include "zbal_dfc_layout.h"
+#include "zbal_dfc_ready_schedule.h"
 #include "catlass/arch/cross_core_sync.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/coord.hpp"
@@ -205,6 +206,7 @@ public:
         uint32_t dataOpType = 0;             // combine data path (zbal_data_op_type_t)
         uint32_t smemId = 0;                 // smem shm id backing the AIV-UDMA queue table
         bool weightUdma = false;
+        bool readySched = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
         // Shared-expert fusion (approach B): prefill and decode, int8 on A3/A5 or MX fp8 on A5; independent of
@@ -353,6 +355,9 @@ private:
     CATLASS_DEVICE void initBuffer(Params const &params)
     {
         workspaceInfo = WorkspaceInfo(params);
+        if (params.readySched) {
+            BindReadySchedule(params);
+        }
         cumsumMM.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrcumsumMM));
         gmA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(workspaceInfo.ptrA));
         gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC));
@@ -1684,11 +1689,20 @@ private:
             }
         }
         const uint32_t groupsG1 = PlanGroupCount(params);
+        const uint32_t rounds = params.readySched ? BeginReadyRounds(params) : groupsG1;
         const uint32_t nChunks = SwiGLUChunkCount(groupsG1);
         uint32_t chunkBounds[DFC_SWIGLU_CHUNKS] = {};
         uint32_t chunkCursor = 0;
-        SwiGLUBounds(params, groupsG1, nChunks, chunkBounds);
-        for (uint32_t groupIdx = 0; groupIdx < groupsG1; ++groupIdx) {
+        if (!params.readySched) {
+            SwiGLUBounds(params, groupsG1, nChunks, chunkBounds);
+        }
+        for (uint32_t round = 0; round < rounds; ++round) {
+            const uint32_t groupIdx = params.readySched ? ReadyGroupForRound(params, round, rounds) : round;
+            if (params.readySched) {
+                preCurrentmSum = readyQueues_.groups[groupIdx].rowBase;
+                gmGroupOffsetA = preCurrentmSum * params.problemShape.k();
+                gmGroupOffsetC = preCurrentmSum * params.problemShape.n();
+            }
             uint32_t currentM = PlanGroupM(params, groupIdx);
             if (preCurrentmSum >= params.maxOutputSize) {
                 currentM = 0;
@@ -1744,7 +1758,9 @@ private:
             // Loop through the matmul of each groupIdx
 
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += loopStride) {
-                Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+                if (!params.readySched) {
+                    Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+                }
 
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
@@ -1810,6 +1826,14 @@ private:
                 }
             }
 
+            if (params.readySched) {
+                if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
+                    blockMmad.SynchronizeBlock();
+                }
+                RetireReadyRound(round, groupIdx);
+                startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
+                continue;
+            }
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
                 syncLoopIdx++;
                 if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
@@ -1828,6 +1852,9 @@ private:
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
         }
 
+        if (params.readySched) {
+            return;
+        }
         Gmm1WaitGroups(params, groupsG1 - 1, syncGroupIdx);
 
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
@@ -2748,6 +2775,8 @@ private:
         }
     }
 
+#include "zbal_kernel_dfc_ready.inl"
+
     // Plan-driven pull: gather rows into gmA/gmXScale8 by the plan tables.
     CATLASS_DEVICE void DispatchPullBalanced(Params const &params)
     {
@@ -3178,6 +3207,12 @@ private:
             }
         }
         // Dispatch-start release: publish the launch stamp, then one 0x2 set per lane; both AIV subblocks must set it.
+        if (params.readySched) {
+            if (coreIdx == 0) {
+                InitReadySchedule(params);
+            }
+            AscendC::SyncAll<true>();
+        }
         ReleaseDispatchToGmm1();
 
         uint32_t prevGroupSum1 = 0;
@@ -3186,7 +3221,12 @@ private:
 #endif
 
         ProfStart(params, ZBAL_PROF_DFC_DISPATCH);
-        if (W2IsCopyLane(params)) {
+        if (params.readySched) {
+            DispatchReadyTasks(params);
+            // SwiGLU reuses A for requantization. Every worker must retire its last pull first.
+            AscendC::SyncAll<true>();
+            DcciPlanTable(workspaceInfo.ptrcumsumMM, params.EP * params.expertPerRank * sizeof(int32_t));
+        } else if (W2IsCopyLane(params)) {
             W2CopyAllGroups(params);
         } else if (BalanceEnabled(params)) {
             DispatchPullBalanced(params);
@@ -3341,12 +3381,20 @@ private:
         const uint32_t half = nChunks / 2;
         uint32_t chunkRow[DFC_SWIGLU_CHUNKS + 1];
         SwiGLUChunkRows(params, balGroups, nChunks, chunkRow);
+        uint32_t readyBounds[DFC_SWIGLU_CHUNKS] = {};
+        uint32_t readyCursor = 0;
+        if (params.readySched) {
+            SwiGLUBounds(params, balGroups, nChunks, readyBounds);
+            readyBounds[nChunks - 1] = balGroups;
+        }
         ProfStart(params, ZBAL_PROF_DFC_SWIGLU);
         for (uint32_t c = 0; !w2CopyLane && c < nChunks; ++c) {
             const uint32_t rowStart = chunkRow[c];
             const uint32_t dequantLen = chunkRow[c + 1] - rowStart;
             // Synchronous wait: SwiGLU waits for GMM1 to retire this chunk's C rows.
-            if (W2OffloadOn(params)) {
+            if (params.readySched) {
+                WaitReadyChunk(params, readyBounds[c], readyCursor);
+            } else if (W2OffloadOn(params)) {
                 W2SwigluWaitGmm1(params, c);
             } else {
                 SwigluWaitGmm1(params);
@@ -3749,6 +3797,7 @@ private:
         GM_ADDR ptrDispatchReady;
 
         // SwiGLU-chunk handshake (AIV -> AIC): one counter per SwiGLU chunk.
+        GM_ADDR ptrReadySchedule;
         GM_ADDR ptrSwigluDone;
 
         // Shared-expert workspace regions, appended after the routed regions.
@@ -4027,6 +4076,7 @@ private:
                 ptrSharedOut = params.ptrWorkspace + workspaceOffset;
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
             }
+            ptrReadySchedule = params.ptrWorkspace + workspaceOffset;
         }
     };
 

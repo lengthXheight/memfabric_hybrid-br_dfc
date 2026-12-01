@@ -171,6 +171,7 @@ private:
     uint32_t dataOpType_ = 0;             // combine data path (zbal_data_op_type_t)
     uint32_t smemId_ = 0;                 // smem shm id backing the AIV-UDMA queue table
     bool weightUdma_ = false;
+    bool readySched_ = false;
     // dfc w2 host offload, copied from tiling in Init.
     DfcW2OffloadPolicy w2Offload_;
     uint32_t sharedExpert_ = 0;           // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
@@ -237,6 +238,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     dataOpType_ = tiling->dispatchFFNCombineInfo.dataOpType;
     smemId_ = tiling->dispatchFFNCombineInfo.smemId;
     weightUdma_ = tiling->dispatchFFNCombineInfo.weightUdma != 0U;
+    readySched_ = tiling->dispatchFFNCombineInfo.readySched != 0U;
     // dfc w2 host offload: the tiling carries the pool bases and the copy-core split.
     w2Offload_.enabled = tiling->dispatchFFNCombineInfo.w2Offload;
     w2Offload_.ratio = tiling->dispatchFFNCombineInfo.w2OffloadRatio;
@@ -444,6 +446,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.dataOpType = dataOpType_;
     params.smemId = smemId_;
     params.weightUdma = weightUdma_;
+    params.readySched = readySched_;
     // Shared-expert fusion (approach B): int8 on A3, MX fp8 on A5; 0/nullptr disables it.
     params.sharedExpert = sharedExpert_;
     params.sharedW1 = sharedW1GM_;
