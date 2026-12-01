@@ -311,9 +311,14 @@ public:
         ProfStart(params, ZBAL_PROF_DFC_KERNEL_ALL);
         ProfStart(params, ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
-        ProfStop(params, ZBAL_PROF_DFC_GMM1_RUN);
-        // Each 0x2 channel owns its own id now, so this SyncAll only orders the AICs across the GMM1 -> GMM2 turn.
+        // Each 0x2 channel owns its own id now, so SyncAll<true> orders only the AIVs. The GMM1 -> GMM2 turn across
+        // AIC cores needs the barrier below only for the aliased C2-over-C window: C2 rows are hidden-wide while C rows
+        // are ffn-wide, so only when hidden > ffn does a group's C2 store reach forward into C rows another core may
+        // still be writing. All cores see the same shape, so this branch is uniform across the grid.
         AscendC::SyncAll<true>();
+        if (params.problemShape.k() > params.problemShape.n()) {
+            Arch::CrossCoreBarrier<0x0, PIPE_FIX>();
+        }
         // GMM2 start gate: the AIC parks here until SwiGLU retires its first half.
         ProfStart(params, ZBAL_PROF_DFC_GMM2_WAIT);
         if (W2OffloadOn(params)) {
