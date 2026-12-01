@@ -713,18 +713,12 @@ private:
         // AIC starvation window: the wait returns only after this group's AIV pull (tokens + weight prefetch) landed.
         ProfStart(params, ZBAL_PROF_DFC_GMM1_WAIT);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
-#if DFC_USE_DISPATCH_BANK
             // R1: hardware sleep on the bank stripe; the relay sets it only after the global counter reached aivNum.
             Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(DispatchBankFlag(params, syncGroupIdx));
-#else
-            // R2 rollback: poll the workspace counter directly.
-            WaitDispatchReady(params, syncGroupIdx);
-#endif
         }
         ProfStop(params, ZBAL_PROF_DFC_GMM1_WAIT);
     }
 
-#if DFC_USE_DISPATCH_BANK
     // AIV: notify the stripe of group (doneGroup - L). This lane has already added its own bump for every group up to
     // doneGroup, so the lagging group's global count is normally satisfied and the wait below does not spin.
     CATLASS_DEVICE void RelayDispatchNotify(Params const &params, uint32_t doneGroup)
@@ -746,7 +740,6 @@ private:
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
         }
     }
-#endif
 
     CATLASS_DEVICE void WaitSwigluDone(Params const &params, uint32_t chunk) const
     {
@@ -2966,10 +2959,8 @@ private:
             AddDispatchReady(listIdx);
             ProfStop(params, ZBAL_PROF_DFC_DISPATCH_ACK);
             ProfStop(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
-#if DFC_USE_DISPATCH_BANK
             // Every work lane doubles as a relay: notify group listIdx - L on its bank stripe.
             RelayDispatchNotify(params, listIdx);
-#endif
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
@@ -2980,10 +2971,8 @@ private:
             }
 #endif
         }
-#if DFC_USE_DISPATCH_BANK
         // Flush the tail groups the lookahead skipped, so each group gets exactly one relay set per lane.
         RelayDispatchDrain(params, groups);
-#endif
         // Tag 2: foreign weight copies this launch = weightCnt, their total/worst cycles on lane 0 and their bytes.
         if (accountCopies) {
             zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 2, weightCnt,
@@ -3310,9 +3299,7 @@ private:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
                 AddDispatchReady(groupIdx);
-#if DFC_USE_DISPATCH_BANK
                 RelayDispatchNotify(params, groupIdx);
-#endif
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {
@@ -3321,9 +3308,7 @@ private:
 #endif
                 prevGroupSum1 += currentM;
             }
-#if DFC_USE_DISPATCH_BANK
             RelayDispatchDrain(params, static_cast<uint32_t>(params.expertPerRank));
-#endif
         }  // identity pull (else of the balanced pull)
         ProfStop(params, ZBAL_PROF_DFC_DISPATCH);
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510

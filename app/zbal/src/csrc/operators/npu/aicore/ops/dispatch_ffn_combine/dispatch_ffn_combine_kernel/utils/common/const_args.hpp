@@ -22,7 +22,7 @@ constexpr static int32_t UB_ALIGN = 32;
 //                      the slowest peer's slice, and the AIV is never throttled by how far GMM1 has consumed.
 //                      The AIC no longer polls this counter: every pull lane doubles as a relay (lagging by
 //                      DFC_DISPATCH_RELAY_LOOKAHEAD groups) and releases the group's bank stripe, so the wait
-//                      below sleeps on hardware (DFC_USE_DISPATCH_BANK).
+//                      below sleeps on hardware.
 //   GMM1 -> SwiGLU   : AIC retired C1 for one epilogue half; AIV waits before activating that half. Two per launch.
 //   SwiGLU -> GMM2   : AIV retired the activated rows of one half; AIC waits before GMM2 reads them. Two per launch.
 //   GMM2 -> Combine  : AIC retired one group's C2; AIV waits before combining those rows. Per group, on one of two
@@ -72,11 +72,6 @@ constexpr uint16_t DFC_DISPATCH_BANK_IDS_OFF[DFC_DISPATCH_BANK_PAIRS_OFF][2] = {
 // Relay notify lag L: a lane finishes pulling group g first and only notifies (g - L) afterwards, so the global
 // DispatchReady check already holds and no lane spins at a group boundary. L only shapes latency, never correctness.
 constexpr uint32_t DFC_DISPATCH_RELAY_LOOKAHEAD = 4;
-
-// Compile-time rollback for the dispatch bank: 0 keeps the AIC-side GM polling and compiles the relay out.
-#ifndef DFC_USE_DISPATCH_BANK
-#define DFC_USE_DISPATCH_BANK 1
-#endif
 
 // stripe -> (dataId, ackId): the only place a stripe index turns into hardware ids.
 template <uint32_t PAIRS>
