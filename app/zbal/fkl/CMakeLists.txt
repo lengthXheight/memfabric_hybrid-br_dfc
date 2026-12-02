@@ -3,6 +3,8 @@
 cmake_minimum_required(VERSION 3.18)
 project(zbal_dfc_kernel CXX)
 
+option(ZBAL_DFC_AB_LEGACY "Build the legacy DFC synchronization variant for benchmarking" OFF)
+
 set(ASCEND_HOME "$ENV{ASCEND_HOME_PATH}")
 if(NOT ASCEND_HOME OR NOT EXISTS "${ASCEND_HOME}/include")
     message(FATAL_ERROR "ASCEND_HOME_PATH must point at the CANN installation (got '${ASCEND_HOME}')")
@@ -82,6 +84,9 @@ target_include_directories(zbal_dfc_kernel PRIVATE
 # undefined to export the in-TU launch glue; ZBAL_DTYPE_ENUM_NATIVE suppresses the TUs' legacy DT_* shim.
 target_compile_definitions(zbal_dfc_kernel PRIVATE
     ASCENDC_DUMP=0 ZBAL_ASCEND_NPU_A5 ZBAL_ASC_BUILD=1 ZBAL_DTYPE_ENUM_NATIVE=1)
+if(ZBAL_DFC_AB_LEGACY)
+    target_compile_definitions(zbal_dfc_kernel PRIVATE ZBAL_DFC_AB_LEGACY)
+endif()
 
 # Target form on purpose: link_directories() only applies to targets created after it.
 target_link_directories(zbal_dfc_kernel PRIVATE ${ASCEND_HOME}/lib64 ${ASCEND_HOME}/${SYSTEM_PREFIX}/devlib)

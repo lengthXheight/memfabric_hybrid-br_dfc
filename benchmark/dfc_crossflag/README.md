@@ -40,3 +40,63 @@
   CSV 的 cycle 表示单个 AI Core 上的一次往返同步，适用于对比同步机制。
   DFC 的 dispatch relay 仍需轮询全局 GM 就绪计数，随后进入带反向确认的硬件 flag bank。
   GMM2 到 combine 的 W2 offload 路径仍用 GM 进度槽，其余路径用硬件 flag bank。
+
+## DFC 算子级 A/B
+
+微基准的 cycle 数据用于评估握手开销。算子级脚本用同一提交的两份 A5 kernel 测量同步方案的总收益。
+
+| 实验组 | Dispatch → GMM1 | GMM2 → Combine |
+|---|---|---|
+| `legacy` | AIC 按组轮询 GM 就绪计数 | A5 MX FP8 prefill 使用 GM 进度槽，其余普通路径使用单对硬件 flag |
+| `current` | AIV 确认 GM 全局就绪后，通过硬件 flag 通知 AIC | 普通路径使用 9 对带反向确认的硬件 flag |
+
+W2 offload 的 GMM2 → Combine 在两组都使用 GM 进度槽。该用例测的是 Dispatch 路径切换的影响。
+
+### 环境与运行
+
+- 使用有 8 张空闲 Ascend A5 卡的 Linux 单机，每卡一个 rank。加载支持 `dav-3510` 的 CANN 环境，
+  并用同一个 Python 3.10+ 环境构建和运行。Python 环境需要 `torch`、`torch_npu`、`acl`、`numpy`、
+  `pip`、`setuptools`、`wheel` 和 `pybind11`。
+- 需要 Git、Bash、CMake 3.18+、GCC/G++ 及 Make。仓库构建过程还会拉取 CATLASS 等依赖。
+  使用包含实验实现的 Git 提交运行，构建目录和 CANN 路径应避免空白字符。
+- 脚本在输出目录内创建独立 worktree，调用仓库的 build wrapper 构建 A5 MemFabric + ZBAL，
+  然后编译一次 `legacy` FKL。两组使用相同的 Python 包和 host 扩展，worker 会校验实际映射的 kernel 文件。
+  安装目标在输出目录内。
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh  # 按实际安装路径调整
+python3 benchmark/dfc_crossflag/run_dfc_ab.py --devices 0,1,2,3,4,5,6,7
+```
+
+默认 `smoke` 跑 INT8 小 batch decode 和 MX FP8 balanced prefill。`--suite full` 还会运行
+shared expert、偏斜路由的多分组 prefill、W4A8 和 W2 offload。W2 offload 需要机器支持宿主侧 W2 池。
+多分组用例关闭均衡，每个 rank 固定 144 组，覆盖 9 对 flag 各通知 15 次后的轮转。
+各组先单独做一次 `--check-exact`，检查所有 rank 的输出和专家 token 计数。
+测量共三轮，顺序依次是 `legacy → current`、`current → legacy`、`legacy → current`。
+每组每轮预热 3 次、采样 10 次。可用 `--warmups`、`--samples`、`--timeout` 调整，
+默认每个进程组限时 1,200 秒。
+
+输出默认位于 `output/dfc_ab/run-*`。用 `--reuse-build` 指向包含 `build.json` 的旧输出目录，
+可复用构建产物。用 `--case` 只运行指定用例，也可为同一次运行重复传入该选项。
+
+```bash
+python3 benchmark/dfc_crossflag/run_dfc_ab.py \
+  --reuse-build output/dfc_ab/run-XXXXXX \
+  --case mx-prefill --trace
+```
+
+`--trace` 为每组增加一次独立运行，输出设备 trace JSON 与阶段统计，统计包括
+`DFC_GMM1_WAIT`、`DFC_COMBINE_WAIT`，以及从核入口到该 AIC 首次 dispatch 等待结束的时长，
+单位为设备 cycle。
+构建目录与日志默认保留。清理时先用 `git worktree remove --force <输出目录>/source` 注销构建 worktree，
+再按需删除输出目录。复用构建之前须保留原 worktree。
+
+### 结果口径
+
+- `samples.csv` 每行是一组的一次 DFC kernel launch，记录该次最慢 rank 和耗时（µs）。
+  各 rank 的原始时间序列保存在用例目录的 `round-*.json`。计时只选 DFC kernel，进程初始化、
+  数据生成、精度检查和额外 trace 独立执行。
+- `summary.csv` 按轮和按全部样本给出 nearest-rank p50/p95。默认每轮 10 点，单轮 p95 就是该轮最大值。
+  `round=all` 每组汇总 30 点。`*_reduction_pct` 按 `100 × (1 - current / legacy)` 计算，正值表示耗时下降。
+- 构建提交、kernel SHA-256、设备列表和用例参数见 `run.json`。脚本在失败时保留已写入的样本和日志，
+  并以非零状态退出。标为 `failed` 的用例没有可比较的汇总值。

@@ -94,6 +94,27 @@ def parse_trace_dir(trace_dir):
     return events_by_phase
 
 
+def print_dfc_first_wait(trace_dir):
+    """Report kernel-entry to first dispatch-wait completion on each AIC lane."""
+    starts = {}
+    ticks = []
+    for event in iter_events(trace_dir):
+        lane = event.get("tid", "")
+        if not lane.startswith("aic "):
+            continue
+        key = (event.get("pid", ""), lane)
+        name, phase = event.get("name"), event.get("ph")
+        if name == "DFC_KERNEL_ALL":
+            if phase == "B":
+                starts[key] = event["ts"]
+            elif phase == "E":
+                starts.pop(key, None)
+        elif name == "DFC_GMM1_WAIT" and phase == "E" and key in starts:
+            ticks.append(event["ts"] - starts.pop(key))
+    if ticks:
+        print(f"  DFC_GMM1_FIRST_WAIT_END  raw={sum(ticks) / len(ticks):.0f} ticks  n={len(ticks)}")
+
+
 def print_skew(trace_dir, tick_to_us):
     """Earliest begin per (lane kind, phase), offset from the earliest KERNEL_ALL.
 
@@ -239,6 +260,8 @@ def main():
                         help="Also print each lane kind's first start offset from the earliest KERNEL_ALL")
     parser.add_argument("--values", action="store_true",
                         help="Also print the LINE_NO value channel (ZBAL_PROF_DUMP_LANE args)")
+    parser.add_argument("--dfc-first-wait", action="store_true",
+                        help="Report the first dispatch-wait completion relative to AIC kernel entry")
     args = parser.parse_args()
 
     if len(args.ref_times) > 0 and len(args.ref_times) != len(args.dirs):
@@ -306,6 +329,8 @@ def main():
         if args.values:
             print(f"  {'─'*65}")
             print_values(trace_dir, tick_to_us)
+        if args.dfc_first_wait:
+            print_dfc_first_wait(trace_dir)
 
 
 if __name__ == "__main__":

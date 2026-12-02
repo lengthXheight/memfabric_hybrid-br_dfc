@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import traceback
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -465,7 +466,7 @@ def aggregate_cross_rank(all_raw, num_iters):
             "p95": merged[int(n*0.95)], "per_rank": per_rank}
 
 
-def _bench_chunked(fn, kernel_name, num_iters, chunk):
+def _bench_chunked(fn, kernel_name, num_iters, chunk, strict_count=False):
     """Measure num_iters launches as independent profiler sessions of <= chunk each.
 
     One session carrying many launches SIGSEGVs on A5 after ~8-10 recorded
@@ -476,7 +477,9 @@ def _bench_chunked(fn, kernel_name, num_iters, chunk):
     if chunk <= 0 or num_iters <= chunk:
         _, raw_s = bench_kineto(fn, kernel_names=kernel_name, num_tests=num_iters,
                                 suppress_kineto_output=True, barrier_comm_profiling=True,
-                                trace_path=None, return_raw=True)
+                                trace_path=None, return_raw=True, run_unprofiled_tests=not strict_count)
+        if strict_count and len(raw_s) != num_iters:
+            raise RuntimeError(f"{kernel_name}: expected {num_iters} samples, got {len(raw_s)}")
         return raw_s
     raw_s = []
     rounds = (num_iters + chunk - 1) // chunk
@@ -484,7 +487,9 @@ def _bench_chunked(fn, kernel_name, num_iters, chunk):
         n = min(chunk, num_iters - r * chunk)
         _, part = bench_kineto(fn, kernel_names=kernel_name, num_tests=n,
                                suppress_kineto_output=True, barrier_comm_profiling=True,
-                               trace_path=None, return_raw=True)
+                                trace_path=None, return_raw=True, run_unprofiled_tests=not strict_count)
+        if strict_count and len(part) != n:
+            raise RuntimeError(f"{kernel_name}: profiler round {r + 1} expected {n} samples, got {len(part)}")
         part_us = [d * 1e6 for d in part]
         raw_s.extend(part)
         print(f"PROF_ROUND {kernel_name} round={r + 1}/{rounds} n={n} "
@@ -511,7 +516,7 @@ def _stats_gloo_group():
     return _STATS_GLOO
 
 
-def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks, rank):
+def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks, rank, raw_stats_path=None):
     """Warmup + profiler-measured bench → aggregated max/min/p95 across all ranks.
 
     ZBAL_CMP_PROF_CHUNK caps the recorded launches per profiler session (default
@@ -527,10 +532,13 @@ def kineto_stats(fn, kernel_name, num_warmups, num_iters, num_ranks, rank):
     chunk = int(os.environ.get("ZBAL_CMP_PROF_CHUNK", "5") or 0)
     if CMP_DEBUG:
         logging.info(f"[trace] {kernel_name}: pre-bench barrier ok, chunk={chunk}")
-    raw_s = _bench_chunked(fn, kernel_name, num_iters, chunk)
+    raw_s = _bench_chunked(fn, kernel_name, num_iters, chunk, strict_count=raw_stats_path is not None)
     raw_us = [d * 1e6 for d in raw_s]
     all_raw = [None] * num_ranks
     dist.all_gather_object(all_raw, raw_us, group=_stats_gloo_group())
+    if raw_stats_path is not None and rank == 0:
+        with Path(raw_stats_path).open("x", encoding="utf-8") as result:
+            json.dump({"rank_samples_us": all_raw}, result, allow_nan=False)
     return aggregate_cross_rank(all_raw, num_iters)
 
 
@@ -2308,6 +2316,22 @@ def run_shared_compare(rank, num_ranks, args, buf, x, eid, esc, w1_nz, s1, w2_nz
     dist.barrier()
 
 
+def _verify_dfc_kernel(rank):
+    expected_path = os.environ.get("ZBAL_CMP_EXPECT_FKL")
+    if not expected_path:
+        return
+    expected = Path(expected_path).resolve()
+    loaded = set()
+    with Path("/proc/self/maps").open(encoding="utf-8") as mappings:
+        for line in mappings:
+            fields = line.rstrip("\n").split(maxsplit=5)
+            if len(fields) == 6 and Path(fields[5].removesuffix(" (deleted)")).name == expected.name:
+                loaded.add(Path(fields[5]).resolve())
+    if loaded != {expected}:
+        raise RuntimeError(f"rank={rank}: expected DFC kernel {expected}, loaded {sorted(map(str, loaded))}")
+    print(f"DFC_FKL rank={rank} path={expected}", flush=True)
+
+
 def run_cmp_zbal(local_rank, num_local_ranks, args):
     """Benchmark a single zbal backend in its own spawn process."""
     global W1_FP8_FMT, X_DTYPE, MODE, W4A8, SWIGLU_LIMIT
@@ -2331,6 +2355,7 @@ def run_cmp_zbal(local_rank, num_local_ranks, args):
     maxout_env = "ZBAL_EXACT_MAXOUT" if args.check_exact else "ZBAL_CMP_MAXOUT"
     maxout = int(os.environ.get(maxout_env, str(ws_bs * tk * num_ranks)))
     pool_ctx = _dfc_pool_ctx(local_rank, args, ws_bs, ws_h, ws_ffn, ne, tk, num_ranks, maxout, offload)
+    _verify_dfc_kernel(rank)
     print(f"POOLCFG rank={rank} ws={pool_ctx['ws_bytes']} weights={pool_ctx['weights_bytes']} "
           f"slack={pool_ctx['slack']} pool_bytes={pool_ctx['pool_bytes']}", file=sys.stdout, flush=True)
     _, _, group = init_dist(local_rank, num_local_ranks, "zbal", pool_bytes=pool_ctx["pool_bytes"])
@@ -2526,7 +2551,7 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
         return
 
     logging.info(f"[rank {rank}] Benchmarking {backend_name}...")
-    result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks, rank)
+    result = kineto_stats(fn, kernel_name, args.num_warmups, args.num_iters, num_ranks, rank, args.ab_stats_json)
 
     if args.single_backend:
         if rank == 0:
@@ -2717,6 +2742,8 @@ if __name__ == "__main__":
     parser.add_argument("--w2-offload", action="store_true", help="use the W2 host pool with zbal-dfc prefill")
     parser.add_argument("--check-hash", action="store_true",
                         help="skip perf run; print per-rank output hashes for base-vs-variant comparison")
+    parser.add_argument("--ab-stats-json", type=Path,
+                        help="write chronological DFC kernel samples in microseconds for all ranks to a new file")
     parser.add_argument("--w1-fp8", choices=["e4m3", "e5m2"], default=None,
                         help="fp8 weights (zbal-dfc MXFP8): w1 and w2 are quantized to the chosen "
                              "flavor (e4m3/e5m2) with per-32-block e8m0 scales; GMM1 and GMM2 both "
@@ -2777,6 +2804,10 @@ if __name__ == "__main__":
                         help="round-robin expert ids so every expert gets exactly bs*topk/num_experts rows; "
                              "pins per-expert M on the 16-row fractal boundary for tail-bug hunting")
     args = parser.parse_args()
+    if args.ab_stats_json is not None and (
+            args.backend != "zbal-dfc" or args.num_iters < 1 or args.check_hash or args.check_exact
+            or args.check_precision or args.perf_compare_shared or args.self_check_fp4):
+        parser.error("--ab-stats-json requires a zbal-dfc performance run with at least one iteration")
     if args.w2_offload and (args.backend != "zbal-dfc" or args.mode != "prefill" or args.w4a8 or not BALANCE_ON):
         parser.error("--w2-offload requires --backend zbal-dfc, balanced prefill, and INT8 or MX FP8")
     if args.self_check_fp4:

@@ -222,6 +222,7 @@ def bench_kineto(
         barrier_comm_profiling: bool = False,
         num_kernels_per_period: int = 1,
         return_raw: bool = False,
+        run_unprofiled_tests: bool = True,
 ):
     # Profile
     suppress = SuppressStdoutStderr if suppress_kineto_output else EmptySuppress
@@ -238,8 +239,10 @@ def bench_kineto(
                     lhs @ rhs
                     dist.all_reduce(torch.ones(1, dtype=torch.float, device="npu"))
                 dist.barrier()
-                for _ in range(num_tests):
-                    fn()
+                # A/B already ran its explicit DFC warmups before profiling.
+                if i != 0 or run_unprofiled_tests:
+                    for _ in range(num_tests):
+                        fn()
                 torch.npu.synchronize()
                 prof.step()
 

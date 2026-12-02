@@ -71,18 +71,4 @@ bash benchmark/dfc_crossflag/run.sh 0 10000 20 3 > flag-bench.csv
 - CrossCore 路径由硬件计数器完成请求/确认，AIC 与 AIV 之间无 GM 访存与缓存维护，因此往返延迟显著更低且抖动更小。
 - 结论与 README 的定位一致：DFC 的 dispatch relay 仍需轮询全局 GM 就绪计数，随后进入带反向确认的硬件 flag bank；GMM2→combine 的 W2 offload 路径仍用 GM 进度槽，其余路径可优先使用硬件 flag bank。
 
-## 7. 过程中的问题与修正
 
-1. **`run.sh` 行尾问题**：本地仓库检出的 `run.sh` 为 CRLF，同步到远端后执行报 `$'\r': command not found`。已在远端用 `git checkout -- benchmark/dfc_crossflag/run.sh` 恢复为 LF 版本（与 git 一致）。本地 `run.sh` 仍为 CRLF（Windows 检出所致），未改动。
-2. **kernel 类型标记**：`-xasc` 自动推导混合核类型失败，链接报
-   `the type of kernel function DfcCrossFlagBench auto derivate failed`。
-   `KERNEL_TASK_TYPE_DEFAULT` 在 `-xasc` 单源模式下不可用（ZBAL FKL 也用 `#ifndef ZBAL_ASC_BUILD` 屏蔽），改用编译器支持的属性标注 1 AIC + 2 AIV：
-   ```cpp
-   extern "C" __global__ __aicore__ __mix__(1, 2) void DfcCrossFlagBench(...)
-   ```
-
-## 8. 复现注意事项
-
-- 需在有空闲 A5 卡的 Linux 机器上执行，并先 `source` CANN 的 `set_env.sh` 设置 `ASCEND_HOME_PATH`。
-- 默认运行限时 120 秒，可用 `FLAG_BENCH_TIMEOUT_SECONDS` 调整；失败以非零状态退出。
-- 单卡即可运行；device ID 按实际空闲卡替换（本次为 `0`）。
