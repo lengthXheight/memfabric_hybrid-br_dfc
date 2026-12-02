@@ -2317,7 +2317,7 @@ def run_shared_compare(rank, num_ranks, args, buf, x, eid, esc, w1_nz, s1, w2_nz
 
 
 def _verify_dfc_kernel(rank):
-    expected_path = os.environ.get("ZBAL_CMP_EXPECT_FKL")
+    expected_path = os.environ.get("ZBAL_CMP_EXPECT_KERNEL") or os.environ.get("ZBAL_CMP_EXPECT_FKL")
     if not expected_path:
         return
     expected = Path(expected_path).resolve()
@@ -2329,7 +2329,7 @@ def _verify_dfc_kernel(rank):
                 loaded.add(Path(fields[5]).resolve())
     if loaded != {expected}:
         raise RuntimeError(f"rank={rank}: expected DFC kernel {expected}, loaded {sorted(map(str, loaded))}")
-    print(f"DFC_FKL rank={rank} path={expected}", flush=True)
+    print(f"DFC_KERNEL rank={rank} path={expected}", flush=True)
 
 
 def run_cmp_zbal(local_rank, num_local_ranks, args):

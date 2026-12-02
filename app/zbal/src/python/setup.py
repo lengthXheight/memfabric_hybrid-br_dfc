@@ -395,6 +395,8 @@ class CustomBuildExtension(BuildExtension):
             "-DDISABLE_ALLOCATOR_COMPILE=ON",
             "-DDISABLE_SHARE_COMPILE=ON",
         ]
+        if chip == "A3" and _check_env_flag("ZBAL_DFC_AB_LEGACY"):
+            cmake_cmd.append("-DZBAL_DFC_AB_LEGACY=ON")
         if build_filter:
             canonical_filter = ",".join(filter_ops)
             cmake_cmd.append(f"-DZBAL_OP_BUILD_FILTER={canonical_filter}")

@@ -11,6 +11,7 @@ cmake_minimum_required(VERSION 3.12 FATAL_ERROR)
 project(zbal LANGUAGES CXX)
 
 option(BUILD_ZBAL_MODULE_UT "build unit test for zbal library" OFF)
+option(ZBAL_DFC_AB_LEGACY "Build the legacy A3 DFC synchronization variant for benchmarking" OFF)
 
 # Operator build filter: comma-separated list of operator groups under
 # src/csrc/operators/npu/aicore/ops/ to compile. Empty means build all groups.

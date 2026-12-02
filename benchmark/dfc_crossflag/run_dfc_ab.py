@@ -3,7 +3,7 @@
 # MemFabric_Hybrid is licensed under Mulan PSL v2.
 # See the LICENSE file for details.
 
-"""Build and compare the legacy and current DFC kernels on a single A5 node."""
+"""Build and compare the legacy and current DFC kernels on a single A3 or A5 node."""
 
 import argparse
 import csv
@@ -27,6 +27,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 FKL = Path("app/zbal/fkl")
+ZBAL = Path("app/zbal")
 HARNESS = Path("app/zbal/test/python/deepep")
 KERNEL = Path("zbal/kernels/libzbal_dfc_kernel.so")
 MF_LIB = Path("memfabric_hybrid/lib")
@@ -61,6 +62,18 @@ FULL_CASES = SMOKE_CASES + (
     Case("w4a8-prefill", "prefill", 256, 5120, 2304, 384, 6, "normal", ("--w4a8",)),
     Case("int8-w2-offload", "prefill", 128, 2048, 1536, 128, 8, "normal", ("--w2-offload",)),
 )
+A3_SMOKE_CASES = (
+    SMOKE_CASES[0],
+    Case("int8-prefill", "prefill", 256, 5120, 2304, 384, 6, "normal"),
+)
+A3_FULL_CASES = A3_SMOKE_CASES + (
+    Case("int8-prefill-shared", "prefill", 256, 5120, 2304, 384, 6, "dispersed", ("--shared-expert",)),
+    Case("int8-prefill-many-groups", "prefill", 256, 2048, 2048, 1152, 8, "onesink", balance=False),
+)
+SUITES = {
+    "A3": {"smoke": A3_SMOKE_CASES, "full": A3_FULL_CASES},
+    "A5": {"smoke": SMOKE_CASES, "full": FULL_CASES},
+}
 
 
 def run_logged(command, log, cwd, env, timeout=None):
@@ -118,14 +131,59 @@ def check_environment():
         raise RuntimeError("DFC A/B requires Linux and Python 3.10 or newer")
     cann_root = os.environ.get("ASCEND_HOME_PATH")
     if not cann_root or not (Path(cann_root) / "include").is_dir():
-        raise RuntimeError("Source the A5 CANN set_env.sh before running")
+        raise RuntimeError("Source the target chip's CANN set_env.sh before running")
     missing = [name for name in ("acl", "numpy", "torch", "torch_npu") if importlib.util.find_spec(name) is None]
     if missing:
         raise RuntimeError(f"Missing Python runtime dependencies: {', '.join(missing)}")
     return str(Path(cann_root).resolve())
 
 
-def build_variants(output, cann_root):
+def kernel_path(package, chip):
+    if chip == "A5":
+        kernel = package / KERNEL
+        if kernel.is_file():
+            return kernel
+        raise RuntimeError(f"Missing A5 kernel: {kernel}")
+    extensions = list((package / "zbal").glob("zbal_a3*.so"))
+    if len(extensions) != 1:
+        raise RuntimeError(f"Expected one A3 ZBAL extension under {package}, found {len(extensions)}")
+    return extensions[0]
+
+
+def verify_build_mode(build_dir, legacy):
+    cache = build_dir / "CMakeCache.txt"
+    expected = f"ZBAL_DFC_AB_LEGACY:BOOL={'ON' if legacy else 'OFF'}"
+    if expected not in cache.read_text(encoding="utf-8").splitlines():
+        raise RuntimeError(f"Expected {expected} in {cache}")
+
+
+def build_legacy_a5(output, source, env):
+    legacy_build = output / "fkl-legacy"
+    run_logged(["cmake", "-S", source / FKL, "-B", legacy_build, "-DZBAL_DFC_AB_LEGACY=ON"],
+               output / "configure-legacy.log", source, env)
+    verify_build_mode(legacy_build, legacy=True)
+    run_logged(["cmake", "--build", legacy_build, "--parallel", env.get("MF_BUILD_JOBS") or "16"],
+               output / "build-legacy.log", source, env)
+    return legacy_build / KERNEL.name
+
+
+def build_legacy_a3(output, source, env):
+    # A3 embeds the DFC image in its extension. Rebuild ZBAL only and keep the
+    # MemFabric package from the current arm.
+    legacy_env = dict(env, ZBAL_DFC_AB_LEGACY="ON")
+    run_logged(["bash", "script/build.sh", "--release", "--chips", "A3"],
+               output / "build-legacy.log", source / ZBAL, legacy_env)
+    verify_build_mode(source / ZBAL / "build/a3", legacy=True)
+    wheels = list((source / ZBAL / "output").glob("memfabric_zbal-*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError(f"Expected one legacy ZBAL wheel, found {len(wheels)}")
+    stage = output / "zbal-legacy"
+    run_logged([sys.executable, "-m", "pip", "install", "--no-deps", "--no-compile",
+                "--target", stage, wheels[0]], output / "install-legacy.log", source, legacy_env)
+    return kernel_path(stage, "A3")
+
+
+def build_variants(output, cann_root, chip):
     source = output / "source"
     if any(char.isspace() for char in str(source) + cann_root):
         raise RuntimeError("The repository build wrapper requires source and CANN paths without whitespace")
@@ -138,6 +196,9 @@ def build_variants(output, cann_root):
     code_paths = (
         "benchmark/dfc_crossflag/run_dfc_ab.py",
         str(FKL / "CMakeLists.txt"),
+        str(ZBAL / "CMakeLists.txt"),
+        str(ZBAL / "src/csrc/operators/npu/CMakeLists.txt"),
+        str(ZBAL / "src/python/setup.py"),
         str(HARNESS / "cmp_dispatch_ffn_combine.py"),
         str(HARNESS / "parse_trace.py"),
         str(HARNESS / "utils.py"),
@@ -148,46 +209,48 @@ def build_variants(output, cann_root):
     commit = git_output("rev-parse", "HEAD")
     git_output("worktree", "add", "--detach", str(source), commit)
 
-    env = dict(os.environ, ASCEND_HOME_PATH=cann_root, IS_MANYLINUX="FALSE",
-               ZBAL_CHIP_TYPES="A5", PYTHON_HOME=sys.prefix)
+    env = dict(os.environ, ASCEND_HOME_PATH=cann_root, ASCEND_TOOLKIT_HOME=cann_root, IS_MANYLINUX="FALSE",
+               ZBAL_CHIP_TYPES=chip, PYTHON_HOME=sys.prefix, ZBAL_DFC_AB_LEGACY="OFF")
+    env["PATH"] = os.pathsep.join((str(Path(sys.prefix) / "bin"), env.get("PATH", "")))
     env.pop("multiple_python", None)
     run_logged(["bash", "script/build_and_pack_run.sh", "--build_zbal", "ON"],
                output / "build-current.log", source, env)
+    current_build = source / ZBAL / "build" / ("a3" if chip == "A3" else "fkl")
+    verify_build_mode(current_build, legacy=False)
     wheels = list((source / "output/memfabric_hybrid/wheel").glob("memfabric_hybrid-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected one MemFabric wheel under {source}/output, found {len(wheels)}")
     current = output / "current"
     run_logged([sys.executable, "-m", "pip", "install", "--no-deps", "--no-compile",
                 "--target", current, wheels[0]], output / "install-current.log", source, env)
-    if not (current / KERNEL).is_file() or not (current / MF_LIB / "libmf_smem.so").is_file():
-        raise RuntimeError(f"Built wheel is missing the A5 DFC kernel or SMEM library under {current}")
+    current_kernel = kernel_path(current, chip)
+    if not (current / MF_LIB / "libmf_smem.so").is_file():
+        raise RuntimeError(f"Built wheel is missing the SMEM library under {current}")
 
-    legacy_build = output / "fkl-legacy"
-    run_logged(["cmake", "-S", source / FKL, "-B", legacy_build, "-DZBAL_DFC_AB_LEGACY=ON"],
-               output / "configure-legacy.log", source, env)
-    run_logged(["cmake", "--build", legacy_build, "--parallel", env.get("MF_BUILD_JOBS") or "16"],
-               output / "build-legacy.log", source, env)
+    legacy_binary = build_legacy_a3(output, source, env) if chip == "A3" else build_legacy_a5(output, source, env)
     shutil.copytree(current, output / "legacy", copy_function=os.link, symlinks=True)
-    legacy_kernel = output / "legacy" / KERNEL
+    legacy_kernel = output / "legacy" / current_kernel.relative_to(current)
     legacy_kernel.unlink()
-    shutil.copy2(legacy_build / KERNEL.name, legacy_kernel)
+    shutil.copy2(legacy_binary, legacy_kernel)
 
-    hashes = {arm: sha256(output / arm / KERNEL) for arm in ARMS}
+    hashes = {arm: sha256(kernel_path(output / arm, chip)) for arm in ARMS}
     if hashes["legacy"] == hashes["current"]:
         raise RuntimeError("The legacy and current DFC kernel libraries have identical hashes")
-    metadata = {"commit": commit, "cann": cann_root, "python": sys.executable, "kernel_sha256": hashes}
+    metadata = {"commit": commit, "chip": chip, "cann": cann_root, "python": sys.executable, "kernel_sha256": hashes}
     write_json(output / "build.json", metadata)
     return metadata
 
 
-def reuse_build(build_dir, cann_root):
+def reuse_build(build_dir, cann_root, chip):
     metadata = json.loads((build_dir / "build.json").read_text(encoding="utf-8"))
     if metadata["cann"] != cann_root or metadata["python"] != sys.executable:
         raise RuntimeError(f"Reuse requires the build's original CANN and Python environment ({build_dir})")
+    if metadata.get("chip", "A5") != chip:
+        raise RuntimeError(f"Build under {build_dir} does not target {chip}")
     if git_output("rev-parse", "HEAD", cwd=build_dir / "source") != metadata["commit"]:
         raise RuntimeError(f"Build worktree commit changed under {build_dir}")
     for arm in ARMS:
-        if sha256(build_dir / arm / KERNEL) != metadata["kernel_sha256"][arm]:
+        if sha256(kernel_path(build_dir / arm, chip)) != metadata["kernel_sha256"][arm]:
             raise RuntimeError(f"Kernel hash changed for {arm} under {build_dir}")
     return metadata
 
@@ -204,6 +267,7 @@ def next_port(used_ports):
 
 def launch_harness(args, case, package, source, log, used_ports, extra, trace_dir=None):
     env = dict(os.environ)
+    kernel = kernel_path(package, args.chip)
     store_port = next_port(used_ports)
     env.update(
         ASCEND_RT_VISIBLE_DEVICES=args.devices,
@@ -213,7 +277,8 @@ def launch_harness(args, case, package, source, log, used_ports, extra, trace_di
         ZBAL_STORE_PORT=store_port,
         ASCEND_MF_STORE_URL=f"tcp://127.0.0.1:{store_port}",
         ZBAL_DFC_BALANCE="1" if case.balance else "0",
-        ZBAL_CMP_EXPECT_FKL=str(package / KERNEL),
+        ZBAL_CMP_EXPECT_FKL=str(kernel),
+        ZBAL_CMP_EXPECT_KERNEL=str(kernel),
         ZBAL_CMP_DEBUG="0",
         ZBAL_CMP_HANG_TIMEOUT=str(max(1, args.timeout - 10)),
         ZBAL_CMP_KERNEL_PREFIX="Dfc",
@@ -226,7 +291,7 @@ def launch_harness(args, case, package, source, log, used_ports, extra, trace_di
     )
     env.pop("ZBAL_UNIFORM_ROUTING", None)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(package), env.get("PYTHONPATH"))))
-    lib_paths = (str(package / KERNEL.parent), str(package / MF_LIB), env.get("LD_LIBRARY_PATH"))
+    lib_paths = (str(kernel.parent), str(package / MF_LIB), env.get("LD_LIBRARY_PATH"))
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, lib_paths))
     if trace_dir:
         trace_dir.mkdir()
@@ -335,9 +400,11 @@ def run_suite(args, build_dir, output, cases):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chip", choices=("A3", "A5"), default="A5", help="target chip type (default: A5)")
     parser.add_argument("--devices", default="0,1,2,3,4,5,6,7", help="eight physical NPU device IDs")
     parser.add_argument("--suite", choices=("smoke", "full"), default="smoke")
-    parser.add_argument("--case", action="append", choices=[case.name for case in FULL_CASES],
+    parser.add_argument("--case", action="append",
+                        choices=sorted({case.name for suites in SUITES.values() for case in suites["full"]}),
                         help="run only the named case; may be repeated")
     parser.add_argument("--output", type=Path, help="new output directory; defaults to output/dfc_ab/run-*")
     parser.add_argument("--reuse-build", type=Path, help="reuse an earlier run directory containing build.json")
@@ -346,6 +413,9 @@ def parse_args():
     parser.add_argument("--timeout", type=int, default=1200, help="seconds per benchmark launch (default: 1200)")
     parser.add_argument("--trace", action="store_true", help="also collect untimed ZBAL device traces")
     args = parser.parse_args()
+    known_cases = {case.name for case in SUITES[args.chip]["full"]}
+    if args.case and not set(args.case).issubset(known_cases):
+        parser.error(f"--case for {args.chip} must be one of {', '.join(sorted(known_cases))}")
     ids = args.devices.split(",")
     if (len(ids) != 8 or any(not re.fullmatch(r"0|[1-9][0-9]*", device) for device in ids)
             or len(set(ids)) != len(ids)):
@@ -361,13 +431,14 @@ def main():
     cann_root = check_environment()
     output = create_output(args.output)
     print(f"DFC A/B output: {output}", flush=True)
-    cases = FULL_CASES if args.suite == "full" else SMOKE_CASES
+    cases = SUITES[args.chip][args.suite]
     if args.case:
-        cases = tuple(case for case in FULL_CASES if case.name in args.case)
+        cases = tuple(case for case in SUITES[args.chip]["full"] if case.name in args.case)
     build_dir = args.reuse_build.resolve() if args.reuse_build else output
-    metadata = reuse_build(build_dir, cann_root) if args.reuse_build else build_variants(output, cann_root)
+    metadata = (reuse_build(build_dir, cann_root, args.chip) if args.reuse_build
+                else build_variants(output, cann_root, args.chip))
     write_json(output / "run.json", {
-        **metadata, "build_dir": str(build_dir), "devices": args.devices,
+        **metadata, "chip": args.chip, "build_dir": str(build_dir), "devices": args.devices,
         "warmups": args.warmups, "samples_per_round": args.samples, "round_order": RUN_ORDER,
         "timeout_s": args.timeout, "trace": args.trace, "cases": [vars(case) for case in cases],
     })
