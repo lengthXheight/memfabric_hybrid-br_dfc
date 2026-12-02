@@ -159,7 +159,9 @@ __aicore__ inline void RunAiv(__gm__ Workspace *work, uint32_t rounds, FlagMode 
 
 } // namespace
 
-extern "C" __global__ __aicore__ void DfcCrossFlagBench(GM_ADDR workspace, uint32_t rounds, uint32_t mode)
+// 1 AIC + 2 AIV; the core ratio marks the mixed-core task type for -xasc.
+extern "C" __global__ __aicore__ __mix__(1, 2) void DfcCrossFlagBench(GM_ADDR workspace, uint32_t rounds,
+                                                                      uint32_t mode)
 {
     auto *work = reinterpret_cast<__gm__ Workspace *>(workspace);
     if ASCEND_IS_AIC {
