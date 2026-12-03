@@ -42,7 +42,8 @@ __aicore__ inline bool SerialPeerReady(uint32_t shmemId, __gm__ SmemShmAivUdmaIn
     }
     auto *cq = reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(info->table.scqPtr) + peer;
     auto *sq = smem_shm_udma_get_qp_ctx(info, peer, ZBAL_UDMA_QP_IDX);
-    return cq->bufAddr != 0 && cq->dbAddr != 0 && sq->bufAddr != 0 && sq->dbAddr != 0;
+    return cq->bufAddr != 0 && cq->dbAddr != 0 && sq->bufAddr != 0 && sq->dbAddr != 0 &&
+           smem_shm_udma_pending_limit(cq->depth, sq->depth) != 0;
 }
 
 // The caller owns all QP 0 contexts and finishes each peer's batch before posting to another peer.
@@ -63,8 +64,7 @@ __aicore__ inline void DrainSerial(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *
             break;
         }
     }
-    constexpr uint32_t kCqDoorbellMask = 0xFFFFFFU;
-    cq->tail = physicalCq->tail & kCqDoorbellMask;
+    cq->tail = physicalCq->tail;
     const uint32_t target = cq->tail + (posted - sq->tail);
     const uint32_t status = smem_shm_udma_poll_cq(peer, ZBAL_UDMA_QP_IDX, target, info);
     if (status != 0U) {
@@ -80,8 +80,9 @@ __aicore__ inline void PostSerial(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *i
                                   __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t bytes,
                                   uint64_t chunkBytes, uint32_t &pending)
 {
-    constexpr uint32_t kBatchWqes = SMEM_SHM_UDMA_SQ_BASKBLK_CNT - SMEM_SHM_UDMA_POLL_CQ_THRESHOLD;
-    static_assert(kBatchWqes < SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT, "A UDMA batch must fit in the CQ");
+    const auto *cq = smem_shm_udma_get_cq_ctx(info, peer, ZBAL_UDMA_QP_IDX);
+    const auto *sq = smem_shm_udma_get_qp_ctx(info, peer, ZBAL_UDMA_QP_IDX);
+    const uint32_t batchWqes = smem_shm_udma_pending_limit(cq->depth, sq->depth);
     for (uint64_t off = 0; off < bytes; off += chunkBytes) {
         const uint64_t slice = bytes - off < chunkBytes ? bytes - off : chunkBytes;
         if constexpr (Op == SmemShmUdmaOpcode::UDMA_OP_READ) {
@@ -89,7 +90,7 @@ __aicore__ inline void PostSerial(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *i
         } else {
             WriteRemote(shmemId, dst + off, src + off, peer, slice);
         }
-        if (++pending == kBatchWqes) {
+        if (++pending == batchWqes) {
             DrainSerial(shmemId, info, peer);
             pending = 0;
         }

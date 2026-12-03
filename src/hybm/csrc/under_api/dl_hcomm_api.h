@@ -652,6 +652,11 @@ public:
         return gHcommChannelCreate(endpoint, engine, channelDescs, channelNum, channels);
     }
 
+    static void *GetChannelCreateSymbol()
+    {
+        return reinterpret_cast<void *>(gHcommChannelCreate);
+    }
+
     static inline int32_t HcommChannelDestroy(const ChannelHandle *channels, uint32_t channelNum)
     {
         if (gHcommChannelDestroy == nullptr) {

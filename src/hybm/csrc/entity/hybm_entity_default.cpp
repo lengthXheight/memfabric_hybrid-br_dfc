@@ -1374,6 +1374,7 @@ Result MemEntityDefault::InitTransManager()
     options.initialType = options_.bmType;
     options.nic = options_.transUrl;
     options.tlsOption = options_.tlsOption;
+    options.entityId = id_;
     auto ret = transportManager_->OpenDevice(options);
     if (ret != 0) {
         BM_LOG_ERROR("Failed to open device, ret: " << ret << " rankId: " << options_.rankId << " protocol: "

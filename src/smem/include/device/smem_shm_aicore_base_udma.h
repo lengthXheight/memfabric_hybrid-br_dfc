@@ -16,7 +16,6 @@
 #include "smem_shm_aicore_base_meta.h"
 
 // UDMA queue depth constants (must match host-side UdmaTransportManager)
-constexpr uint32_t SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT = 32768U;
 constexpr uint32_t SMEM_SHM_UDMA_SQ_DEPTH_DEFAULT = 8192U;
 constexpr uint32_t SMEM_SHM_UDMA_MAX_SQE_BB_NUM = 4U;
 constexpr uint32_t SMEM_SHM_UDMA_SQ_BASKBLK_CNT = SMEM_SHM_UDMA_SQ_DEPTH_DEFAULT * SMEM_SHM_UDMA_MAX_SQE_BB_NUM;
@@ -238,23 +237,41 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send_update_info(
     qpCtxEntry->head = curHead;
 }
 
+SMEM_SHM_INLINE_AICORE __gm__ SmemShmUdmaCqCtx *smem_shm_udma_get_cq_ctx(
+    __gm__ SmemShmAivUdmaInfo *udmaInfo, uint32_t pe, uint32_t qpIdx)
+{
+    return reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(udmaInfo->table.scqPtr) + pe * udmaInfo->qpNum + qpIdx;
+}
+
+SMEM_SHM_INLINE_AICORE uint32_t smem_shm_udma_pending_limit(uint32_t cqDepth, uint32_t sqDepth)
+{
+    if (cqDepth < 2U || sqDepth <= SMEM_SHM_UDMA_POLL_CQ_THRESHOLD) {
+        return 0;
+    }
+    const uint32_t sqLimit = sqDepth - SMEM_SHM_UDMA_POLL_CQ_THRESHOLD;
+    const uint32_t cqLimit = cqDepth - 1U;
+    return sqLimit < cqLimit ? sqLimit : cqLimit;
+}
+
 // Poll CQ for completed WQEs up to the given index. Returns 0 on success, non-zero on error.
 SMEM_SHM_INLINE_AICORE uint32_t smem_shm_udma_poll_cq(
     uint32_t pe, uint32_t qpIdx, uint32_t idx, __gm__ SmemShmAivUdmaInfo *udmaInfo)
 {
-    if (idx == 0) {
+    auto *cqCtxEntry = smem_shm_udma_get_cq_ctx(udmaInfo, pe, qpIdx);
+    if (cqCtxEntry->tail == idx) {
         return 0;
     }
-    uint32_t qpNum = udmaInfo->qpNum;
-    __gm__ SmemShmUdmaCqCtx *cqCtxEntry =
-        (__gm__ SmemShmUdmaCqCtx *)(udmaInfo->table.scqPtr + (pe * qpNum + qpIdx) * sizeof(SmemShmUdmaCqCtx));
     auto cqBaseAddr = cqCtxEntry->bufAddr;
     auto cqeSize = cqCtxEntry->cqeSize;
+    const uint32_t depth = cqCtxEntry->depth;
+    if (depth < 2U) {
+        return 0xFF;
+    }
     uint32_t curTail = cqCtxEntry->tail;
     while (curTail != idx) {
         __gm__ SmemShmUdmaJfcCqeCtx *cqeAddr = (__gm__ SmemShmUdmaJfcCqeCtx *)(
-            cqBaseAddr + cqeSize * (curTail & (SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT - 1)));
-        bool validOwner = (curTail / SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT) & 1;
+            cqBaseAddr + static_cast<uint64_t>(cqeSize) * (curTail & (depth - 1U)));
+        bool validOwner = (curTail / depth) & 1U;
         uint32_t times = 0;
         while ((validOwner ^ cqeAddr->owner) == 0 && times < SMEM_SHM_UDMA_MAX_RETRY_TIMES) {
             dcci_cachelines((__gm__ uint8_t *)cqeAddr, sizeof(SmemShmUdmaJfcCqeCtx));
@@ -277,22 +294,34 @@ SMEM_SHM_INLINE_AICORE uint32_t smem_shm_udma_poll_cq(
     st_dev((uint32_t)(curTail & 0xFFFFFF), dbAddr, 0);
     // Update WQ tail
     __gm__ SmemShmUdmaWqCtx *wqCtxEntry =
-        (__gm__ SmemShmUdmaWqCtx *)(udmaInfo->table.sqPtr + (pe * qpNum + qpIdx) * sizeof(SmemShmUdmaWqCtx));
+        smem_shm_udma_get_qp_ctx(udmaInfo, pe, qpIdx);
     wqCtxEntry->tail = curTail;
     return 0;
 }
 
-// Poll CQ when SQ is near full to reclaim completions.
-SMEM_SHM_INLINE_AICORE void smem_shm_udma_poll_cq_when_sq_overflow(
+// Reclaim completions before either ring can fill.
+SMEM_SHM_INLINE_AICORE void smem_shm_udma_reclaim_queue_space(
     __gm__ SmemShmUdmaWqCtx *qpCtxEntry, uint32_t wqeCnt, uint32_t pe, uint32_t qpIdx,
     __gm__ SmemShmAivUdmaInfo *udmaInfo)
 {
-    if ((wqeCnt + SMEM_SHM_UDMA_POLL_CQ_THRESHOLD) % SMEM_SHM_UDMA_SQ_BASKBLK_CNT ==
-        (qpCtxEntry->tail) % SMEM_SHM_UDMA_SQ_BASKBLK_CNT) {
-        uint32_t idx = (qpCtxEntry->tail + SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ) > wqeCnt ?
-                           wqeCnt :
-                           qpCtxEntry->tail + SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ;
-        (void)smem_shm_udma_poll_cq(pe, qpIdx, idx, udmaInfo);
+    const uint32_t depth = smem_shm_udma_get_cq_ctx(udmaInfo, pe, qpIdx)->depth;
+    const uint32_t tail = qpCtxEntry->tail;
+    const uint32_t pending = wqeCnt - tail;
+    const uint32_t limit = smem_shm_udma_pending_limit(depth, qpCtxEntry->depth);
+    if (limit == 0U) {
+        AscendC::printf("[ERROR] Invalid UDMA ring capacity, peer=%u qp=%u sqDepth=%u cqDepth=%u\n",
+                        pe, qpIdx, qpCtxEntry->depth, depth);
+        trap();
+    }
+    if (pending >= limit) {
+        const uint32_t reclaim = pending < SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ ?
+                                 pending : SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ;
+        const uint32_t status = smem_shm_udma_poll_cq(pe, qpIdx, tail + reclaim, udmaInfo);
+        if (status != 0U) {
+            AscendC::printf("[ERROR] UDMA CQ reclaim failed, peer=%u qp=%u depth=%u status=%u\n",
+                            pe, qpIdx, depth, status);
+            trap();
+        }
     }
 }
 
@@ -345,7 +374,7 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send(
     auto wqeSize = qpCtxEntry->wqeSize;
     uint32_t curHead = qpCtxEntry->head;
     uint32_t wqeCnt = qpCtxEntry->wqeCnt;
-    smem_shm_udma_poll_cq_when_sq_overflow(qpCtxEntry, wqeCnt, pe, qpIdx, udmaInfo);
+    smem_shm_udma_reclaim_queue_space(qpCtxEntry, wqeCnt, pe, qpIdx, udmaInfo);
 
     __gm__ SmemShmUdmaUbmemInfo *remoteMemInfo =
         (__gm__ SmemShmUdmaUbmemInfo *)(udmaInfo->table.memPtr + sizeof(SmemShmUdmaUbmemInfo) * pe);

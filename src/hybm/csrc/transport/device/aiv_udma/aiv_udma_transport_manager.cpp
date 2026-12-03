@@ -18,6 +18,7 @@
 #include <cstring>
 #include <thread>
 
+#include "aiv_udma_sdk_channel.h"
 #include "dl_acl_api.h"
 #include "dl_rt_api.h"
 #include "hybm_logger.h"
@@ -31,8 +32,6 @@ namespace device {
 
 namespace {
 
-constexpr uint32_t HCOMM_CHANNEL_NUM_PER_PEER = 1;
-constexpr uint32_t HCOMM_DEFAULT_QOS = 4;
 constexpr uint32_t CHANNEL_POLL_INTERVAL_MS = 10;
 constexpr uint32_t CHANNEL_POLL_TIMEOUT_MS = 120000;
 constexpr const char HCOMM_MEM_TAG[] = "aiv_udma";
@@ -176,6 +175,7 @@ Result AivUdmaTransportManager::OpenDevice(const TransportOptions &options)
 
     rankId_ = options.rankId;
     rankCount_ = options.rankCount;
+    entityId_ = options.entityId;
 
     auto ret = ResolvePhyDeviceId();
     if (ret != BM_OK) {
@@ -340,25 +340,20 @@ Result AivUdmaTransportManager::ParsePrivateData(const TransportPrivateData &pd,
 Result AivUdmaTransportManager::CreateChannelForPeer(
     uint32_t peerRank, const AivUdmaEndpointDesc &peerDesc, PeerState &state)
 {
-    EndpointDesc hcommRemoteEndpoint = ToHcommEndpointDesc(peerDesc);
-
-    HcommChannelDesc channelDesc{};
-    auto initRet = HcommChannelDescInit(&channelDesc, HCOMM_CHANNEL_NUM_PER_PEER);
-    BM_ASSERT_LOG_AND_RETURN(initRet == 0, "HcommChannelDescInit failed, peerRank: " << peerRank << ", ret: " << initRet,
-                             BM_DL_FUNCTION_FAILED);
-
-    channelDesc.remoteEndpoint = hcommRemoteEndpoint;
-    channelDesc.notifyNum = 0;
-    channelDesc.exchangeAllMems = true;
-    channelDesc.role = (rankId_ > peerRank) ? HCOMM_SOCKET_ROLE_CLIENT : HCOMM_SOCKET_ROLE_SERVER;
-    channelDesc.qos = HCOMM_DEFAULT_QOS;
-
+    state.channelName = "mf_aiv_udma_" + std::to_string(entityId_) + "_" +
+                        std::to_string(std::min(rankId_, peerRank)) + "_" + std::to_string(std::max(rankId_, peerRank));
     ChannelHandle channelHandle = 0;
-    auto ret = DlHcommApi::HcommChannelCreate(localEndpoint_, COMM_ENGINE_AIV, &channelDesc,
-                                              HCOMM_CHANNEL_NUM_PER_PEER, &channelHandle);
+    auto ret = CreateAivUdmaSdkChannel(localEndpoint_, peerDesc, rankId_ > peerRank,
+                                      state.channelName.c_str(), channelHandle);
     if (ret != 0 || channelHandle == 0) {
-        BM_LOG_ERROR("aiv_udma HcommChannelCreate failed, peerRank: " << peerRank << ", ret: " << ret);
-        return BM_DL_FUNCTION_FAILED;
+        int32_t major = 0;
+        int32_t minor = 0;
+        int32_t patch = 0;
+        auto versionRet = DlAclApi::AclrtGetVersion(&major, &minor, &patch);
+        BM_LOG_ERROR("aiv_udma HcommChannelCreate failed, peerRank=" << peerRank << ", rankId=" << rankId_
+                     << ", channelName=" << state.channelName << ", ret=" << ret << ", channel=" << channelHandle
+                     << ", ACL version=" << major << "." << minor << "." << patch << ", versionRet=" << versionRet);
+        return ret == BM_NOT_SUPPORTED ? BM_NOT_SUPPORTED : BM_DL_FUNCTION_FAILED;
     }
 
     state.channel = channelHandle;
@@ -445,10 +440,11 @@ Result AivUdmaTransportManager::ReadChannelContexts(
     if (ret != BM_OK) {
         return ret;
     }
-    if (cqCtx.contextInfo.ubJfc.cqDepth != UDMA_CQ_DEPTH_DEFAULT) {
-        BM_LOG_ERROR("aiv_udma unexpected CQ depth, peerRank: " << peerRank << ", cqDepth: "
-                                                                << cqCtx.contextInfo.ubJfc.cqDepth
-                                                                << ", expected: " << UDMA_CQ_DEPTH_DEFAULT);
+    const auto &cq = cqCtx.contextInfo.ubJfc;
+    if (!IsValidUdmaCqDepth(cq.cqDepth) || cq.scqVa == 0 || cq.dbVa == 0 || cq.cqeSize == 0) {
+        BM_LOG_ERROR("aiv_udma invalid CQ context, peerRank=" << peerRank << ", channel=" << channel
+                     << ", cqDepth=" << cq.cqDepth << ", cqeSize=" << cq.cqeSize << " bytes"
+                     << ", hasBuffer=" << (cq.scqVa != 0) << ", hasDoorbell=" << (cq.dbVa != 0));
         return BM_ERROR;
     }
 
@@ -485,7 +481,7 @@ void AivUdmaTransportManager::FillCqCtx(const CqContext &cqCtx, UdmaCqCtx &dst) 
     dst.cqn = ub.jfcID;
     dst.bufAddr = ub.scqVa;
     dst.cqeSize = ub.cqeSize;
-    dst.depth = UDMA_CQ_DEPTH_DEFAULT;
+    dst.depth = ub.cqDepth;
     dst.head = 0;
     dst.tail = 0;
     dst.dbMode = UdmaDbMode::SW_DB;
@@ -667,6 +663,7 @@ Result AivUdmaTransportManager::Prepare(const HybmTransPrepareOptions &options)
 
         ret = CreateChannelForPeer(peerRank, peerDesc, state);
         if (ret != BM_OK) {
+            peers_.erase(peerRank);
             return ret;
         }
         state.remoteDesc = peerDesc;

@@ -29,7 +29,12 @@ namespace device {
 // ============================================================================
 
 // UDMA queue depth constants (must match device-side and HCOMM channel creation)
-constexpr uint32_t UDMA_CQ_DEPTH_DEFAULT = 32768U;
+constexpr uint32_t UDMA_CQ_DOORBELL_BITS = 24U;
+constexpr bool IsValidUdmaCqDepth(uint32_t depth)
+{
+    // The power-of-two ring keeps the software cursor and owner phase valid at uint32_t wrap.
+    return depth >= 2U && depth <= (1U << UDMA_CQ_DOORBELL_BITS) && (depth & (depth - 1U)) == 0;
+}
 constexpr uint32_t UDMA_SQ_DEPTH_DEFAULT = 8192U;
 constexpr uint32_t UDMA_MAX_SQE_BB_NUM = 4U;
 constexpr uint32_t UDMA_SQ_BASKBLK_CNT = UDMA_SQ_DEPTH_DEFAULT * UDMA_MAX_SQE_BB_NUM;

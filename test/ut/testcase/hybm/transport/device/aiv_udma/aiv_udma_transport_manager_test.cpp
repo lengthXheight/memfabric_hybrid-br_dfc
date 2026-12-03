@@ -20,6 +20,7 @@
 #define private   public
 #define protected public
 #include "device/aiv_udma/aiv_udma_transport_manager.h"
+#include "device/aiv_udma/aiv_udma_sdk_channel.h"
 #include "device/urma/device_urma_eid_reader.h"
 #include "dl_acl_api.h"
 #include "dl_hcomm_api.h"
@@ -66,7 +67,6 @@ struct DlHcommApiFnGuard {
     hcommEndpointDestroyFunc oldEndpointDestroy{DlHcommApi::gHcommEndpointDestroy};
     hcommMemRegFunc oldMemReg{DlHcommApi::gHcommMemReg};
     hcommMemUnregFunc oldMemUnreg{DlHcommApi::gHcommMemUnreg};
-    hcommChannelCreateFunc oldChannelCreate{DlHcommApi::gHcommChannelCreate};
     hcommChannelDestroyFunc oldChannelDestroy{DlHcommApi::gHcommChannelDestroy};
     hcommChannelGetStatusFunc oldChannelGetStatus{DlHcommApi::gHcommChannelGetStatus};
 
@@ -76,7 +76,6 @@ struct DlHcommApiFnGuard {
         DlHcommApi::gHcommEndpointDestroy = oldEndpointDestroy;
         DlHcommApi::gHcommMemReg = oldMemReg;
         DlHcommApi::gHcommMemUnreg = oldMemUnreg;
-        DlHcommApi::gHcommChannelCreate = oldChannelCreate;
         DlHcommApi::gHcommChannelDestroy = oldChannelDestroy;
         DlHcommApi::gHcommChannelGetStatus = oldChannelGetStatus;
     }
@@ -207,18 +206,16 @@ int32_t MockHcommMemUnreg(EndpointHandle endpoint, HcommMemHandle memHandle)
     return BM_OK;
 }
 
-int32_t MockHcommChannelCreate(EndpointHandle endpoint, CommEngine engine, HcommChannelDesc *descs,
-                               uint32_t channelNum, ChannelHandle *channels)
+int32_t MockHcommChannelCreate(EndpointHandle endpoint, const AivUdmaEndpointDesc &, bool, const char *name,
+                               uint64_t &channel)
 {
     EXPECT_EQ(endpoint, MOCK_ENDPOINT);
-    EXPECT_EQ(engine, COMM_ENGINE_AIV);
-    EXPECT_EQ(channelNum, 1U);
-    EXPECT_TRUE(descs->exchangeAllMems);
-    *channels = MOCK_CHANNEL;
+    EXPECT_NE(name, nullptr);
+    channel = MOCK_CHANNEL;
     return BM_OK;
 }
 
-int32_t MockHcommChannelCreateFail(EndpointHandle, CommEngine, HcommChannelDesc *, uint32_t, ChannelHandle *)
+int32_t MockHcommChannelCreateFail(EndpointHandle, const AivUdmaEndpointDesc &, bool, const char *, uint64_t &)
 {
     return BM_ERROR;
 }
@@ -727,7 +724,7 @@ TEST(AivUdmaTransportManagerTest, PrepareFailsWhenChannelCreateFails)
     DlAclApiFnGuard aguard;
     MockcppScope mockcpp;
     InstallOpenDeviceMocks();
-    DlHcommApi::gHcommChannelCreate = MockHcommChannelCreateFail;
+    MOCKER(&CreateAivUdmaSdkChannel).stubs().will(invoke(MockHcommChannelCreateFail));
     MOCKER(&ock::mf::transport::device::GetDeviceUrmaEid).stubs().will(invoke(MockGetDeviceUrmaEid));
 
     AivUdmaTransportManager mgr;
@@ -747,7 +744,7 @@ TEST(AivUdmaTransportManagerTest, PrepareFailsWhenChannelStatusFailed)
     DlAclApiFnGuard aguard;
     MockcppScope mockcpp;
     InstallOpenDeviceMocks();
-    DlHcommApi::gHcommChannelCreate = MockHcommChannelCreate;
+    MOCKER(&CreateAivUdmaSdkChannel).stubs().will(invoke(MockHcommChannelCreate));
     DlHcommApi::gHcommChannelGetStatus = MockHcommChannelGetStatusFailed;
     DlHcommApi::gHcommChannelDestroy = MockHcommChannelDestroy;
     MOCKER(&ock::mf::transport::device::GetDeviceUrmaEid).stubs().will(invoke(MockGetDeviceUrmaEid));
@@ -772,7 +769,7 @@ TEST(AivUdmaTransportManagerTest, PrepareFailsWhenChannelEntityInvalid)
     DlAclApiFnGuard aguard;
     MockcppScope mockcpp;
     InstallOpenDeviceMocks();
-    DlHcommApi::gHcommChannelCreate = MockHcommChannelCreate;
+    MOCKER(&CreateAivUdmaSdkChannel).stubs().will(invoke(MockHcommChannelCreate));
     DlHcommApi::gHcommChannelGetStatus = MockHcommChannelGetStatusReady;
     DlHcommApi::gHcommChannelDestroy = MockHcommChannelDestroy;
     MOCKER(&ock::mf::transport::device::GetDeviceUrmaEid).stubs().will(invoke(MockGetDeviceUrmaEid));
@@ -790,6 +787,73 @@ TEST(AivUdmaTransportManagerTest, PrepareFailsWhenChannelEntityInvalid)
 }
 
 // ============================================================================
+TEST(AivUdmaTransportManagerTest, ChannelNameMatchesBothEndsAndSeparatesEntities)
+{
+    MockcppScope mockcpp;
+    MOCKER(&CreateAivUdmaSdkChannel).stubs().will(invoke(MockHcommChannelCreate));
+    AivUdmaTransportManager lower;
+    lower.localEndpoint_ = MOCK_ENDPOINT;
+    lower.rankId_ = 3;
+    lower.entityId_ = 7;
+    AivUdmaTransportManager upper;
+    upper.localEndpoint_ = MOCK_ENDPOINT;
+    upper.rankId_ = 8;
+    upper.entityId_ = lower.entityId_;
+    AivUdmaTransportManager::PeerState a{};
+    AivUdmaTransportManager::PeerState b{};
+    AivUdmaTransportManager::PeerState c{};
+    ASSERT_EQ(lower.CreateChannelForPeer(upper.rankId_, {}, a), BM_OK);
+    ASSERT_EQ(upper.CreateChannelForPeer(lower.rankId_, {}, b), BM_OK);
+    EXPECT_EQ(a.channelName, b.channelName);
+    ++upper.entityId_;
+    ASSERT_EQ(upper.CreateChannelForPeer(lower.rankId_, {}, c), BM_OK);
+    EXPECT_NE(a.channelName, c.channelName);
+}
+
+TEST(AivUdmaTransportManagerTest, UsesActualCqDepth)
+{
+    DlAclApiFnGuard aguard;
+    DlAclApi::pAclrtMemcpy = MockAclrtMemcpySafe;
+    AivUdmaTransportManager mgr;
+    SqContext sq{};
+    sq.contextInfo.ubJfs.sqDepth = UDMA_SQ_BASKBLK_CNT;
+    CqContext cq{};
+    cq.contextInfo.ubJfc.scqVa = MOCK_LOCAL_ADDR;
+    cq.contextInfo.ubJfc.dbVa = MOCK_LOCAL_ADDR;
+    cq.contextInfo.ubJfc.cqeSize = 64;
+    RegedBufferEntity remote{};
+    ChannelEntity entity{};
+    entity.sqNum = 1;
+    entity.cqNum = 1;
+    entity.sqContextAddr = &sq;
+    entity.cqContextAddr = &cq;
+    entity.remoteBufferAddr = &remote;
+    for (void *ptr : {static_cast<void *>(&entity), static_cast<void *>(&sq),
+                      static_cast<void *>(&cq), static_cast<void *>(&remote)}) {
+        MockDevicePtrs().insert(ptr);
+    }
+    const auto handle = reinterpret_cast<ChannelHandle>(&entity);
+    SqContext sqOut{};
+    CqContext cqOut{};
+    RegedBufferEntity remoteOut{};
+    for (uint32_t depth : {64U, 32768U}) {
+        cq.contextInfo.ubJfc.cqDepth = depth;
+        EXPECT_EQ(mgr.ReadChannelContexts(handle, MOCK_PEER_RANK, sqOut, cqOut, remoteOut), BM_OK);
+        UdmaCqCtx device{};
+        mgr.FillCqCtx(cqOut, device);
+        EXPECT_EQ(device.depth, depth);
+    }
+    cq.contextInfo.ubJfc.cqDepth = 0;
+    EXPECT_EQ(mgr.ReadChannelContexts(handle, MOCK_PEER_RANK, sqOut, cqOut, remoteOut), BM_ERROR);
+    cq.contextInfo.ubJfc.cqDepth = 64;
+    cq.contextInfo.ubJfc.scqVa = 0;
+    EXPECT_EQ(mgr.ReadChannelContexts(handle, MOCK_PEER_RANK, sqOut, cqOut, remoteOut), BM_ERROR);
+    for (void *ptr : {static_cast<void *>(&entity), static_cast<void *>(&sq),
+                      static_cast<void *>(&cq), static_cast<void *>(&remote)}) {
+        MockDevicePtrs().erase(ptr);
+    }
+}
+
 // Data transfer stubs (must return BM_NOT_SUPPORTED)
 // ============================================================================
 

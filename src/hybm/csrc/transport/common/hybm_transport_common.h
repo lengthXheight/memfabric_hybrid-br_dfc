@@ -57,6 +57,7 @@ struct TransportOptions {
     hybm_role_type role;
     std::string nic;
     hybm_tls_config tlsOption;
+    int32_t entityId{0};
 };
 
 static inline std::ostream &operator<<(std::ostream &output, const TransportOptions &options)

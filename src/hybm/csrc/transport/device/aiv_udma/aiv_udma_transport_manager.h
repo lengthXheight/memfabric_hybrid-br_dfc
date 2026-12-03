@@ -95,6 +95,7 @@ private:
     // Per-peer state: HCOMM channel + read-back contexts for UDMA info blob.
     struct PeerState {
         ChannelHandle channel{0};
+        std::string channelName;
         AivUdmaEndpointDesc remoteDesc{};
         bool hasRemoteDesc{false};
         bool channelCreated{false};
@@ -149,6 +150,7 @@ private:
     bool opened_{false};
     uint32_t rankId_{0};
     uint32_t rankCount_{0};
+    int32_t entityId_{0};
     uint32_t userDeviceId_{0};
     uint32_t phyDeviceId_{0};
     uint32_t sdid_{0};
