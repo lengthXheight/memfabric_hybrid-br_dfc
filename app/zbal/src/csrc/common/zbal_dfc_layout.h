@@ -122,6 +122,19 @@ ZBAL_DFC_LAYOUT_FN uint64_t W1SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloa
 // SwiGLU -> GMM2 chunk progress counters: one 32B slot per chunk (device chunk count lives in const_args.hpp).
 constexpr uint32_t DFC_SWIGLU_DONE_CHUNKS = 4;
 constexpr uint64_t DFC_SWIGLU_DONE_BYTES = static_cast<uint64_t>(DFC_SWIGLU_DONE_CHUNKS) * 8 * sizeof(uint32_t);
+
+// Dispatch -> GMM1 chunk readiness: one 32B counter per (plan group, DFC_DISPATCH_CHUNK_ROWS rows). A chunk must never
+// split a GMM1 M-tile, so it stays a multiple of the 128/256-row tile used by the official GEMM.
+constexpr uint32_t DFC_DISPATCH_CHUNK_ROWS = 1024;
+constexpr uint32_t DFC_DISPATCH_CHUNK_FLAG_BYTES = 32;
+ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkCount(uint64_t maxRows)
+{
+    return (maxRows + DFC_DISPATCH_CHUNK_ROWS - 1) / DFC_DISPATCH_CHUNK_ROWS;
+}
+ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkBytes(uint64_t maxRows, uint64_t listCap)
+{
+    return DfcDispatchChunkCount(maxRows) * listCap * DFC_DISPATCH_CHUNK_FLAG_BYTES;
+}
 // GMM2 -> Combine progress: one cache-line-isolated slot per launched AIC core holding the rounds that core retired.
 // Per-core slots are what make the release safe: a shared counter has a single publisher, and no AIC-side barrier
 // orders the other cores' C2 stores behind that publish (SyncAll<true> is isAIVOnly).

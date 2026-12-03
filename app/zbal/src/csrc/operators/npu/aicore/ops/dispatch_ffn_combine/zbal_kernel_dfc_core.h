@@ -69,6 +69,7 @@ using zbal::dfc::Align256;
 using zbal::dfc::Align512;
 using zbal::dfc::DFC_PLAN_ENTRY_SLOT;
 using zbal::dfc::DFC_PLAN_ENTRY_WORDS;
+using zbal::dfc::DFC_DISPATCH_CHUNK_ROWS;
 using zbal::dfc::DFC_SWIGLU_DONE_BYTES;
 using zbal::dfc::DFC_SWIGLU_DONE_CHUNKS;
 using zbal::dfc::MxScaleSlotRow;
@@ -311,6 +312,9 @@ public:
         ProfStart(params, ZBAL_PROF_DFC_KERNEL_ALL);
         ProfStart(params, ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
+        // Pair GMM1_RUN's start: an unclosed slice makes the viewer swallow KERNEL_ALL's end and
+        // report every launch as "Did Not Finish".
+        ProfStop(params, ZBAL_PROF_DFC_GMM1_RUN);
         // Each 0x2 channel owns its own id now, so SyncAll<true> orders only the AIVs. The GMM1 -> GMM2 turn across
         // AIC cores needs the barrier below only for the aliased C2-over-C window: C2 rows are hidden-wide while C rows
         // are ffn-wide, so only when hidden > ffn does a group's C2 store reach forward into C rows another core may
@@ -631,26 +635,73 @@ private:
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_DISPATCH_START_FLAG_ID);
     }
 
-    // AIV: this lane's slice of the group is queued; the add rides the same MTE3 queue behind those copies, so the
-    // counter reaching aivNum proves every lane's data landed without an explicit cross-core barrier.
-    CATLASS_DEVICE void AddDispatchReady(uint32_t group)
+    // AIV: atomic-add one 32B block whose word 0 carries value. The whole block must be written because the atomic add
+    // is only proven on a 32B granularity (see dispatch_combine_low_latency).
+    CATLASS_DEVICE void AddReadyBlock(__gm__ int32_t *addr, int32_t value)
     {
         AscendC::LocalTensor<int32_t> oneUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         for (int32_t i = 0; i < DFC_READY_FLAG_INTS; i++) {
-            oneUb.SetValue(i, i == 0 ? 1 : 0);
+            oneUb.SetValue(i, i == 0 ? value : 0);
         }
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::GlobalTensor<int32_t> cnt;
-        cnt.SetGlobalBuffer(DispatchReadyAddr() + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS,
-                            DFC_READY_FLAG_INTS);
+        cnt.SetGlobalBuffer(addr, DFC_READY_FLAG_INTS);
         AscendC::SetAtomicAdd<int32_t>();
         AscendC::DataCopy(cnt, oneUb, DFC_READY_FLAG_INTS);
         // Retire the add while atomic mode is still armed: SetAtomicNone is a pipe setting, not a queued op, so
-        // disabling it first would turn a late add into a plain store and the counter would never reach aivNum.
+        // disabling it first would turn a late add into a plain store and the counter would never reach its bound.
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::SetAtomicNone();
+    }
+
+    // AIV: this lane's slice of the group is queued; the add rides the same MTE3 queue behind those copies, so the
+    // counter reaching aivNum proves every lane's data landed without an explicit cross-core barrier.
+    CATLASS_DEVICE void AddDispatchReady(uint32_t group)
+    {
+        AddReadyBlock(DispatchReadyAddr() + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS, 1);
+    }
+
+    // (group, chunk) readiness counter. chunk = row / DFC_DISPATCH_CHUNK_ROWS inside the group.
+    CATLASS_DEVICE __gm__ int32_t *DispatchChunkAddr(Params const &params, uint32_t group, uint32_t chunk) const
+    {
+        const uint64_t chunks = zbal::dfc::DfcDispatchChunkCount(static_cast<uint64_t>(params.maxOutputSize));
+        return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchChunks) +
+               (static_cast<int64_t>(group) * static_cast<int64_t>(chunks) + static_cast<int64_t>(chunk)) *
+                   DFC_READY_FLAG_INTS;
+    }
+
+    // AIC: a GMM1 M-tile's rows are in GM; the counter sums every lane's published slice of this chunk.
+    CATLASS_DEVICE void WaitDispatchChunk(Params const &params, uint32_t group, uint32_t chunk, uint32_t rows)
+    {
+        __gm__ uint32_t *cnt = reinterpret_cast<__gm__ uint32_t *>(DispatchChunkAddr(params, group, chunk));
+        ProfStop(params, ZBAL_PROF_DFC_GMM1_WORK);
+        ProfStart(params, ZBAL_PROF_DFC_GMM1_WAIT);
+        while (ReadWorkspaceFlag(cnt) < rows) {
+            SPIN_WAIT_CYCLES();
+        }
+        ProfStop(params, ZBAL_PROF_DFC_GMM1_WAIT);
+        ProfStart(params, ZBAL_PROF_DFC_GMM1_WORK);
+    }
+
+    // Chunk-level dispatch release: only the official MXFP8 GMM1 (non-W4A8) consumes per-chunk readiness, and only for
+    // home groups, whose weights are local so no weight prefetch has to land before the first tile.
+    CATLASS_DEVICE bool UsesDispatchChunks(Params const &params, int32_t slot) const
+    {
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value && !kIsW4A8) {
+            return BalanceEnabled(params) && slot < 0;
+        }
+#endif
+        return false;
+    }
+
+    // AIV: same predicate the AIC applies before it skips the group handshake. BalanceEnabled is checked before
+    // PlanSlot so the identity path, which has no plan table, never reads it.
+    CATLASS_DEVICE bool ChunkReleasedGroup(Params const &params, uint32_t group) const
+    {
+        return BalanceEnabled(params) && UsesDispatchChunks(params, PlanSlot(params, group));
     }
 
     // AIV: publish one SwiGLU chunk. The MTE3 drain retires this lane's permuted copies, then the add makes the
@@ -728,15 +779,24 @@ private:
         }
         const uint32_t group = doneGroup - DFC_DISPATCH_RELAY_LOOKAHEAD;
         WaitDispatchReady(params, group);
+        // Chunk-released groups are woken by the (group, chunk) counters, so the AIC never waits on this stripe.
+        // Skipping the set keeps both ends at zero and the bank mapping 1:1.
+        if (ChunkReleasedGroup(params, group)) {
+            return;
+        }
         Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
     }
 
-    // AIV: drain the lagging tail groups so every group gets exactly one set per lane, including empty groups.
+    // AIV: drain the lagging tail groups so every non-chunk group gets exactly one set per lane, including empty
+    // groups. Chunk-released groups are skipped here as well to stay 1:1 with the AIC's skipped waits.
     CATLASS_DEVICE void RelayDispatchDrain(Params const &params, uint32_t groups)
     {
         const uint32_t lag = groups < DFC_DISPATCH_RELAY_LOOKAHEAD ? groups : DFC_DISPATCH_RELAY_LOOKAHEAD;
         for (uint32_t group = groups - lag; group < groups; ++group) {
             WaitDispatchReady(params, group);
+            if (ChunkReleasedGroup(params, group)) {
+                continue;
+            }
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
         }
     }
@@ -985,6 +1045,7 @@ private:
         // of wall clock at the real shape. W4A8 keeps its 128-row tile, which its block and prologue are built on.
         constexpr uint32_t kG1TileM = kIsW4A8 ? 128U : 256U;
         constexpr uint32_t kG1TileN = 256U;
+        static_assert(DFC_DISPATCH_CHUNK_ROWS % kG1TileM == 0, "chunk release must not split a GMM1 M-tile");
         BlockScheduler blockScheduler1;
         uint32_t startCoreIdx1 = 0;
         const uint32_t groups1 = PlanGroupCount(params);
@@ -1000,8 +1061,14 @@ private:
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
 
-            // wait current group dispatch done
-            Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+            // wait current group dispatch done; chunk-released groups skip this rendezvous and wait per GMM1 tile.
+            const int32_t slot1 = PlanSlot(params, groupIdx);
+            const bool chunkRelease = UsesDispatchChunks(params, slot1);
+            if (chunkRelease) {
+                syncGroupIdx = groupIdx + 1;
+            } else {
+                Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
+            }
             const bool groupPrefetched = groupIdx < b1PrefetchDepth;
             ProfStart(params, ZBAL_PROF_DFC_GMM1_WORK);
 
@@ -1009,7 +1076,6 @@ private:
             uint32_t kbRowB = static_cast<uint32_t>(MxScaleSlotRow(kTotal));
             int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * kbRowB;
             const uint32_t eid1 = PlanExpert(params, groupIdx);
-            const int32_t slot1 = PlanSlot(params, groupIdx);
             const uint64_t s1Base1 = PlanWeightBase(params, slot1, 1);
             const int64_t slab1 = PlanSlabIdx(params, eid1, slot1);
             AscendC::GlobalTensor<OffElem> ogmB;
@@ -1057,10 +1123,18 @@ private:
             blockScheduler1.Update(GemmCoord{currentM, nTotal, kTotal}, MakeCoord(kG1TileM, kG1TileN));
             uint32_t coreLoops = blockScheduler1.GetCoreLoops();
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx1) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx1;
+            uint32_t readyChunk = 0xFFFFFFFFU;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
                 GemmCoord blockCoord = blockScheduler1.GetBlockCoord(loopIdx);
                 GemmCoord blockShape = blockScheduler1.GetActualBlockShape(blockCoord);
                 uint32_t mOff = blockCoord.m() * kG1TileM;
+                const uint32_t chunkId = mOff / DFC_DISPATCH_CHUNK_ROWS;
+                if (chunkRelease && chunkId != readyChunk) {
+                    const uint32_t chunkRows = currentM - chunkId * DFC_DISPATCH_CHUNK_ROWS;
+                    WaitDispatchChunk(params, groupIdx, chunkId,
+                                      chunkRows < DFC_DISPATCH_CHUNK_ROWS ? chunkRows : DFC_DISPATCH_CHUNK_ROWS);
+                    readyChunk = chunkId;
+                }
                 uint32_t nOff = blockCoord.n() * kG1TileN;
                 auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
                 auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
@@ -2771,6 +2845,33 @@ private:
         }
     }
 
+    // AIV: pull one (group, source) segment in <=CHUNK-row pieces and publish each piece. A segment can cross chunk
+    // boundaries because the split follows destination rows; the MTE3 drain retires those copies before the add, so a
+    // chunk counter reaching its row count proves the data is in GM.
+    CATLASS_DEVICE void PullDispatchChunks(Params const &params, uint32_t rowStart, uint32_t rowInGroup,
+                                           int32_t srcRowOff, uint32_t srcRank, uint32_t rows, uint32_t group,
+                                           int64_t scaleRow)
+    {
+        if (rowStart >= params.maxOutputSize) {
+            return;
+        }
+        if (rowStart + rows > params.maxOutputSize) {
+            rows = params.maxOutputSize - rowStart;
+        }
+        for (uint32_t done = 0; done < rows;) {
+            const uint32_t pos = rowInGroup + done;
+            const uint32_t chunk = pos / DFC_DISPATCH_CHUNK_ROWS;
+            const uint32_t chunkRoom = DFC_DISPATCH_CHUNK_ROWS - pos % DFC_DISPATCH_CHUNK_ROWS;
+            const uint32_t count = rows - done < chunkRoom ? rows - done : chunkRoom;
+            BalancePullOneSrc(params, rowStart + done, static_cast<int32_t>(count), srcRank,
+                              srcRowOff + static_cast<int32_t>(done), scaleRow);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            AddReadyBlock(DispatchChunkAddr(params, group, chunk), static_cast<int32_t>(count));
+            done += count;
+        }
+    }
+
     // aiv cores for pulling tokens per rank
     CATLASS_DEVICE uint32_t ResolvePullSlices(Params const &params) const
     {
@@ -2876,6 +2977,8 @@ private:
             ProfStart(params, ZBAL_PROF_DFC_DISPATCH_WORK);
             const uint32_t currentM = PlanGroupM(params, listIdx);
             const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * DFC_PLAN_ENTRY_WORDS + 1]);
+            const bool chunkRelease = UsesDispatchChunks(
+                params, static_cast<int32_t>(ent[listIdx * DFC_PLAN_ENTRY_WORDS + DFC_PLAN_ENTRY_SLOT]));
             [[maybe_unused]] bool usedWeightUdma = false;
             if (BalanceEnabled(params)) {
                 // One LOAD_REMOTE_WEIGHT marker per foreign expert, raised on lane 0 only: its sample count is then the
@@ -2916,8 +3019,15 @@ private:
                                 ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
                             }
                             const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                            BalancePullOneSrc(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt), pullSrc,
-                                              srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin), scaleRow);
+                            if (chunkRelease) {
+                                PullDispatchChunks(params, rowBase + intra + begin, intra + begin,
+                                                   srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin),
+                                                   pullSrc, sliceCnt, listIdx, scaleRow);
+                            } else {
+                                BalancePullOneSrc(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt),
+                                                  pullSrc, srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin),
+                                                  scaleRow);
+                            }
                             if (foreignToken && accountCopies) {
                                 ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
                                 AccountTokenCopy(static_cast<int32_t>(sliceCnt), pullRowBytes, pullStart, pullCnt,
@@ -2941,7 +3051,12 @@ private:
                         ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
                     }
                     const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                    BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
+                    if (chunkRelease) {
+                        PullDispatchChunks(params, rowBase + intra, intra, srcOff[listIdx * R + r], r,
+                                           static_cast<uint32_t>(cnt), listIdx, scaleRow);
+                    } else {
+                        BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
+                    }
                     if (foreignToken && accountCopies) {
                         ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
                         AccountTokenCopy(cnt, pullRowBytes, pullStart, pullCnt, pullCycles, pullWorstCycles, pullBytes);
@@ -3040,6 +3155,20 @@ private:
             for (uint32_t off = 0; off < readyInts; off += kZeroChunk) {
                 const uint32_t remain = readyInts - off;
                 AscendC::DataCopy(readyGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+            }
+            // Chunk-ready counters: same one-shot zeroing as the group counters, so the AIC's first chunk wait has a
+            // zero floor. The region only exists when the balance planner runs.
+            if (params.balance != 0U) {
+                const uint32_t chunkListCap = static_cast<uint32_t>(params.expertPerRank) +
+                                              static_cast<uint32_t>(params.balanceSlots);
+                const uint32_t chunkInts = static_cast<uint32_t>(
+                    zbal::dfc::DfcDispatchChunkBytes(params.maxOutputSize, chunkListCap) / sizeof(int32_t));
+                AscendC::GlobalTensor<int32_t> chunkGm;
+                chunkGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchChunks));
+                for (uint32_t off = 0; off < chunkInts; off += kZeroChunk) {
+                    const uint32_t remain = chunkInts - off;
+                    AscendC::DataCopy(chunkGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+                }
             }
 
             // Reset the SwiGLU chunk counters and the per-AIC GMM2 progress slots here: every core's first
@@ -3809,6 +3938,9 @@ private:
         // Dispatch-ready handshake (AIV -> AIC): one counter per plan group.
         GM_ADDR ptrDispatchReady;
 
+        // Chunk-level dispatch handshake (AIV -> AIC): one counter per (plan group, DFC_DISPATCH_CHUNK_ROWS rows).
+        GM_ADDR ptrDispatchChunks;
+
         // SwiGLU-chunk handshake (AIV -> AIC): one counter per SwiGLU chunk.
         GM_ADDR ptrSwigluDone;
 
@@ -4055,6 +4187,15 @@ private:
                 const int64_t listCap = static_cast<int64_t>(params.expertPerRank) +
                                         static_cast<int64_t>(params.balanceSlots);
                 workspaceOffset += DfcAlign512(listCap * DFC_READY_FLAG_INTS * static_cast<int64_t>(sizeof(uint32_t)));
+            }
+
+            // Chunk-level dispatch-ready counters: one 32B block per (group, chunk). Same host/adaptor tail order.
+            ptrDispatchChunks = params.ptrWorkspace + workspaceOffset;
+            if (params.balance != 0U) {
+                const uint64_t listCap = static_cast<uint64_t>(params.expertPerRank) +
+                                         static_cast<uint64_t>(params.balanceSlots);
+                workspaceOffset += DfcAlign512(static_cast<int64_t>(
+                    zbal::dfc::DfcDispatchChunkBytes(static_cast<uint64_t>(params.maxOutputSize), listCap)));
             }
 
             // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots; same host/adaptor tail order.

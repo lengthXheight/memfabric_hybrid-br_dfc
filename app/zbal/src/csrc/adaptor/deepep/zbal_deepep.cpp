@@ -205,6 +205,12 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     // Dispatch-ready handshake: one 32B flag block per plan group.
     size_t dispatchReadySize = Align512(planListCap * 8 * sizeof(uint32_t));
+    // Chunk-level dispatch counters: one 32B block per (plan group, 1024-row chunk); balance path only.
+    const size_t dispatchChunkSize =
+        balance ? Align512(static_cast<size_t>(
+                      zbal::dfc::DfcDispatchChunkBytes(static_cast<uint64_t>(maxOutputSizeU),
+                                                      static_cast<uint64_t>(planListCap))))
+                : 0;
     // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots.
     size_t swigluDoneSize = Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES)) +
                             Align512(static_cast<size_t>(zbal::dfc::DfcGmm2ProgressBytes(launchedAic)));
@@ -230,8 +236,8 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
-                          sharedRegionSize;
+                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + dispatchChunkSize +
+                          swigluDoneSize + sharedRegionSize;
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
