@@ -91,12 +91,9 @@ constexpr uint32_t MMAD_SAFE_M = 128;
 // (see dispatch_combine_low_latency), and the extra words give every counter its own aligned slot.
 constexpr int32_t DFC_READY_FLAG_INTS = 8;
 
-// GMM2 -> Combine release, two channels over the same boundary:
-//   - per-AIC progress slots (below) for balanced MX prefill and the w2-offload path, where the AIC must be able to
-//     run groups ahead of Combine: the consumer requires every slot, so no cross-core barrier and no flag credit is
-//     involved (SyncAll<true> is isAIVOnly and orders no AIC store).
-//   - the hardware reverse flag for the lockstep paths (decode, int8, w4a8): its wait sleeps on the flag instead of
-//     polling GM, which is the cheaper wait when the lead stays short.
+// GMM2 -> Combine uses per-AIC progress slots on every route. Each AIC publishes after its own FIX stores retire;
+// consumers require every slot, including cores with no tile in the group. There is no hardware flag or reverse
+// ack here, so delayed Combine work cannot block the AIC producer. SyncAll<true> orders no AIC store.
 constexpr uint64_t DFC_GMM2_PROGRESS_OFFSET = Align512(DFC_SWIGLU_DONE_BYTES);
 constexpr int64_t DFC_GMM2_PROGRESS_WORDS =
     static_cast<int64_t>(zbal::dfc::DFC_GMM2_PROGRESS_STRIDE / sizeof(uint32_t));
@@ -351,14 +348,7 @@ private:
 
     CATLASS_DEVICE void initBuffer(Params const &params)
     {
-        // Every bank stripe owns its reverse-ack counter, so each stripe starts at count 0 every launch. Both core
-        // types construct the arrays (the objects are per-core), but only the producer and consumer sides touch them.
-        for (uint32_t s = 0; s < DFC_COMBINE_BANK_PAIRS; ++s) {
-            uint16_t dataId = 0;
-            uint16_t ackId = 0;
-            DfcBankPair(DFC_COMBINE_BANK_IDS, s, dataId, ackId);
-            combineFlags_[s] = ReverseFlag(dataId, ackId);
-        }
+        // Dispatch stripes own per-core reverse counters, initialized independently on both producer and consumer.
         // sharedExpert selects the dispatch pool: 7 pairs (19 kept spare) or the contiguous 9-pair window.
         for (uint32_t s = 0; s < DispatchBankPairs(params); ++s) {
             uint16_t dataId = 0;
@@ -767,22 +757,10 @@ private:
         ZbalStateFlagSet(Gmm2ProgressAddr(), retiredRounds);
     }
 
-    // Only the w2-offload path still publishes in the slots; every other GMM2 round walks the bank stripes.
-    CATLASS_DEVICE static bool UseGmm2ProgressSlots(Params const &params)
+    // Every AIC retires every group, including empty groups. Shared GMM2 publishes one extra round after the plan.
+    CATLASS_DEVICE void ReleaseGmm2Group(uint32_t group)
     {
-        return W2OffloadOn(params);
-    }
-
-    // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
-    // so the slot channel has every core publish its own progress; the flag channel counts the sets per core.
-    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group)
-    {
-        if (UseGmm2ProgressSlots(params)) {
-            PublishGmm2Retired(group + 1);
-        } else {
-            AscendC::PipeBarrier<PIPE_FIX>();
-            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(combineFlags_[group % DFC_COMBINE_BANK_PAIRS]);
-        }
+        PublishGmm2Retired(group + 1U);
     }
 
     // AIC: block until SwiGLU has published the chunk covering needRow rows. A group may neither read a permuted row
@@ -871,47 +849,38 @@ private:
         }
     }
 
-    // Consumer: every AIC core's slot must reach wantRounds, because each core retires rounds in order and publishes
-    // only after its fixpipe drained. The GM scan is the expensive part of this channel, so remember the smallest
-    // value a completed scan ever saw: slots are monotone, so that floor covers every later group until the consumer
-    // catches up with the producer, and a scan then costs nothing again.
+    // Cache the proven minimum progress so groups already covered by a previous scan need no GM reads. Within a
+    // scan, poll only the current lagging core: completed slots are monotone and need not be reread while it catches
+    // up. AIC publication never waits for this consumer, so waiting on one core cannot exhaust producer credits.
     CATLASS_DEVICE void WaitGmm2Retired(Params const &params, uint32_t wantRounds)
     {
+        if (gmm2SlotFloor_ >= wantRounds) {
+            return;
+        }
         auto *base = reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_PROGRESS_OFFSET);
         const uint32_t aicNum = params.aivNum / 2U;
-        while (gmm2SlotFloor_ < wantRounds) {
-            uint32_t floor = 0xFFFFFFFFU;
-            for (uint32_t c = 0; c < aicNum; ++c) {
-                const uint32_t retired = ReadWorkspaceFlag(base + static_cast<int64_t>(c) * DFC_GMM2_PROGRESS_WORDS);
-                if (retired < floor) {
-                    floor = retired;
-                }
-            }
-            if (floor >= wantRounds) {
-                gmm2SlotFloor_ = floor;
-            } else {
+        uint32_t floor = 0xFFFFFFFFU;
+        for (uint32_t c = 0; c < aicNum; ++c) {
+            auto *slot = base + static_cast<int64_t>(c) * DFC_GMM2_PROGRESS_WORDS;
+            uint32_t retired = ReadWorkspaceFlag(slot);
+            while (retired < wantRounds) {
                 SPIN_WAIT_CYCLES();
+                retired = ReadWorkspaceFlag(slot);
+            }
+            if (retired < floor) {
+                floor = retired;
             }
         }
+        gmm2SlotFloor_ = floor;
     }
 
-    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, while the
-    // bank flag consumes one round per core set. syncLoopIdx is the group cursor (consumption is strictly in order),
-    // so the stripe is exactly group % pairs and stays monotone across calls.
+    // syncLoopIdx avoids repeating waits when W4A8 has already waited inside its weight prologue.
     CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
     {
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
         }
-        if (UseGmm2ProgressSlots(params)) {
-            WaitGmm2Retired(params, targetGroup + 1U);
-        } else {
-            while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
-                const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
-                Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(combineFlags_[stripe]);
-                ++syncLoopIdx;
-            }
-        }
+        WaitGmm2Retired(params, targetGroup + 1U);
         syncLoopIdx = static_cast<int32_t>(targetGroup) + 1;
     }
 
@@ -1259,7 +1228,7 @@ private:
                                       static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -1531,7 +1500,7 @@ private:
             offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
         }
         // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 
     // Shared-expert GEMM1 (A5 int8): one full {m, N, K} GEMM over the per-token int8 shared-A mirror.
@@ -1593,7 +1562,7 @@ private:
                                    /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/true,
                                    L1TileShape::M, L1TileShape::N, /*expertPerRank=*/0, /*bypassA=*/true);
         // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 #endif  // CATLASS_ARCH 3510
 
@@ -2060,7 +2029,7 @@ private:
             }
 
             blockMmad.SynchronizeBlock();
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
@@ -2136,7 +2105,7 @@ private:
         }
         // One extra GMM2->Combine round for the shared dequant, on this TU's release channel.
         blockMmad.SynchronizeBlock();
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 #endif
 
@@ -4147,14 +4116,12 @@ private:
     uint64_t frontPeerWaitCycles_{0};
     uint64_t frontBarrierCycles_{0};
 
-    // GMM2->Combine: one reverse pair per bank stripe, so the AIC can retire any group without running a stripe past
-    // the reverse-ack depth. The slot channel (w2 offload) tracks the smallest progress a full scan has proven.
-    ReverseFlag combineFlags_[DFC_COMBINE_BANK_PAIRS];
+    // Per-lane lower bound on all AIC progress slots; reset by construction for every launch.
     uint32_t gmm2SlotFloor_{0};
     // Dispatch->GMM1: one reverse pair per bank stripe, released by the pull-lane relay and consumed by GMM1. Sized for
     // the larger 9-pair table; the 7-pair shared-expert table fills the leading entries only.
     ReverseFlag dispatchFlags_[DFC_DISPATCH_BANK_PAIRS_OFF];
-    // The only other reverse-ack pair: the shared-expert quant release runs ahead of its AIC consumer.
+    // Shared-expert quant release is independent of the GMM2 progress channel.
     ReverseFlag sharedQuantFlag_{DFC_SHARED_QUANT_FLAG_ID, DFC_SHARED_QUANT_RV_FLAG_ID};
 
     WorkspaceInfo workspaceInfo;

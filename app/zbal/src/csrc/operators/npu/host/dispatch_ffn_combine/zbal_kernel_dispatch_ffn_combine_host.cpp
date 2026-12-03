@@ -275,8 +275,8 @@ int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1
                          "DFC EP/epr exceed, EP=" << d.ranks << ", epr=" << d.epr, -1);
     ZBAL_VALIDATE_RETURN(DfcStateWindowNeed(d.ranks, totalExperts) <= d.metaWindowBytes,
                          "DFC EP/E make meta exceed, EP=" << d.ranks << ", E=" << totalExperts, -1);
-    // Every 0x2 channel now reuses a fixed id pair (reverse ack), so the group count is bounded by the plan-table UB
-    // budget and the expert caps above, not by the flag-id table. No extra check is needed here.
+    // Dispatch reuses bank stripes and GMM2 publishes GM progress, so the group count is bounded by the plan-table
+    // UB budget and the expert caps above, not by the flag-id table. No extra check is needed here.
     return 0;
 }
 

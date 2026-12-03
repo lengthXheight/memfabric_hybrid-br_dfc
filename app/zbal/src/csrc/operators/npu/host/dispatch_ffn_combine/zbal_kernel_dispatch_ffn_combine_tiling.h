@@ -111,7 +111,7 @@ constexpr uint32_t DFC_META_SLOT_FLAG_WORD = 11;
 
 constexpr uint32_t DFC_MAX_EP = 128;
 
-// No flag-id group ceiling: the Dispatch->GMM1 and GMM2->Combine boundaries each reuse one id pair with a reverse ack.
+// No flag-id group ceiling: Dispatch->GMM1 reuses bank stripes and GMM2->Combine uses GM progress.
 
 // get the max bytes needed for the state window
 constexpr uint64_t DfcStateWindowNeed(uint64_t ep, uint32_t experts)
