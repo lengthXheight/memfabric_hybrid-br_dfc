@@ -319,7 +319,8 @@ int32_t ValidateInt8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2)
 }
 
 static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &tilingData,
-                                                  const zbal::quant::Route &route, bool w2Offload)
+                                                  const zbal::quant::Route &route, bool w2Offload, bool prefill,
+                                                  uint32_t launchAicNum)
 {
     const auto &info = tilingData.dispatchFFNCombineInfo;
     uint32_t M = info.M;
@@ -397,13 +398,9 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));
     size_t slotW2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
     size_t slotS2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::S2SlabBytes(K, N));
-    // dfc w2 offload sync tail (lockstep with the device WorkspaceInfo).
-    // Every AIC keeps computing, so the GMM1 stage array spans the launched AIC
-    // count; the arrival array spans only the dedicated copy lanes.
-    const uint32_t launchedAic = info.aivNum / 2;
+    // The W2 arrival array spans only the dedicated copy lanes.
+    const uint32_t launchedAic = prefill ? launchAicNum : info.aivNum / 2U;
     const uint32_t copyAivNum = w2On ? zbal::dfc::kW2CopyAivs : 0U;
-    const size_t w2Gmm1StageSize = zbal::dfc::Align512(
-        w2On ? static_cast<size_t>(launchedAic) * zbal::dfc::DFC_SWIGLU_DONE_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride : 0);
     size_t w2ArriveSize = zbal::dfc::Align512(
         w2On ? static_cast<size_t>(copyAivNum) * zbal::dfc::kW2ArriveStride : 0);
 
@@ -445,8 +442,10 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
-                          sharedRegionSize;
+                          w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize + sharedRegionSize;
+    if (prefill) {
+        cocWorkspace += zbal::dfc::DfcPrefillFlagBytes(launchedAic);
+    }
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace =
@@ -759,7 +758,8 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     coc.initRoutingQuantTilingKey = initRoutingTiler.GetTilingKey();
 
     // --- workspace + H2D: sizing also fills moeWorkspaceOffset ---
-    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route, w2OffloadOn);
+    const bool prefill = scenarioMode == 0;
+    size_t requiredWorkspaceSize = CalcDispatchFFNCombineWorkspaceSize(tilingData, route, w2OffloadOn, prefill, aicNum);
     // The C API boundary already resolved the true byte count (shape[0] is uint32 and truncates >4GiB).
     const size_t actualWorkspaceSize = static_cast<size_t>(workspaceBytes);
     if (actualWorkspaceSize < requiredWorkspaceSize) {
@@ -824,6 +824,17 @@ int32_t ZBALOpDispatchFFNCombine(const zbal_tensor_info_t *x, const zbal_tensor_
     }
  
     const uint32_t execFlag = BuildExecFlag(isTransposeB, isWeightNz, quantMode);
+    if (prefill) {
+        const size_t bytes = zbal::dfc::DfcPrefillFlagBytes(aicNum);
+        const size_t offset = info.moeWorkspaceOffset - bytes;
+        // The first AIC poll may run before AIV initialization. Enqueue the reset ahead of every launch or replay.
+        ret = underapi::DlCannApi::AclrtMemsetAsync(workspaceAddr + offset, bytes, 0, bytes, stream);
+        if (ret != 0) {
+            ZBAL_LOG_ERROR("DFC aclrtMemsetAsync failed, rankId=" << epRankId << ", bytes=" << bytes
+                           << ", ret=" << ret);
+            return ret;
+        }
+    }
     return launch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
                   expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum, stream);
 }

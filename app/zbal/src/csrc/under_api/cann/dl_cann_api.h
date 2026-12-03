@@ -28,6 +28,7 @@ using aclrtFreeHostFunc = int (*)(void *);
 using aclrtMemcpyFunc = int32_t (*)(void *, size_t, const void *, size_t, uint32_t);
 using aclrtMemcpyAsyncFunc = int32_t (*)(void *, size_t, const void *, size_t, uint32_t, void *);
 using aclrtMemsetFunc = int32_t (*)(void *, size_t, int32_t, size_t);
+using aclrtMemsetAsyncFunc = int32_t (*)(void *, size_t, int32_t, size_t, void *);
 using rtGetLogicDevIdByUserDevIdFunc = int32_t (*)(const int32_t, int32_t *const);
 using rtGetC2cCtrlAddrFunc = int32_t (*)(uint64_t *, uint32_t *);
 using aclrtGetResInCurrentThreadFunc = int32_t (*)(aclrtDevResType, uint32_t *);
@@ -72,6 +73,7 @@ public:
     static ZResult AclrtMemcpyAsync(void *dst, size_t destMax, const void *src, size_t count, uint32_t kind,
                                     void *stream);
     static ZResult AclrtMemset(void *ptr, size_t maxCount, int32_t value, size_t count);
+    static ZResult AclrtMemsetAsync(void *ptr, size_t maxCount, int32_t value, size_t count, void *stream);
     static ZResult RtGetLogicDevIdByUserDevId(const int32_t userDevId, int32_t *const logicDevId);
     static ZResult RtGetC2cCtrlAddr(uint64_t *address, uint32_t *len);
     static ZResult AclrtGetResInCurrentThread(aclrtDevResType type, uint32_t *value);
@@ -126,6 +128,7 @@ private:
     static aclrtMemcpyFunc pAclrtMemcpy;
     static aclrtMemcpyAsyncFunc pAclrtMemcpyAsync;
     static aclrtMemsetFunc pAclrtMemset;
+    static aclrtMemsetAsyncFunc pAclrtMemsetAsync;
     static rtGetLogicDevIdByUserDevIdFunc pRtGetLogicDevIdByUserDevId;
     static rtGetC2cCtrlAddrFunc pRtGetC2cCtrlAddr;
     static aclrtGetResInCurrentThreadFunc pAclrtGetResInCurrentThread;
@@ -336,6 +339,14 @@ inline ZResult DlCannApi::AclrtMemset(void *ptr, size_t maxCount, int32_t value,
         return Z_DL_FUNCTION_UNLOAD;
     }
     return pAclrtMemset(ptr, maxCount, value, count);
+}
+
+inline ZResult DlCannApi::AclrtMemsetAsync(void *ptr, size_t maxCount, int32_t value, size_t count, void *stream)
+{
+    if (UNLIKELY(pAclrtMemsetAsync == nullptr)) {
+        return Z_DL_FUNCTION_UNLOAD;
+    }
+    return pAclrtMemsetAsync(ptr, maxCount, value, count, stream);
 }
 
 inline ZResult DlCannApi::RtGetLogicDevIdByUserDevId(const int32_t userDevId, int32_t *const logicDevId)

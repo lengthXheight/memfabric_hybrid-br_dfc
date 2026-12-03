@@ -91,12 +91,7 @@ constexpr uint32_t MMAD_SAFE_M = 128;
 // (see dispatch_combine_low_latency), and the extra words give every counter its own aligned slot.
 constexpr int32_t DFC_READY_FLAG_INTS = 8;
 
-// GMM2 -> Combine release, two channels over the same boundary:
-//   - per-AIC progress slots (below) for balanced MX prefill and the w2-offload path, where the AIC must be able to
-//     run groups ahead of Combine: the consumer requires every slot, so no cross-core barrier and no flag credit is
-//     involved (SyncAll<true> is isAIVOnly and orders no AIC store).
-//   - the hardware reverse flag for the lockstep paths (decode, int8, w4a8): its wait sleeps on the flag instead of
-//     polling GM, which is the cheaper wait when the lead stays short.
+// Prefill GMM2 publishes per-AIC progress so each core can run ahead of Combine. Decode uses the hardware flag bank.
 constexpr uint64_t DFC_GMM2_PROGRESS_OFFSET = Align512(DFC_SWIGLU_DONE_BYTES);
 constexpr int64_t DFC_GMM2_PROGRESS_WORDS =
     static_cast<int64_t>(zbal::dfc::DFC_GMM2_PROGRESS_STRIDE / sizeof(uint32_t));
@@ -311,8 +306,8 @@ public:
         ProfStart(params, ZBAL_PROF_DFC_KERNEL_ALL);
         ProfStart(params, ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
-        // Each 0x2 channel owns its own id now, so SyncAll<true> orders only the AIVs. The GMM1 -> GMM2 turn across
-        // AIC cores needs the barrier below only for the aliased C2-over-C window: C2 rows are hidden-wide while C rows
+        // The GMM1 -> GMM2 turn across AIC cores needs the barrier below only for the aliased C2-over-C window:
+        // C2 rows are hidden-wide while C rows
         // are ffn-wide, so only when hidden > ffn does a group's C2 store reach forward into C rows another core may
         // still be writing. All cores see the same shape, so this branch is uniform across the grid.
         AscendC::SyncAll<true>();
@@ -321,7 +316,7 @@ public:
         }
         // GMM2 start gate: the AIC parks here until SwiGLU retires its first half.
         ProfStart(params, ZBAL_PROF_DFC_GMM2_WAIT);
-        if (W2OffloadOn(params)) {
+        if constexpr (ScenarioPolicy::kPrefill) {
             const uint32_t chunks = SwiGLUChunkCount(PlanGroupCount(params));
             WaitSwigluDone(params, chunks < 2 ? 0 : chunks / 2 - 1);
         } else {
@@ -349,7 +344,7 @@ private:
     using OfficialLegs = official::Legs<DispatchFFNCombineKernel>;
 #endif
 
-    CATLASS_DEVICE void initBuffer(Params const &params)
+    CATLASS_DEVICE void InitDecodeFlagBanks(Params const &params)
     {
         // Every bank stripe owns its reverse-ack counter, so each stripe starts at count 0 every launch. Both core
         // types construct the arrays (the objects are per-core), but only the producer and consumer sides touch them.
@@ -369,6 +364,13 @@ private:
                 DfcBankPair(DFC_DISPATCH_BANK_IDS_OFF, s, dataId, ackId);
             }
             dispatchFlags_[s] = ReverseFlag(dataId, ackId);
+        }
+    }
+
+    CATLASS_DEVICE void initBuffer(Params const &params)
+    {
+        if constexpr (!ScenarioPolicy::kPrefill) {
+            InitDecodeFlagBanks(params);
         }
         workspaceInfo = WorkspaceInfo(params);
         cumsumMM.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrcumsumMM));
@@ -625,10 +627,59 @@ private:
         return *reinterpret_cast<__gm__ volatile uint32_t *>(addr);
     }
 
+    CATLASS_DEVICE static void WaitWorkspaceFlag(__gm__ uint32_t *addr, uint32_t expected)
+    {
+        while (ReadWorkspaceFlag(addr) < expected) {
+            SPIN_WAIT_CYCLES();
+        }
+    }
+
+    CATLASS_DEVICE __gm__ uint32_t *PrefillAivFlagAddr(zbal::dfc::PrefillAivFlag flag) const
+    {
+        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrPrefillFlags +
+                                                   zbal::dfc::PrefillAivFlagOffset(flag));
+    }
+
+    CATLASS_DEVICE __gm__ uint32_t *PrefillGmm1ProgressAddr(uint32_t aic, bool shared) const
+    {
+        const uint64_t offset = zbal::dfc::PrefillGmm1ProgressOffset(LaunchedAicNum(), shared) +
+                                static_cast<uint64_t>(aic) * zbal::dfc::DFC_PREFILL_FLAG_STRIDE;
+        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrPrefillFlags + offset);
+    }
+
+    CATLASS_DEVICE void WaitPrefillGmm1Progress(uint32_t completed, bool shared) const
+    {
+        const uint32_t aicNum = LaunchedAicNum();
+        for (uint32_t aic = 0; aic < aicNum; ++aic) {
+            WaitWorkspaceFlag(PrefillGmm1ProgressAddr(aic, shared), completed);
+        }
+    }
+
+    // All AIV writers must complete MTE3 before the designated lane publishes a grid-wide GM flag.
+    CATLASS_DEVICE static void SyncAivBeforePhaseRelease()
+    {
+        if constexpr (ScenarioPolicy::kPrefill) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        }
+        AscendC::SyncAll<true>();
+    }
+
+    CATLASS_DEVICE void PublishPrefillAivFlag(zbal::dfc::PrefillAivFlag flag) const
+    {
+        if (coreIdx == 0) {
+            ZbalStateFlagSet(PrefillAivFlagAddr(flag), 1U);
+        }
+    }
+
     // AIV: release GMM1 once per launch; core 1 zeroed the counters before the grid barrier that precedes this set.
     CATLASS_DEVICE void ReleaseDispatchToGmm1()
     {
-        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_DISPATCH_START_FLAG_ID);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            PublishPrefillAivFlag(zbal::dfc::PrefillAivFlag::DispatchStart);
+        } else {
+            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_DISPATCH_START_FLAG_ID);
+        }
     }
 
     // AIV: this lane's slice of the group is queued; the add rides the same MTE3 queue behind those copies, so the
@@ -678,7 +729,11 @@ private:
     // AIC: consume the start release; the counters are zeroed and visible by then.
     CATLASS_DEVICE void WaitDispatchStart()
     {
-        AscendC::CrossCoreWaitFlag<0x2>(DFC_DISPATCH_START_FLAG_ID);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            WaitWorkspaceFlag(PrefillAivFlagAddr(zbal::dfc::PrefillAivFlag::DispatchStart), 1U);
+        } else {
+            AscendC::CrossCoreWaitFlag<0x2>(DFC_DISPATCH_START_FLAG_ID);
+        }
     }
 
     CATLASS_DEVICE void WaitDispatchReady(Params const &params, uint32_t group) const
@@ -713,8 +768,11 @@ private:
         // AIC starvation window: the wait returns only after this group's AIV pull (tokens + weight prefetch) landed.
         ProfStart(params, ZBAL_PROF_DFC_GMM1_WAIT);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
-            // R1: hardware sleep on the bank stripe; the relay sets it only after the global counter reached aivNum.
-            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(DispatchBankFlag(params, syncGroupIdx));
+            if constexpr (ScenarioPolicy::kPrefill) {
+                WaitDispatchReady(params, syncGroupIdx);
+            } else {
+                Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(DispatchBankFlag(params, syncGroupIdx));
+            }
         }
         ProfStop(params, ZBAL_PROF_DFC_GMM1_WAIT);
     }
@@ -750,35 +808,57 @@ private:
         }
     }
 
-    CATLASS_DEVICE void ReleaseSwiglu(Params const &params, uint32_t chunk)
+    CATLASS_DEVICE void ReleaseSwiglu(uint32_t chunk)
     {
-        if (W2OffloadOn(params)) {
-            W2NotifyGmm1SwigluReady(chunk);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            PublishAicProgress(PrefillGmm1ProgressAddr(coreIdx, false), chunk + 1U);
         } else {
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_GMM1_SWIGLU_FLAG_ID);
         }
     }
 
-    // AIC: drain the fixpipe behind this core's C2 stores, then publish the round count it retired in its own slot.
-    // The store rides behind the drain, so a consumer that sees the count sees this core's rows as well.
-    CATLASS_DEVICE void PublishGmm2Retired(uint32_t retiredRounds)
+    // The GM store is scalar, so wait for outstanding FIX writes before publishing progress.
+    CATLASS_DEVICE static void PublishAicProgress(__gm__ uint32_t *slot, uint32_t retired)
     {
-        AscendC::PipeBarrier<PIPE_FIX>();
-        ZbalStateFlagSet(Gmm2ProgressAddr(), retiredRounds);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        ZbalStateFlagSet(slot, retired);
     }
 
-    // Only the w2-offload path still publishes in the slots; every other GMM2 round walks the bank stripes.
-    CATLASS_DEVICE static bool UseGmm2ProgressSlots(Params const &params)
+    CATLASS_DEVICE void WaitSharedQuant()
     {
-        return W2OffloadOn(params);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            WaitWorkspaceFlag(PrefillAivFlagAddr(zbal::dfc::PrefillAivFlag::SharedQuant), 1U);
+        } else {
+            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        }
+    }
+
+    CATLASS_DEVICE void WaitSharedSwiglu()
+    {
+        if constexpr (ScenarioPolicy::kPrefill) {
+            WaitWorkspaceFlag(PrefillAivFlagAddr(zbal::dfc::PrefillAivFlag::SharedSwiglu), 1U);
+        } else {
+            AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        }
+    }
+
+    CATLASS_DEVICE void ReleaseSharedGmm1()
+    {
+        AscendC::PipeBarrier<PIPE_FIX>();
+        AscendC::SyncAll<true>();
+        if constexpr (ScenarioPolicy::kPrefill) {
+            PublishAicProgress(PrefillGmm1ProgressAddr(coreIdx, true), 1U);
+        } else {
+            AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+        }
     }
 
     // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
     // so the slot channel has every core publish its own progress; the flag channel counts the sets per core.
-    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group)
+    CATLASS_DEVICE void ReleaseGmm2Group(uint32_t group)
     {
-        if (UseGmm2ProgressSlots(params)) {
-            PublishGmm2Retired(group + 1);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            PublishAicProgress(Gmm2ProgressAddr(), group + 1U);
         } else {
             AscendC::PipeBarrier<PIPE_FIX>();
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(combineFlags_[group % DFC_COMBINE_BANK_PAIRS]);
@@ -875,10 +955,10 @@ private:
     // only after its fixpipe drained. The GM scan is the expensive part of this channel, so remember the smallest
     // value a completed scan ever saw: slots are monotone, so that floor covers every later group until the consumer
     // catches up with the producer, and a scan then costs nothing again.
-    CATLASS_DEVICE void WaitGmm2Retired(Params const &params, uint32_t wantRounds)
+    CATLASS_DEVICE void WaitGmm2Retired(uint32_t wantRounds)
     {
         auto *base = reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_PROGRESS_OFFSET);
-        const uint32_t aicNum = params.aivNum / 2U;
+        const uint32_t aicNum = LaunchedAicNum();
         while (gmm2SlotFloor_ < wantRounds) {
             uint32_t floor = 0xFFFFFFFFU;
             for (uint32_t c = 0; c < aicNum; ++c) {
@@ -898,13 +978,13 @@ private:
     // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, while the
     // bank flag consumes one round per core set. syncLoopIdx is the group cursor (consumption is strictly in order),
     // so the stripe is exactly group % pairs and stays monotone across calls.
-    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
+    CATLASS_DEVICE void CombineWaitGmm2Group(uint32_t targetGroup, int32_t &syncLoopIdx)
     {
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
         }
-        if (UseGmm2ProgressSlots(params)) {
-            WaitGmm2Retired(params, targetGroup + 1U);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            WaitGmm2Retired(targetGroup + 1U);
         } else {
             while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
                 const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
@@ -915,11 +995,15 @@ private:
         syncLoopIdx = static_cast<int32_t>(targetGroup) + 1;
     }
 
-    CATLASS_DEVICE void SwigluWaitGmm1(Params const &params)
+    CATLASS_DEVICE void SwigluWaitGmm1(Params const &params, uint32_t chunk)
     {
         // AIV idle here until GMM1 retires the rows of the next SwiGLU chunk.
         ProfStart(params, ZBAL_PROF_DFC_SWIGLU_WAIT);
-        AscendC::CrossCoreWaitFlag<0x2>(DFC_GMM1_SWIGLU_FLAG_ID);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            WaitPrefillGmm1Progress(chunk + 1U, false);
+        } else {
+            AscendC::CrossCoreWaitFlag<0x2>(DFC_GMM1_SWIGLU_FLAG_ID);
+        }
         ProfStop(params, ZBAL_PROF_DFC_SWIGLU_WAIT);
     }
 
@@ -1085,7 +1169,7 @@ private:
 
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
                 // notify swiglu that this chunk's C rows are retired
-                ReleaseSwiglu(params, chunkCursor - 1);
+                ReleaseSwiglu(chunkCursor - 1);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -1093,7 +1177,7 @@ private:
 
         // already waited the last group, confirm again here
         Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
-        ReleaseSwiglu(params, nChunks - 1);
+        ReleaseSwiglu(nChunks - 1);
     }
 
     // Official GEMM2: SwiGLU fp8 rows in gmPermutedToken + e8m0 scales; one GMM2->Combine round per group.
@@ -1259,7 +1343,7 @@ private:
                                       static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -1347,7 +1431,7 @@ private:
     {
         static_assert(!kIsW4A8, "DFC A5 shared expert covers the fp8 and int8 routes only");
         // Wait for the early-release flag set by the routed quant after it mirrored shared-A.
-        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        WaitSharedQuant();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         using OffArch = Arch::Ascend950;
@@ -1425,10 +1509,8 @@ private:
             auto tbC = tla::GetTile(tC, tla::MakeCoord(mOff, nOff), tla::MakeShape(blockShape.m(), blockShape.n()));
             offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
         }
-        // AIC-grid barrier first, then release the shared SwiGLU.
-        AscendC::PipeBarrier<PIPE_FIX>();
-        AscendC::SyncAll<true>();
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+        // Release the shared SwiGLU after storing the shared C1 rows.
+        ReleaseSharedGmm1();
     }
 
     // Shared-expert GEMM2 (A5 MX fp8): {m, hidden, ffn/2} over the shared SwiGLU fp8 rows + e8m0 scales.
@@ -1438,7 +1520,7 @@ private:
     {
         static_assert(!kIsW4A8, "DFC A5 shared expert covers the fp8 and int8 routes only");
         // Only the shared SwiGLU produces this input; routed rounds are waited by the combine epilogue.
-        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        WaitSharedSwiglu();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         using OffArch = Arch::Ascend950;
@@ -1531,7 +1613,7 @@ private:
             offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
         }
         // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 
     // Shared-expert GEMM1 (A5 int8): one full {m, N, K} GEMM over the per-token int8 shared-A mirror.
@@ -1540,7 +1622,7 @@ private:
     void Gmm1SharedInt8(Params const &params)
     {
         // Wait for the early-release flag set by the routed quant after it mirrored shared-A.
-        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        WaitSharedQuant();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         using OffArch = Arch::Ascend950;
@@ -1562,9 +1644,7 @@ private:
                                    OfficialLegs::OFFICIAL_INT8_TILE_M, OfficialLegs::OFFICIAL_INT8_TILE_N,
                                    /*expertPerRank=*/0, /*bypassA=*/true);
         // AIC-grid barrier first, then release the shared SwiGLU.
-        AscendC::PipeBarrier<PIPE_FIX>();
-        AscendC::SyncAll<true>();
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+        ReleaseSharedGmm1();
     }
 
     // Shared-expert GEMM2 (A5 int8): {m, hidden, ffn/2} over the shared SwiGLU int8 rows (dense k2 stride).
@@ -1573,7 +1653,7 @@ private:
     void Gmm2SharedInt8(Params const &params)
     {
         // Only the shared SwiGLU produces this input; routed rounds are waited by the combine epilogue.
-        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        WaitSharedSwiglu();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         using OffArch = Arch::Ascend950;
@@ -1593,7 +1673,7 @@ private:
                                    /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/true,
                                    L1TileShape::M, L1TileShape::N, /*expertPerRank=*/0, /*bypassA=*/true);
         // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 #endif  // CATLASS_ARCH 3510
 
@@ -1621,7 +1701,7 @@ private:
     void Gmm1Shared(Params const &params)
     {
         // Wait for the early-release flag set by the routed quant.
-        Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(sharedQuantFlag_);
+        WaitSharedQuant();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         BlockScheduler blockScheduler;
@@ -1674,9 +1754,7 @@ private:
             blockMmad.SynchronizeBlock();
         }
         // AIC-grid barrier, then signal the shared SwiGLU.
-        AscendC::PipeBarrier<PIPE_FIX>();
-        AscendC::SyncAll<true>();
-        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+        ReleaseSharedGmm1();
     }
 #endif
 
@@ -1720,7 +1798,6 @@ private:
         uint32_t startCoreIdx = 0;
         uint32_t syncGroupIdx = 0;
         int64_t preCurrentmSum = 0;
-        int32_t syncLoopIdx = -1;
         // Warm L2 with the leading groups' B1 weights; shared weights (listLen == 1) and no expert balance only.
         const bool b1PrefetchOn = (params.listLen == 1) && !BalanceEnabled(params);
         if constexpr (DFC_B_PREFETCH_GROUP_CNT > 0) {
@@ -1866,14 +1943,13 @@ private:
             }
 
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
-                syncLoopIdx++;
                 if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
                     blockMmad.SynchronizeBlock();
                 }
-                if (W2OffloadOn(params)) {
-                    W2NotifyGmm1SwigluReady(chunkCursor - 1);
+                if constexpr (ScenarioPolicy::kPrefill) {
+                    ReleaseSwiglu(chunkCursor - 1);
                 } else {
-                    blockMmad.Finalize(syncLoopIdx, DFC_GMM1_SWIGLU_FLAG_ID);
+                    blockMmad.Finalize(static_cast<int32_t>(chunkCursor) - 1, DFC_GMM1_SWIGLU_FLAG_ID);
                 }
             }
 
@@ -1889,10 +1965,10 @@ private:
             blockMmad.SynchronizeBlock();
         }
         // Release the final SwiGLU chunk after all GMM1 rows retire.
-        if (W2OffloadOn(params)) {
-            W2NotifyGmm1SwigluReady(nChunks - 1);
+        if constexpr (ScenarioPolicy::kPrefill) {
+            ReleaseSwiglu(nChunks - 1);
         } else {
-            blockMmad.Finalize(syncLoopIdx + 1, DFC_GMM1_SWIGLU_FLAG_ID);
+            blockMmad.Finalize(static_cast<int32_t>(nChunks) - 1, DFC_GMM1_SWIGLU_FLAG_ID);
         }
 
 #endif
@@ -2060,7 +2136,7 @@ private:
             }
 
             blockMmad.SynchronizeBlock();
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
@@ -2086,7 +2162,7 @@ private:
         const uint32_t k2 = params.problemShape.n() / 2;
         const uint32_t n2 = params.problemShape.k();
         // Wait on the shared SwiGLU flag only.
-        AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+        WaitSharedSwiglu();
         AscendC::PipeBarrier<PIPE_ALL>();
 
         BlockScheduler blockScheduler;
@@ -2136,7 +2212,7 @@ private:
         }
         // One extra GMM2->Combine round for the shared dequant, on this TU's release channel.
         blockMmad.SynchronizeBlock();
-        ReleaseGmm2Group(params, PlanGroupCount(params));
+        ReleaseGmm2Group(PlanGroupCount(params));
     }
 #endif
 
@@ -2631,16 +2707,16 @@ private:
     };
 
     CATLASS_DEVICE static bool W2OffloadOn(Params const &params);
-    CATLASS_DEVICE static uint32_t LaunchedAicNum();
+    CATLASS_DEVICE static uint32_t LaunchedAicNum()
+    {
+        return get_block_num();
+    }
     CATLASS_DEVICE static uint32_t W2WorkAivNum(Params const &params);
     CATLASS_DEVICE static uint32_t W2WorkBlockNum(Params const &params);
     CATLASS_DEVICE static uint32_t W2CopyAivNum(Params const &params);
     CATLASS_DEVICE bool W2IsCopyLane(Params const &params) const;
     CATLASS_DEVICE uint32_t W2WorkLaneIdx(Params const &params) const;
     CATLASS_DEVICE Gmm2Weights ResolveGmm2Weights(Params const &params, uint32_t groupIdx, uint32_t groups) const;
-    CATLASS_DEVICE static void W2WaitAivReady(GM_ADDR counterAddr, uint32_t expected);
-    CATLASS_DEVICE void W2NotifyGmm1SwigluReady(uint32_t stageIdx);
-    CATLASS_DEVICE void W2SwigluWaitGmm1(Params const &params, uint32_t stageIdx);
     CATLASS_DEVICE void W2NotifyArrive(Params const &params, uint32_t groupIdx);
     CATLASS_DEVICE void W2WaitArrive(Params const &params, uint32_t groupIdx);
     CATLASS_DEVICE void W2ZeroSyncRegion(GM_ADDR region, int64_t bytes,
@@ -2959,8 +3035,6 @@ private:
             AddDispatchReady(listIdx);
             ProfStop(params, ZBAL_PROF_DFC_DISPATCH_ACK);
             ProfStop(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
-            // Every work lane doubles as a relay: notify group listIdx - L on its bank stripe.
-            RelayDispatchNotify(params, listIdx);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
@@ -2971,8 +3045,6 @@ private:
             }
 #endif
         }
-        // Flush the tail groups the lookahead skipped, so each group gets exactly one relay set per lane.
-        RelayDispatchDrain(params, groups);
         // Tag 2: foreign weight copies this launch = weightCnt, their total/worst cycles on lane 0 and their bytes.
         if (accountCopies) {
             zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 2, weightCnt,
@@ -3044,9 +3116,10 @@ private:
 
             // Reset the SwiGLU chunk counters and the per-AIC GMM2 progress slots here: every core's first
             // publication this launch then starts from zero and the combine's wait has a valid floor.
+            const uint32_t aicNum = ScenarioPolicy::kPrefill ? LaunchedAicNum() : params.aivNum / 2U;
             const uint64_t progressBytes = DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
                                            DfcAlign512(static_cast<int64_t>(
-                                               zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
+                                               zbal::dfc::DfcGmm2ProgressBytes(aicNum)));
             const uint32_t progressInts = static_cast<uint32_t>(progressBytes / sizeof(int32_t));
             AscendC::GlobalTensor<int32_t> progressGm;
             progressGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrSwigluDone));
@@ -3135,8 +3208,12 @@ private:
 
         // Set the early-release flag after the routed quant mirrors x into shared-A.
         if (params.sharedExpert != 0) {
-            AscendC::SyncAll<true>();
-            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(sharedQuantFlag_);
+            SyncAivBeforePhaseRelease();
+            if constexpr (ScenarioPolicy::kPrefill) {
+                PublishPrefillAivFlag(zbal::dfc::PrefillAivFlag::SharedQuant);
+            } else {
+                Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(sharedQuantFlag_);
+            }
         }
 
         ProfStart(params, ZBAL_PROF_DFC_CROSS_RANK_SYNC);
@@ -3227,7 +3304,7 @@ private:
         // The per-group grid barrier became per-lane ready counters; this is the one dispatch barrier left: every
         // lane's cumsum and plan tables must be in GM before any lane pulls.
         ProfStart(params, ZBAL_PROF_DFC_DISPATCH_BARRIER);
-        AscendC::SyncAll<true>();
+        SyncAivBeforePhaseRelease();
         ProfStop(params, ZBAL_PROF_DFC_DISPATCH_BARRIER);
 
         // Drop the stale L2 line before this core's first plan read, or the pull gathers another group's rows.
@@ -3236,7 +3313,7 @@ private:
                 DcciPlanTables(params);
             }
         }
-        // Dispatch-start release: publish the launch stamp, then one 0x2 set per lane; both AIV subblocks must set it.
+        // Release the plan and reset counters before any AIC begins polling groups.
         ReleaseDispatchToGmm1();
 
         uint32_t prevGroupSum1 = 0;
@@ -3299,7 +3376,9 @@ private:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
                 AddDispatchReady(groupIdx);
-                RelayDispatchNotify(params, groupIdx);
+                if constexpr (!ScenarioPolicy::kPrefill) {
+                    RelayDispatchNotify(params, groupIdx);
+                }
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {
@@ -3308,7 +3387,9 @@ private:
 #endif
                 prevGroupSum1 += currentM;
             }
-            RelayDispatchDrain(params, static_cast<uint32_t>(params.expertPerRank));
+            if constexpr (!ScenarioPolicy::kPrefill) {
+                RelayDispatchDrain(params, static_cast<uint32_t>(params.expertPerRank));
+            }
         }  // identity pull (else of the balanced pull)
         ProfStop(params, ZBAL_PROF_DFC_DISPATCH);
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
@@ -3362,16 +3443,18 @@ private:
         }
 #endif
 
-        // SwiGLU walks DFC_SWIGLU_CHUNKS row chunks, each released by one GMM1 signal, so only the tail chunk can be
-        // exposed to GMM1's own tail. GMM2 takes one coarse release plus the per-chunk counters added below.
+        // GMM1 releases one SwiGLU chunk at a time. Prefill GMM2 also uses the per-chunk counters as its start gate.
         const bool w2CopyLane = W2IsCopyLane(params);
         // Dense compute-lane id for the row stripes; copy lanes never reach any epilogue work, so this is only
         // consumed on compute lanes.
         const uint32_t swigluLaneIdx = W2WorkLaneIdx(params);
-        // Shared-expert SwiGLU runs before the routed GMM1 wait. Every AIV lane joins the cross-core handshake so
-        // the 0x2 set/ack pairing stays intact; the w2 copy lanes skip only the epilogue work itself.
+        // Shared SwiGLU precedes routed work. Copy lanes still participate in the shared AIV barriers.
         if (params.sharedExpert != 0) {
-            AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+            if constexpr (ScenarioPolicy::kPrefill) {
+                WaitPrefillGmm1Progress(1U, true);
+            } else {
+                AscendC::CrossCoreWaitFlag<0x2>(DFC_SHARED_GMM1_SWIGLU_FLAG_ID);
+            }
             AscendC::SyncAll<true>();
             if (!w2CopyLane && params.problemShape.m() > 0) {
                 if constexpr (!kMxRequant) {
@@ -3392,14 +3475,16 @@ private:
                                    params.epilogueCoreNum, swigluLaneIdx);
                 }
             }
-            AscendC::SyncAll<true>();
-            // Signal the shared GMM2.
-            AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+            SyncAivBeforePhaseRelease();
+            if constexpr (ScenarioPolicy::kPrefill) {
+                PublishPrefillAivFlag(zbal::dfc::PrefillAivFlag::SharedSwiglu);
+            } else {
+                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
+            }
         }
         const uint32_t balGroups = BalanceEnabled(params) ? PlanGroupCount(params)
                                                           : static_cast<uint32_t>(params.expertPerRank);
         const uint32_t nChunks = SwiGLUChunkCount(balGroups);
-        const uint32_t half = nChunks / 2;
         uint32_t chunkRow[DFC_SWIGLU_CHUNKS + 1];
         SwiGLUChunkRows(params, balGroups, nChunks, chunkRow);
         ProfStart(params, ZBAL_PROF_DFC_SWIGLU);
@@ -3407,10 +3492,8 @@ private:
             const uint32_t rowStart = chunkRow[c];
             const uint32_t dequantLen = chunkRow[c + 1] - rowStart;
             // Synchronous wait: SwiGLU waits for GMM1 to retire this chunk's C rows.
-            if (W2OffloadOn(params)) {
-                W2SwigluWaitGmm1(params, c);
-            } else {
-                SwigluWaitGmm1(params);
+            SwigluWaitGmm1(params, c);
+            if (!W2OffloadOn(params)) {
                 AscendC::SyncAll<true>();
             }
             ProfStart(params, ZBAL_PROF_DFC_SWIGLU_WORK);
@@ -3431,10 +3514,11 @@ private:
                 }
             }
             ProfStop(params, ZBAL_PROF_DFC_SWIGLU_WORK);
-            if (!W2OffloadOn(params) && (c + 1 == half || nChunks < 2)) {
-                AscendC::SyncAll<true>();
-                // Coarse release: GMM2's start gate parks on it; the per-chunk counters carry the real handshake.
-                AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SWIGLU_GMM2_FLAG_ID);
+            if constexpr (!ScenarioPolicy::kPrefill) {
+                if (c + 1 == nChunks / 2 || nChunks < 2) {
+                    AscendC::SyncAll<true>();
+                    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SWIGLU_GMM2_FLAG_ID);
+                }
             }
             // Publish this chunk: GMM2 must not read these permuted rows or rewrite these C rows before it lands.
             AddSwigluChunkDone(c);
@@ -3454,7 +3538,7 @@ private:
             for (uint32_t group = 0; group < groupsW2; ++group) {
                 OfficialLegs::ProduceW4A8Weight(*this, params, group, true, rowBase, startCore);
                 rowBase += PlanGroupM(params, group);
-                CombineWaitGmm2Group(params, group, gmm2SyncIdx);
+                CombineWaitGmm2Group(group, gmm2SyncIdx);
             }
             AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
         }
@@ -3555,7 +3639,7 @@ private:
     void SharedDequantOut(Params const &params, int32_t &gmm2SyncIdx)
     {
         const uint32_t groups = PlanGroupCount(params);
-        CombineWaitGmm2Group(params, groups, gmm2SyncIdx);
+        CombineWaitGmm2Group(groups, gmm2SyncIdx);
         AscendC::PipeBarrier<PIPE_ALL>();
         const uint32_t m = params.problemShape.m();
         const uint32_t n2 = params.problemShape.k();
@@ -3715,7 +3799,7 @@ private:
             // Wait this group's GMM2 round before touching C2. Every AIC core retires every group, so one wait here
             // (even when this block owns no tile) covers all C2 writers.
             ProfStart(params, ZBAL_PROF_DFC_COMBINE_WAIT);
-            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
+            CombineWaitGmm2Group(groupIdx, syncLoopIdx);
             ProfStop(params, ZBAL_PROF_DFC_COMBINE_WAIT);
             ProfStart(params, ZBAL_PROF_DFC_COMBINE_WORK);
             // Same tile grid as GMM2: the per-lane split below assumes the AIC's L1TileShape2 tiling of this group.
@@ -3798,7 +3882,6 @@ private:
         GM_ADDR ptrSlotW2;
         GM_ADDR ptrSlotS2;
 
-        GM_ADDR ptrGmm1SwigluReady;
         GM_ADDR ptrW2Arrive;
 
         // GM planner scratch: reserved for the workspace layout; the planner itself now runs entirely in UB.
@@ -3811,6 +3894,7 @@ private:
 
         // SwiGLU-chunk handshake (AIV -> AIC): one counter per SwiGLU chunk.
         GM_ADDR ptrSwigluDone;
+        GM_ADDR ptrPrefillFlags{nullptr};
 
         // Shared-expert workspace regions, appended after the routed regions.
         GM_ADDR ptrAShared;       // [m, K] quantized x
@@ -4011,14 +4095,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // W2 copy lanes do not take part in the SwiGLU cross-core barriers.
-            const int64_t launchedAic = w2OffloadOn ? static_cast<int64_t>(LaunchedAicNum()) : 0;
             const int64_t copyAivNum = w2OffloadOn ? static_cast<int64_t>(zbal::dfc::kW2CopyAivs) : 0;
-            ptrGmm1SwigluReady = params.ptrWorkspace + workspaceOffset;
-            {
-                int64_t sz = launchedAic * DFC_SWIGLU_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride;
-                workspaceOffset += DfcAlign512(sz);
-            }
             ptrW2Arrive = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = w2OffloadOn ? copyAivNum * zbal::dfc::kW2ArriveStride : 0;
@@ -4059,9 +4136,9 @@ private:
 
             // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots; same host/adaptor tail order.
             ptrSwigluDone = params.ptrWorkspace + workspaceOffset;
+            const uint32_t aicNum = ScenarioPolicy::kPrefill ? LaunchedAicNum() : params.aivNum / 2U;
             workspaceOffset += DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
-                               DfcAlign512(static_cast<int64_t>(
-                                   zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
+                               DfcAlign512(static_cast<int64_t>(zbal::dfc::DfcGmm2ProgressBytes(aicNum)));
 
             // Shared-expert regions, appended after the routed regions.
             {
@@ -4087,6 +4164,11 @@ private:
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementC));
                 ptrSharedOut = params.ptrWorkspace + workspaceOffset;
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
+            }
+            if constexpr (ScenarioPolicy::kPrefill) {
+                // The host clears the final flag region immediately before the routing scratch.
+                ptrPrefillFlags = params.ptrWorkspace + params.moeWorkspaceOffset -
+                                  zbal::dfc::DfcPrefillFlagBytes(aicNum);
             }
         }
     };

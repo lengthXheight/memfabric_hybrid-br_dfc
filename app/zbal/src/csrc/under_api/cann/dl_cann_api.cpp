@@ -31,6 +31,7 @@ aclrtFreeHostFunc DlCannApi::pAclrtFreeHost = nullptr;
 aclrtMemcpyFunc DlCannApi::pAclrtMemcpy = nullptr;
 aclrtMemcpyAsyncFunc DlCannApi::pAclrtMemcpyAsync = nullptr;
 aclrtMemsetFunc DlCannApi::pAclrtMemset = nullptr;
+aclrtMemsetAsyncFunc DlCannApi::pAclrtMemsetAsync = nullptr;
 rtGetLogicDevIdByUserDevIdFunc DlCannApi::pRtGetLogicDevIdByUserDevId = nullptr;
 rtGetC2cCtrlAddrFunc DlCannApi::pRtGetC2cCtrlAddr = nullptr;
 aclrtGetResInCurrentThreadFunc DlCannApi::pAclrtGetResInCurrentThread = nullptr;
@@ -99,6 +100,7 @@ ZResult DlCannApi::LoadRtSymbols()
     DL_LOAD_SYM(pAclrtMemcpy, aclrtMemcpyFunc, gAclHandle, "aclrtMemcpy");
     DL_LOAD_SYM(pAclrtMemcpyAsync, aclrtMemcpyAsyncFunc, gAclHandle, "aclrtMemcpyAsync");
     DL_LOAD_SYM(pAclrtMemset, aclrtMemsetFunc, gAclHandle, "aclrtMemset");
+    pAclrtMemsetAsync = reinterpret_cast<aclrtMemsetAsyncFunc>(dlsym(gAclHandle, "aclrtMemsetAsync"));
     DL_LOAD_SYM(pRtGetLogicDevIdByUserDevId, rtGetLogicDevIdByUserDevIdFunc, gAclHandle,
                 "aclrtGetLogicDevIdByUserDevId");
     DL_LOAD_SYM(pRtGetC2cCtrlAddr, rtGetC2cCtrlAddrFunc, gAclHandle, "rtGetC2cCtrlAddr");
@@ -148,6 +150,7 @@ void DlCannApi::CleanupLibrary()
     pAclrtMemcpy = nullptr;
     pAclrtMemcpyAsync = nullptr;
     pAclrtMemset = nullptr;
+    pAclrtMemsetAsync = nullptr;
     pRtGetLogicDevIdByUserDevId = nullptr;
     pRtGetC2cCtrlAddr = nullptr;
     pAclrtGetResInCurrentThread = nullptr;

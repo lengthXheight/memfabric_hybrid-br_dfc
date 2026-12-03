@@ -102,7 +102,7 @@ static void CheckDfcW2Grid(uint32_t aicNum)
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim,
                                                      int64_t numLocalExperts, int64_t epRankSize, int64_t topK,
                                                      int64_t maxOutputSize, uint32_t aicNum, bool balance,
-                                                     const zbal::quant::Route &route, bool offload = false)
+                                                      const zbal::quant::Route &route, bool offload, bool prefill)
 {
     using zbal::dfc::Align128;
     using zbal::dfc::Align256;
@@ -186,12 +186,8 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));  // w1 scale slot size
     size_t slotW2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::W2SlabBytes(K, N, route.bPayloadBits));
     size_t slotS2Size = zbal::dfc::Align512(w2SlotsU * zbal::dfc::S2SlabBytes(K, N));  // w2 scale slot size
-    // dfc w2 offload sync tail (lockstep with the device WorkspaceInfo). Every
-    // AIC keeps computing, so the GMM1 stage array spans the launched AIC count;
-    // the arrival array spans only the dedicated copy lanes.
+    // The W2 arrival array spans only the dedicated copy lanes.
     const uint32_t launchedAic = aicNum;
-    const size_t w2Gmm1StageSize = zbal::dfc::Align512(
-        w2On ? static_cast<size_t>(launchedAic) * zbal::dfc::DFC_SWIGLU_DONE_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride : 0);
     size_t w2ArriveSize = zbal::dfc::Align512(w2On ? zbal::dfc::kW2CopyAivs * zbal::dfc::kW2ArriveStride : 0);
 
     // GM planner scratch (cnt/srcPrefix row store + alloc + allocMe)
@@ -230,8 +226,10 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW + ptrCombineOutputSize +
                           planExpertListSize + planListCumsumSize + planEntrySrcCntSize + planEntrySrcOffSize +
                           planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size + slotS2Size +
-                          w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize +
-                          sharedRegionSize;
+                          w2ArriveSize + planGmScratchSize + dispatchReadySize + swigluDoneSize + sharedRegionSize;
+    if (prefill) {
+        cocWorkspace += zbal::dfc::DfcPrefillFlagBytes(launchedAic);
+    }
 
     size_t initRoutingWorkspace =
         static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 + static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +
@@ -340,7 +338,8 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
         CheckDfcW2Grid(aicNum);
     }
     const size_t bytes = ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffnDim, numLocalExperts, epRankSize, topk, rows,
-                                                                aicNum, balance, route, w2Offload != 0);
+                                                                 aicNum, balance, route, w2Offload != 0,
+                                                                 scenarioMode == 0);
     return static_cast<int64_t>((bytes + kDfcWorkspaceAlignBytes - 1) / kDfcWorkspaceAlignBytes *
                                 kDfcWorkspaceAlignBytes);
 }
@@ -1112,7 +1111,7 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     // workspace and the host tiling must agree on this split.
     int64_t workspaceBytes = static_cast<int64_t>(ComputeDispatchFFNCombineWorkspaceSize(
         bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size, aic_num, balance, route,
-        w2OffloadOn));
+        w2OffloadOn, scenario_mode == 0));
     // Resident workspace, sized once: a fresh >1GB symmetric map/unmap per launch is far too slow.
     at::Tensor &workspace = EnsureDfcWorkspace(workspaceBytes);
     workspaceBytes = dfcWorkspaceBytes_;

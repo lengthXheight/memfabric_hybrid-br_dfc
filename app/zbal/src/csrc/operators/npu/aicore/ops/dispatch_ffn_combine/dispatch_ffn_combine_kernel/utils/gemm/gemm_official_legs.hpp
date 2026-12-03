@@ -216,7 +216,7 @@ struct Legs {
             AscendC::PipeBarrier<PIPE_ALL>();
             while (SwiGLURelease(chunkBounds, nChunks, groupIdx + 1, chunkCursor)) {
                 // notify swiglu that this chunk's output is retired
-                kernel.ReleaseSwiglu(params, chunkCursor - 1);
+                kernel.ReleaseSwiglu(chunkCursor - 1);
             }
             preCurrentmSum += currentM;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -224,7 +224,7 @@ struct Legs {
 
         // already waited in preview for-loop, confirm again here
         kernel.Gmm1WaitGroups(params, groups1 - 1, syncGroupIdx);
-        kernel.ReleaseSwiglu(params, nChunks - 1);
+        kernel.ReleaseSwiglu(nChunks - 1);
     }
 
     // Official-path GEMM2 (int8 TUs): A rows are SwiGLU-requantized int8 (DENSE k2 stride); catches up the combine.
@@ -279,7 +279,7 @@ struct Legs {
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC2) + gmGroupOffsetC,
                          singleMTile, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
                          L1Shape::M, L1Shape::N, params.expertPerRank);
-            kernel.ReleaseGmm2Group(params, groupIdx);
+            kernel.ReleaseGmm2Group(groupIdx);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

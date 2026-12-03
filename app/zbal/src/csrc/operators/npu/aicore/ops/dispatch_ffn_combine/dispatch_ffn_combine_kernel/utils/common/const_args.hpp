@@ -10,29 +10,9 @@ constexpr static int32_t FLAGSTRIDE = 16;
 // Per-core UB status-slot stride in elements.
 constexpr static int32_t UB_ALIGN = 32;
 
-// Tag 0x2 flag ids, one per pipeline stage boundary. Budget per tag: 0..7 FFTS, 8..10 catlass barriers
-// (AIV_INTER_BLOCK / AIC_INTER_BLOCK / AIV_INTER_SUBBLOCK), so our routed boundaries start at 11. The ids are laid
-// out by borrowability so the two group boundaries can share one bank: routed 11..15, shared-expert branch 16..19,
-// and 20..31 stay free. The bank lends the drained/idle ids (13, 14/15, 17/18/19, 20..31) back to the
-// dispatch -> GMM1 and GMM2 -> Combine stripes; see dfc_flag_bank_design.md.
-//
-//   Dispatch -> GMM1 : one workspace counter per plan group (expert entry) in params.ptrWorkspace. Every AIV lane
-//                      adds 1 once its own MTE3 copies for that group are queued, so the AIC waits for aivNum adds
-//                      before that group's MMAD. No grid barrier and no 0x2 channel: a lane never idles waiting for
-//                      the slowest peer's slice, and the AIV is never throttled by how far GMM1 has consumed.
-//                      The AIC no longer polls this counter: every pull lane doubles as a relay (lagging by
-//                      DFC_DISPATCH_RELAY_LOOKAHEAD groups) and releases the group's bank stripe, so the wait
-//                      below sleeps on hardware.
-//   GMM1 -> SwiGLU   : AIC retired C1 for one epilogue half; AIV waits before activating that half. Two per launch.
-//   SwiGLU -> GMM2   : AIV retired the activated rows of one half; AIC waits before GMM2 reads them. Two per launch.
-//   GMM2 -> Combine  : AIC retired one group's C2; AIV waits before combining those rows. Per group, on one of two
-//                      channels: the w2-offload path still publishes per-AIC workspace progress slots (no 0x2 id,
-//                      no ack), while every other TU walks the bank stripes below, whose wait sleeps on the flag.
-//
-// The two per-half boundaries fire a fixed two times per launch, so they take a plain id and never need an ack. The
-// GMM2 -> Combine and shared-expert quant boundaries both use the reverse ack: the consumer acks on the *_RV id every
-// DFC_FLAG_REVERSE_DEPTH rounds and the producer's hardware counter restarts (the CANN GMM MAX_REVERSE_DEPTH
-// pattern), so one pair covers any round count. Their sets must stay 1:1 with the waits or the grid hangs.
+// Decode uses mode 0x2 flags for phase handoffs. AIV dispatch relays forward each ready group to the bank,
+// and AIC publishes to the combine bank after each C2 group retires. Prefill polls the GM workspace instead.
+// Reverse channels reuse the same flag pair after the consumer acknowledges DFC_FLAG_REVERSE_DEPTH rounds.
 constexpr uint16_t DFC_DISPATCH_START_FLAG_ID = 11;  // AIV published the launch stamp -> AIC GMM1 may start
 constexpr uint16_t DFC_GMM1_SWIGLU_FLAG_ID = 12;    // AIC GMM1 half retired -> AIV SwiGLU
 constexpr uint16_t DFC_SWIGLU_GMM2_FLAG_ID = 13;    // AIV SwiGLU half retired -> AIC GMM2
@@ -97,7 +77,6 @@ constexpr uint32_t DFC_SWIGLU_CHUNKS = 4;
 // runs after the w4a8 w2 slab prologue; that prologue waits on the AIC's per-group GMM2 rounds, so the AIC parked on
 // its 15th set and starved the pipeline its own ack depended on. Retiring the rounds inside the prologue loop fixed
 // it. If a TU ever grows a new AIC-dependent stage between SwiGLU and Combine, retire its rounds before that stage,
-// not after it. The w2-offload slot channel has no ack and therefore no credit to run out of, which is why it stays
-// the channel for that boundary: its producer is allowed to run far ahead.
+// not after it. Prefill uses GM progress slots, so its producer can retire rounds independently.
 
 #endif

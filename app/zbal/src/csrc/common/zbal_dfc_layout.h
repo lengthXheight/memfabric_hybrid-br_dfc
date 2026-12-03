@@ -131,7 +131,27 @@ ZBAL_DFC_LAYOUT_FN uint64_t DfcGmm2ProgressBytes(uint32_t aicNum)
     return static_cast<uint64_t>(aicNum) * DFC_GMM2_PROGRESS_STRIDE;
 }
 static_assert(DFC_GMM2_PROGRESS_STRIDE % 64 == 0, "each AIC core needs its own cache line");
-constexpr uint32_t kW2Gmm1ReadyStride = 512;
+
+enum class PrefillAivFlag : uint32_t { DispatchStart, SharedQuant, SharedSwiglu, Count };
+constexpr uint32_t DFC_PREFILL_FLAG_STRIDE = 64U;
+
+ZBAL_DFC_LAYOUT_FN uint64_t PrefillAivFlagOffset(PrefillAivFlag flag)
+{
+    return static_cast<uint64_t>(flag) * DFC_PREFILL_FLAG_STRIDE;
+}
+
+ZBAL_DFC_LAYOUT_FN uint64_t PrefillGmm1ProgressOffset(uint32_t aicNum, bool shared)
+{
+    const uint64_t routed = PrefillAivFlagOffset(PrefillAivFlag::Count);
+    return shared ? routed + static_cast<uint64_t>(aicNum) * DFC_PREFILL_FLAG_STRIDE : routed;
+}
+
+ZBAL_DFC_LAYOUT_FN uint64_t DfcPrefillFlagBytes(uint32_t aicNum)
+{
+    return Align512(PrefillGmm1ProgressOffset(aicNum, true) +
+                    static_cast<uint64_t>(aicNum) * DFC_PREFILL_FLAG_STRIDE);
+}
+
 // Workspace byte stride between per-copy-AIV W2 arrival counters.
 constexpr uint32_t kW2ArriveStride = 512;
 

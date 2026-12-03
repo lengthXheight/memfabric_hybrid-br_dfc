@@ -25,17 +25,6 @@ template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, clas
           class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
-                         ScenarioPolicy_, QuantMode_>::LaunchedAicNum()
-{
-    // Every AIC keeps computing: the copy lanes are AIV-only, so the AIC
-    // loops, their SyncAll and the per-block GMM1 stage slots stay full.
-    return get_block_num();
-}
-
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
-CATLASS_DEVICE uint32_t
-DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WorkAivNum(Params const &params)
 {
     return params.w2.WorkAivNum(params.aivNum);
@@ -110,61 +99,6 @@ template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, clas
           class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
-                         ScenarioPolicy_, QuantMode_>::W2WaitAivReady(GM_ADDR counterAddr, uint32_t expected)
-{
-    AscendC::GlobalTensor<int32_t> ready;
-    ready.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(counterAddr));
-    const int32_t target = static_cast<int32_t>(expected);
-    while (true) {
-        __asm__ __volatile__("");
-        AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                          AscendC::DcciDst::CACHELINE_OUT>(ready[0]);
-        __asm__ __volatile__("");
-        // At-least, not equal: a duplicate notify must not park the waiter forever.
-        if (ready.GetValue(0) >= target) {
-            return;
-        }
-        SPIN_WAIT_CYCLES();
-    }
-}
-
-// AIC side: publish "this core finished GMM1 stage" (one 512B slot per core/stage).
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
-CATLASS_DEVICE void
-DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
-                         ScenarioPolicy_, QuantMode_>::W2NotifyGmm1SwigluReady(uint32_t stageIdx)
-{
-    const uint64_t slotIdx = static_cast<uint64_t>(get_block_idx()) * DFC_SWIGLU_CHUNKS + stageIdx;
-    __gm__ int32_t *slot = reinterpret_cast<__gm__ int32_t *>(
-        workspaceInfo.ptrGmm1SwigluReady + slotIdx * zbal::dfc::kW2Gmm1ReadyStride);
-    AscendC::SetFlag<AscendC::HardEvent::FIX_MTE3>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE3>(EVENT_ID0);
-    AscendC::PipeBarrier<PIPE_ALL>();
-    slot[0] = 1;
-    zbal::dcciCacheline(reinterpret_cast<__gm__ uint8_t *>(slot));
-}
-
-// AIV side: wait every live AIC's stage flag before reading its C rows.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
-CATLASS_DEVICE void
-DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
-                         ScenarioPolicy_, QuantMode_>::W2SwigluWaitGmm1(Params const &params, uint32_t stageIdx)
-{
-    const uint32_t liveAicNum = LaunchedAicNum();
-    zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WAIT);
-    for (uint32_t aicIdx = 0; aicIdx < liveAicNum; ++aicIdx) {
-        const uint64_t slotIdx = static_cast<uint64_t>(aicIdx) * DFC_SWIGLU_CHUNKS + stageIdx;
-        W2WaitAivReady(workspaceInfo.ptrGmm1SwigluReady + slotIdx * zbal::dfc::kW2Gmm1ReadyStride, 1);
-    }
-    zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WAIT);
-}
-
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
-CATLASS_DEVICE void
-DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2NotifyArrive(Params const &params, uint32_t groupIdx)
 {
     const uint32_t copyAivIdx = params.w2.CopyLaneIdx(params.aivNum, coreIdx);
@@ -227,10 +161,7 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
                          ScenarioPolicy_, QuantMode_>::ClearW2SyncRegions(Params const &params,
     AscendC::LocalTensor<int32_t> const &zeroUb) const
 {
-    const int64_t gmm1Bytes =
-        static_cast<int64_t>(LaunchedAicNum()) * DFC_SWIGLU_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride;
     const int64_t arriveBytes = static_cast<int64_t>(W2CopyAivNum(params)) * zbal::dfc::kW2ArriveStride;
-    W2ZeroSyncRegion(workspaceInfo.ptrGmm1SwigluReady, gmm1Bytes, zeroUb);
     W2ZeroSyncRegion(workspaceInfo.ptrW2Arrive, arriveBytes, zeroUb);
 }
 
@@ -291,12 +222,7 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
         W2CopyGroup(params, groupIdx);
         W2NotifyArrive(params, groupIdx);
-        // A copy block's AIC still runs GMM1, so its two copy lanes must also relay the dispatch bank: both subblocks
-        // of that block set once per group, exactly like a work block. Copy lanes never bump DispatchReady, so the
-        // global count the relay waits on comes from the work lanes alone.
-        RelayDispatchNotify(params, groupIdx);
     }
-    RelayDispatchDrain(params, groups);
 }
 
 } // namespace Catlass::Gemm::Kernel
