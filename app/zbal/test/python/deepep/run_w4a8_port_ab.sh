@@ -5,16 +5,22 @@
 set -euo pipefail
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-[[ $# -le 1 ]] || die "Usage: bash $0 [previous-run/sites | --resume-nd]"
+[[ $# -le 1 ]] || die "Usage: bash $0 [previous-run/sites | --resume-nd | --check-nz]"
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 base=3a9859f56b0c40bc30c059eb897a9898e81751b1
 head=$(git -C "$repo" rev-parse HEAD)
 catlass=0c1b33a001cfaacefd1de2a1a94bfe540747c538
 resume_nd=0
+check_nz=0
 site_arms=(base nd)
-if [[ ${1:-} == --resume-nd ]]; then
-    resume_nd=1
+if [[ ${1:-} == --resume-nd || ${1:-} == --check-nz ]]; then
+    if [[ $1 == --check-nz ]]; then
+        check_nz=1
+        site_arms=(nd nz)
+    else
+        resume_nd=1
+    fi
     reuse="$here/dfc_logs/w4a8_port_vzijgW3o/sites"
     head=10d4816438e701709946afa05d0c885048920cd4
     [[ -d $reuse ]] || die "Missing saved builds: $reuse"
@@ -33,18 +39,26 @@ git -C "$here" ls-files --error-unmatch run_w4a8_port_ab.sh w13_fp4_nz.patch >/d
 mkdir -p "$here/dfc_logs"
 out=$(mktemp -d "$here/dfc_logs/w4a8_port_XXXXXXXX")
 sites=${reuse:-$out/sites}
+if (( check_nz )); then sites=$out/sites; fi
 summary=$out/summary.txt
 echo "Logs: $out   Sites: $sites"
 echo "base=$base candidate=$head CATLASS=$catlass" | tee "$summary"
 if (( resume_nd )); then
     echo "resume_nd sites=$sites  previous mixed passes=5  pending=12 mixed, 18 p50" | tee -a "$summary"
+elif (( check_nz )); then
+    echo "check_nz saved ND=$reuse/nd  fresh W13 nZ=$sites/nz" | tee -a "$summary"
 fi
 export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}
 
 build_sites() {
-    local scratch arm rev src cache
+    local scratch arm rev src cache dtype object
+    local -a source_arms=(base nd)
     scratch=$(mktemp -d "$out/build_XXXXXXXX")
     mkdir "$sites"
+    if (( check_nz )); then
+        ln -s -- "$reuse/nd" "$reuse/mf" "$sites/"
+        source_arms=(nd)
+    fi
     cache="$repo/app/zbal/third_party/catlass"
     if [[ -e "$cache/.git" ]] && git -C "$cache" cat-file -e "$catlass^{commit}" 2>/dev/null; then
         git clone --quiet --shared --no-checkout "$cache" "$scratch/catlass"
@@ -53,7 +67,7 @@ build_sites() {
         git clone --quiet --depth 1 --branch v1.6.3 https://gitcode.com/cann/catlass "$scratch/catlass"
     fi
     [[ $(git -C "$scratch/catlass" rev-parse HEAD) == "$catlass" ]] || die "Unexpected CATLASS revision"
-    for arm in base nd; do
+    for arm in "${source_arms[@]}"; do
         rev=$base
         [[ $arm != nd ]] || rev=$head
         src=$scratch/$arm
@@ -67,30 +81,47 @@ build_sites() {
         fi
         mkdir -p "$src/app/zbal/third_party"
         ln -s "$scratch/catlass" "$src/app/zbal/third_party/catlass"
+        if (( check_nz )); then continue; fi
         bash "$src/app/zbal/script/build.sh" --chips A5
         python3 -m pip install --no-index --no-deps --target "$sites/$arm" "$src"/app/zbal/output/memfabric_zbal*.whl
     done
     src=$scratch/nd
     git -C "$src" apply "$here/w13_fp4_nz.patch"
-    cmake -S "$src/app/zbal/fkl" -B "$src/app/zbal/build/fkl"
-    cmake --build "$src/app/zbal/build/fkl" --parallel 16
-    cp -a "$sites/nd" "$sites/nz"
-    cp "$src/app/zbal/build/fkl/libzbal_dfc_kernel.so" "$sites/nz/zbal/kernels/"
-    (cd "$sites" && sha256sum mf/*.so {base,nd,nz}/zbal/kernels/libzbal_dfc_kernel.so > kernels.sha256)
+    # Only a fresh build tree proves these W4 objects came from the patched headers.
+    local fkl="$scratch/fkl-nz"
+    cmake -S "$src/app/zbal/fkl" -B "$fkl"
+    cmake --build "$fkl" --parallel 16
+    for dtype in bf16 fp16; do
+        object="zbal_kernel_dfc_fp4e2m1_w4a8_${dtype}_prefill.cpp.o"
+        [[ -n $(find "$fkl/CMakeFiles/zbal_dfc_kernel.dir" -name "$object" -type f -size +0c -print -quit) ]] ||
+            die "Fresh nZ build is missing $object"
+        echo "Built W13 nZ: $object" | tee -a "$summary"
+    done
+    mkdir "$sites/nz"
+    cp -a -- "$sites/nd/." "$sites/nz/"
+    cp --remove-destination -- "$fkl/libzbal_dfc_kernel.so" "$sites/nz/zbal/kernels/"
+    (cd "$sites" && sha256sum "${artifacts[@]}" > kernels.sha256)
     echo "$base $head $catlass" > "$sites/revisions"
     rm -rf -- "$scratch"
 }
 
-if [[ -z $reuse ]]; then
+verify_site() (
+    cd "$1" || exit 1
+    shift
+    [[ $(cat revisions) == "$base $head $catlass" ]] || die "Build revisions differ from this run"
+    for file in "$@"; do
+        awk -v path="$file" '$2 == path || $2 == "*" path' kernels.sha256 |
+            sha256sum -c - || die "Missing or invalid checksum for $file"
+    done
+)
+mf_libs=(mf/libmf_smem.so mf/libmf_hybm_core.so)
+artifacts=("${mf_libs[@]}")
+for arm in "${site_arms[@]}"; do artifacts+=("$arm/zbal/kernels/libzbal_dfc_kernel.so"); done
+if (( check_nz )); then verify_site "$reuse" "${mf_libs[@]}" nd/zbal/kernels/libzbal_dfc_kernel.so; fi
+if [[ -z $reuse ]] || (( check_nz )); then
     (set -e; build_sites) 2>&1 | tee "$out/build.log"
 fi
-[[ $(cat "$sites/revisions") == "$base $head $catlass" ]] || die "Build revisions differ from this run"
-artifacts=(mf/libmf_smem.so mf/libmf_hybm_core.so)
-for arm in "${site_arms[@]}"; do artifacts+=("$arm/zbal/kernels/libzbal_dfc_kernel.so"); done
-(cd "$sites" && for file in "${artifacts[@]}"; do
-    awk -v path="$file" '$2 == path || $2 == "*" path' kernels.sha256 |
-        sha256sum -c - || die "Missing or invalid checksum for $file"
-done) || die "Kernel integrity check failed in $sites"
+verify_site "$sites" "${artifacts[@]}"
 if (( ! resume_nd )) &&
     cmp -s "$sites/nd/zbal/kernels/libzbal_dfc_kernel.so" "$sites/nz/zbal/kernels/libzbal_dfc_kernel.so"; then
     die "ND and nZ kernels are identical"
@@ -171,6 +202,7 @@ run_case() {
     elif (( ! resume_nd )) && [[ $quant == w4 && $mode == prefill ]]; then
         arms+=(nz)
     fi
+    if (( check_nz )); then arms=(nd nz); fi
     case_index=$((case_index + 1))
     label=$kind-$quant-$mode-$tokens-$routing-bal$balance
     for arm in "${arms[@]}"; do
@@ -219,6 +251,13 @@ run_case() {
     fi
 }
 
+if (( check_nz )); then
+    run_case exact prefill 448 normal w4
+    run_case exact prefill 576 hotrank w4
+    run_case exact prefill 1024 hotrank w4
+    echo "COMPLETE mixed=6/6  $summary" | tee -a "$summary"
+    exit 0
+fi
 if (( ! resume_nd )); then
     run_case exact decode 32 uniform w4
     run_case exact prefill 448 uniform w4 0

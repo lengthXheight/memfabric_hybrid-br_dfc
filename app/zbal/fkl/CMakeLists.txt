@@ -55,6 +55,11 @@ set_source_files_properties(${fp8_tus} ${int8_tus} ${w4a8_tus} PROPERTIES
     LANGUAGE CXX
     COMPILE_FLAGS "--npu-arch=dav-3510 -xasc -Wno-macro-redefined -Wno-ignored-attributes -Wno-unused-value")
 
+# The host dependency scan misses these W4 headers behind the __NPU_ARCH__ guard.
+set(w4_gemm_dir "${dfc_dir}/dispatch_ffn_combine_kernel/utils/gemm")
+set_property(SOURCE ${w4a8_tus} APPEND PROPERTY OBJECT_DEPENDS
+    "${w4_gemm_dir}/gemm_configs.hpp" "${w4_gemm_dir}/gemm_official_legs.hpp")
+
 add_library(zbal_dfc_kernel SHARED ${fp8_tus} ${int8_tus} ${w4a8_tus})
 
 # NEEDED then records the bare file name; the wheel loads the .so from zbal/kernels/ via $ORIGIN.
