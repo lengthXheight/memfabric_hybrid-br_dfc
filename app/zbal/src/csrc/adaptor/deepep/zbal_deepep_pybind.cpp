@@ -52,12 +52,12 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
         .def("low_latency_combine", &zbal::adaptor::deep_ep::Buffer::low_latency_combine)
         .def("clean_low_latency_buffer", &zbal::adaptor::deep_ep::Buffer::clean_low_latency_buffer)
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-        .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine,
-             py::arg("x"), py::arg("expert_ids"), py::arg("weight1"), py::arg("scale1"), py::arg("weight2"),
-             py::arg("scale2"), py::arg("expert_scales"), py::arg("max_output_size"), py::arg("num_experts"),
-             py::arg("quant_mode") = 1, py::arg("swiglu_limit") = 0.0f, py::arg("scenario_mode") = 0,
-             py::arg("shared_weight1") = py::none(), py::arg("shared_scale1") = py::none(),
-             py::arg("shared_weight2") = py::none(), py::arg("shared_scale2") = py::none(),
+        .def("dispatch_ffn_combine", &zbal::adaptor::deep_ep::Buffer::dispatch_ffn_combine, py::arg("x"),
+             py::arg("expert_ids"), py::arg("weight1"), py::arg("scale1"), py::arg("weight2"), py::arg("scale2"),
+             py::arg("expert_scales"), py::arg("max_output_size"), py::arg("num_experts"), py::arg("quant_mode") = 1,
+             py::arg("swiglu_limit") = 0.0f, py::arg("scenario_mode") = 0, py::arg("shared_weight1") = py::none(),
+             py::arg("shared_scale1") = py::none(), py::arg("shared_weight2") = py::none(),
+             py::arg("shared_scale2") = py::none(),
              "Fused dispatch + FFN + combine. Passing all four shared_* tensors enables the fused shared expert "
              "(prefill int8 only).")
         .def("_register_dfc_w2_pool", &zbal::adaptor::deep_ep::Buffer::RegisterDfcW2Pool)
@@ -73,14 +73,14 @@ void pybind11_deepep_adaptor(pybind11::module_ &m)
         ;
 
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
-    m.def("get_dfc_workspace_size", &zbal::adaptor::deep_ep::GetDfcWorkspaceSize,
-          py::arg("bs"), py::arg("h"), py::arg("ffn_dim"), py::arg("num_local_experts"), py::arg("ep_rank_size"),
-          py::arg("topk"), py::arg("max_output_size") = -1, py::arg("scenario_mode") = 0, py::arg("quant_mode") = 1,
+    m.def("get_dfc_workspace_size", &zbal::adaptor::deep_ep::GetDfcWorkspaceSize, py::arg("bs"), py::arg("h"),
+          py::arg("ffn_dim"), py::arg("num_local_experts"), py::arg("ep_rank_size"), py::arg("topk"),
+          py::arg("max_output_size") = -1, py::arg("scenario_mode") = 0, py::arg("quant_mode") = 1,
           py::arg("w2_offload") = 0,
           "Workspace bytes a dispatch_ffn_combine launch on this shape needs, rounded up to 2 MiB.\n"
-          "With balance enabled max_output_size is the group row bound (tokens * topk * ep_rank_size):\n"
-          "the rows become 1.5x its per-rank mean, the ceiling the device planner keeps every rank under.\n"
-          "max_output_size < 0 means bs * topk; quant_mode selects the route whose payload widths size the buffers.\n"
+          "With balance on, max_output_size is the group row budget (< 0 = bs*topk*EP) and the rows are 1.5x its\n"
+          "per-rank mean, as the launch does; off, it is per-rank rows (< 0 = bs*topk).\n"
+          "quant_mode selects the route whose payload widths size the row and slot buffers.\n"
           "w2_offload=1 sizes the per-group GMM2 host-offload slots and sync tail.");
 #endif
 }

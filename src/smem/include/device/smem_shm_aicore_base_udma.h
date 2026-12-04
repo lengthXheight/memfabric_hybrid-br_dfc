@@ -25,6 +25,7 @@ constexpr uint32_t SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ = 100U;
 constexpr uint32_t SMEM_SHM_UDMA_MAX_RETRY_TIMES = 1000000U;
 constexpr uint32_t SMEM_SHM_UDMA_POLL_CQ_THRESHOLD = 10U;
 constexpr uint32_t SMEM_SHM_UDMA_EID_RAW_SIZE = 16U;
+constexpr uint32_t SMEM_SHM_UDMA_INFO_MAGIC = 0x55444D42U;
 
 // WQE/CQE lines must be flushed to HBM before the doorbell is rung; the other device headers leave this helper to
 // their includers, so the UDMA path carries its own copy (same shape as zbal's device data-op header).
@@ -38,7 +39,7 @@ SMEM_SHM_INLINE_AICORE void dcci_cachelines(__gm__ uint8_t *addr, uint64_t lengt
                                             SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE * SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE);
     AscendC::GlobalTensor<uint8_t> global;
     global.SetGlobalBuffer(start);
-    for (uint64_t i = 0; i <= static_cast<uint64_t>(end - start); i += SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE) {
+    for (uint64_t i = 0; i < static_cast<uint64_t>(end - start); i += SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE) {
         __asm__ __volatile__("");
         AscendC::DataCacheCleanAndInvalid<uint8_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                           AscendC::DcciDst::CACHELINE_OUT>(global[i]);
@@ -75,9 +76,11 @@ struct SmemShmUdmaUbmemInfo {
     uint32_t tpn;                // tp_id: transport layer type
     uint32_t tid;                // rmt_jetty_or_seg_id
     uint32_t rmtTokenValue;      // rmt_token_value
-    uint32_t len;
+    uint64_t len;
     uint64_t addr;               // remote address
     uint64_t eidAddr;            // pointer to remote EID (16 bytes)
+    uint32_t pathWeight;
+    uint32_t peerPathCount;
 };
 
 // Work Queue context
@@ -105,22 +108,34 @@ struct SmemShmUdmaCqCtx {
     uint32_t tail;      // completion queue tail (Consumer Index)
     SmemShmUdmaDbMode dbMode;
     uint64_t dbAddr;    // doorbell address
+    uint32_t ownerSlot;
+    uint32_t sharedByPeerPaths;
+    uint32_t reserved[2];
 };
 
-// Queue/memory-region base-address table (direct path: slot == pe)
+// Queue and memory tables indexed by [peer][path][lane].
 struct SmemShmUdmaQpTable {
-    uint64_t sqPtr;  // send queue context array,        [rankCount][qpNum]
-    uint64_t rqPtr;  // receive queue context array,     [rankCount][qpNum]
-    uint64_t scqPtr; // send completion queue ctx array, [rankCount][qpNum]
-    uint64_t rcqPtr; // recv completion queue ctx array, [rankCount][qpNum]
-    uint64_t memPtr; // memory region info array,        [rankCount]
+    uint64_t sqPtr;
+    uint64_t rqPtr;
+    uint64_t scqPtr;
+    uint64_t rcqPtr;
+    uint64_t memPtr;
 };
 
 // Top-level UDMA info (placed at qpInfoAddress in device meta)
 struct SmemShmAivUdmaInfo {
-    uint32_t qpNum; // number of QP per connection
-    SmemShmUdmaQpTable table; // direct path table (slot == pe)
+    uint32_t qpNum; // lanes per path
+    uint32_t pathCapacity;
+    SmemShmUdmaQpTable table;
+    uint32_t activeLanes;
+    uint32_t magic;
+    uint64_t laneLocks;
 };
+
+static_assert(sizeof(SmemShmUdmaWqCtx) == SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE &&
+              sizeof(SmemShmUdmaCqCtx) == SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE &&
+              sizeof(SmemShmAivUdmaInfo) == SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE, "UDMA queue record layout mismatch");
+static_assert(sizeof(SmemShmUdmaUbmemInfo) == 48U, "UDMA memory record layout mismatch");
 
 // SQE context (Send Queue Element) - JFC format
 struct SmemShmUdmaSqeCtx {
@@ -208,16 +223,43 @@ struct SmemShmUdmaJfcCqeCtx {
 // Fetch the UDMA info pointer from device meta for the given shmemId.
 SMEM_SHM_INLINE_AICORE __gm__ SmemShmAivUdmaInfo *smem_shm_udma_qp_info_fetch(uint32_t shmemId)
 {
-    return (__gm__ SmemShmAivUdmaInfo *)(smem_shm_get_qp_info_address(shmemId));
+    auto *info = reinterpret_cast<__gm__ SmemShmAivUdmaInfo *>(smem_shm_get_qp_info_address(shmemId));
+    return info != nullptr && info->magic == SMEM_SHM_UDMA_INFO_MAGIC ? info : nullptr;
 }
 
-// Get the WQ context entry for a given (pe, qpIdx) slot.
-SMEM_SHM_INLINE_AICORE __gm__ SmemShmUdmaWqCtx *smem_shm_udma_get_qp_ctx(
-    __gm__ SmemShmAivUdmaInfo *udmaInfo, uint32_t pe, uint32_t qpIdx)
+SMEM_SHM_INLINE_AICORE uint64_t smem_shm_udma_slot(
+    __gm__ const SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t lane, uint32_t path)
 {
-    uint32_t qpNum = udmaInfo->qpNum;
-    return (__gm__ SmemShmUdmaWqCtx *)(udmaInfo->table.sqPtr +
-                                       (pe * qpNum + qpIdx) * sizeof(SmemShmUdmaWqCtx));
+    return (static_cast<uint64_t>(pe) * info->pathCapacity + path) * info->qpNum + lane;
+}
+
+SMEM_SHM_INLINE_AICORE __gm__ SmemShmUdmaWqCtx *smem_shm_udma_get_qp_ctx(
+    __gm__ SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t lane, uint32_t path = 0)
+{
+    const uint64_t slot = smem_shm_udma_slot(info, pe, lane, path);
+    return reinterpret_cast<__gm__ SmemShmUdmaWqCtx *>(info->table.sqPtr) + slot;
+}
+
+SMEM_SHM_INLINE_AICORE __gm__ SmemShmUdmaCqCtx *smem_shm_udma_get_cq_ctx(
+    __gm__ SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t lane, uint32_t path = 0)
+{
+    const uint64_t slot = smem_shm_udma_slot(info, pe, lane, path);
+    auto *cqs = reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(info->table.scqPtr);
+    return cqs + cqs[slot].ownerSlot;
+}
+
+SMEM_SHM_INLINE_AICORE bool smem_shm_udma_has_shared_path_cq(
+    __gm__ SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t lane, uint32_t path)
+{
+    const uint64_t slot = smem_shm_udma_slot(info, pe, lane, path);
+    return reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(info->table.scqPtr)[slot].sharedByPeerPaths != 0;
+}
+
+SMEM_SHM_INLINE_AICORE __gm__ SmemShmUdmaUbmemInfo *smem_shm_udma_get_mem_info(
+    __gm__ SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t lane, uint32_t path = 0)
+{
+    const uint64_t slot = smem_shm_udma_slot(info, pe, lane, path);
+    return reinterpret_cast<__gm__ SmemShmUdmaUbmemInfo *>(info->table.memPtr) + slot;
 }
 
 // Get the SQE context pointer at the given head index.
@@ -238,61 +280,58 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send_update_info(
     qpCtxEntry->head = curHead;
 }
 
-// Poll CQ for completed WQEs up to the given index. Returns 0 on success, non-zero on error.
+// target is a per-SQ completion count. A physical CQ shared by SQs retains a separate cursor.
 SMEM_SHM_INLINE_AICORE uint32_t smem_shm_udma_poll_cq(
-    uint32_t pe, uint32_t qpIdx, uint32_t idx, __gm__ SmemShmAivUdmaInfo *udmaInfo)
+    uint32_t pe, uint32_t qpIdx, uint32_t target, __gm__ SmemShmAivUdmaInfo *info, uint32_t path = 0)
 {
-    if (idx == 0) {
-        return 0;
+    auto *sq = smem_shm_udma_get_qp_ctx(info, pe, qpIdx, path);
+    auto *cq = smem_shm_udma_get_cq_ctx(info, pe, qpIdx, path);
+    const uint32_t pending = target - sq->tail;
+    const uint32_t start = cq->tail;
+    uint32_t completed = 0;
+    uint32_t status = 0;
+    while (completed < pending) {
+        const uint32_t tail = start + completed;
+        auto *entry = reinterpret_cast<__gm__ SmemShmUdmaJfcCqeCtx *>(
+            cq->bufAddr + cq->cqeSize * (tail & (SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT - 1U)));
+        const bool owner = (tail / SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT) & 1U;
+        uint32_t retries = 0;
+        do {
+            dcci_cachelines(reinterpret_cast<__gm__ uint8_t *>(entry), sizeof(*entry));
+            if ((owner ^ entry->owner) != 0) {
+                break;
+            }
+        } while (++retries < SMEM_SHM_UDMA_MAX_RETRY_TIMES);
+        if (retries == SMEM_SHM_UDMA_MAX_RETRY_TIMES) {
+            status = 0xFFU;
+            break;
+        }
+        ++completed;
+        status = (static_cast<uint32_t>(entry->status) << 8U) | entry->substatus;
+        if (status != 0) {
+            break;
+        }
     }
-    uint32_t qpNum = udmaInfo->qpNum;
-    __gm__ SmemShmUdmaCqCtx *cqCtxEntry =
-        (__gm__ SmemShmUdmaCqCtx *)(udmaInfo->table.scqPtr + (pe * qpNum + qpIdx) * sizeof(SmemShmUdmaCqCtx));
-    auto cqBaseAddr = cqCtxEntry->bufAddr;
-    auto cqeSize = cqCtxEntry->cqeSize;
-    uint32_t curTail = cqCtxEntry->tail;
-    while (curTail != idx) {
-        __gm__ SmemShmUdmaJfcCqeCtx *cqeAddr = (__gm__ SmemShmUdmaJfcCqeCtx *)(
-            cqBaseAddr + cqeSize * (curTail & (SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT - 1)));
-        bool validOwner = (curTail / SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT) & 1;
-        uint32_t times = 0;
-        while ((validOwner ^ cqeAddr->owner) == 0 && times < SMEM_SHM_UDMA_MAX_RETRY_TIMES) {
-            dcci_cachelines((__gm__ uint8_t *)cqeAddr, sizeof(SmemShmUdmaJfcCqeCtx));
-            times++;
-        }
-        if (times >= SMEM_SHM_UDMA_MAX_RETRY_TIMES) {
-            return 0xFF;
-        }
-        uint8_t status = cqeAddr->status & 0xFF;
-        uint8_t subStatus = cqeAddr->substatus & 0xFF;
-        constexpr uint8_t STATUS_SHIFT = 8;
-        if (status != 0 || subStatus != 0) {
-            return (status << STATUS_SHIFT) | subStatus;
-        }
-        curTail++;
+    if (completed != 0) {
+        cq->tail = start + completed;
+        sq->tail += completed;
+        auto *doorbell = reinterpret_cast<__gm__ uint32_t *>(cq->dbAddr);
+        st_dev((start + completed) & 0xFFFFFFU, doorbell, 0);
     }
-    cqCtxEntry->tail = curTail;
-    // Ring CQ doorbell
-    __gm__ uint32_t *dbAddr = (__gm__ uint32_t *)cqCtxEntry->dbAddr;
-    st_dev((uint32_t)(curTail & 0xFFFFFF), dbAddr, 0);
-    // Update WQ tail
-    __gm__ SmemShmUdmaWqCtx *wqCtxEntry =
-        (__gm__ SmemShmUdmaWqCtx *)(udmaInfo->table.sqPtr + (pe * qpNum + qpIdx) * sizeof(SmemShmUdmaWqCtx));
-    wqCtxEntry->tail = curTail;
-    return 0;
+    return status;
 }
 
-// Poll CQ when SQ is near full to reclaim completions.
 SMEM_SHM_INLINE_AICORE void smem_shm_udma_poll_cq_when_sq_overflow(
-    __gm__ SmemShmUdmaWqCtx *qpCtxEntry, uint32_t wqeCnt, uint32_t pe, uint32_t qpIdx,
-    __gm__ SmemShmAivUdmaInfo *udmaInfo)
+    __gm__ SmemShmUdmaWqCtx *sq, uint32_t pe, uint32_t qpIdx, __gm__ SmemShmAivUdmaInfo *info, uint32_t path)
 {
-    if ((wqeCnt + SMEM_SHM_UDMA_POLL_CQ_THRESHOLD) % SMEM_SHM_UDMA_SQ_BASKBLK_CNT ==
-        (qpCtxEntry->tail) % SMEM_SHM_UDMA_SQ_BASKBLK_CNT) {
-        uint32_t idx = (qpCtxEntry->tail + SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ) > wqeCnt ?
-                           wqeCnt :
-                           qpCtxEntry->tail + SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ;
-        (void)smem_shm_udma_poll_cq(pe, qpIdx, idx, udmaInfo);
+    if (sq->wqeCnt - sq->tail >= SMEM_SHM_UDMA_SQ_BASKBLK_CNT - SMEM_SHM_UDMA_POLL_CQ_THRESHOLD) {
+        const auto status =
+            smem_shm_udma_poll_cq(pe, qpIdx, sq->tail + SMEM_SHM_UDMA_NUM_CQE_PER_POLL_CQ, info, path);
+        if (status != 0) {
+            AscendC::printf("[ERROR] UDMA SQ reclaim failed, peer=%u lane=%u path=%u status=%u\n",
+                            pe, qpIdx, path, status);
+            trap();
+        }
     }
 }
 
@@ -301,6 +340,7 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_fill_sqe_ctx(
     __gm__ SmemShmUdmaSqeCtx *sqeCtx, __gm__ uint8_t *remoteAddr,
     __gm__ SmemShmUdmaUbmemInfo *remoteMemInfo, uint32_t curHead)
 {
+    sqeCtx->sqeBbIdx = curHead & 0xFFFFU;
     sqeCtx->opcode = static_cast<uint32_t>(SmemShmUdmaOpcode::UDMA_OP_WRITE);
     // Last 2 bits = 00 (NO, no ordering) for higher throughput.
     sqeCtx->flag = 0b00100000;
@@ -338,17 +378,24 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_fill_sge_ctx(
 template <SmemShmUdmaOpcode OP_CODE>
 SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send(
     uint32_t shmemId, __gm__ uint8_t *remoteAddr, __gm__ uint8_t *localAddr, uint32_t pe, uint32_t qpIdx,
-    uint64_t messageLen)
+    uint64_t messageLen, uint32_t path)
 {
     __gm__ SmemShmAivUdmaInfo *udmaInfo = smem_shm_udma_qp_info_fetch(shmemId);
-    __gm__ SmemShmUdmaWqCtx *qpCtxEntry = smem_shm_udma_get_qp_ctx(udmaInfo, pe, qpIdx);
+    if (udmaInfo == nullptr || pe >= smem_shm_get_global_rank_size(shmemId) ||
+        qpIdx >= udmaInfo->activeLanes || path >= udmaInfo->pathCapacity ||
+        smem_shm_udma_get_mem_info(udmaInfo, pe, qpIdx, path)->pathWeight == 0) {
+        AscendC::printf("[ERROR] UDMA queue unavailable, shmemId=%u peer=%u lane=%u path=%u\n",
+                        shmemId, pe, qpIdx, path);
+        trap();
+        return;
+    }
+    __gm__ SmemShmUdmaWqCtx *qpCtxEntry = smem_shm_udma_get_qp_ctx(udmaInfo, pe, qpIdx, path);
     auto wqeSize = qpCtxEntry->wqeSize;
     uint32_t curHead = qpCtxEntry->head;
     uint32_t wqeCnt = qpCtxEntry->wqeCnt;
-    smem_shm_udma_poll_cq_when_sq_overflow(qpCtxEntry, wqeCnt, pe, qpIdx, udmaInfo);
+    smem_shm_udma_poll_cq_when_sq_overflow(qpCtxEntry, pe, qpIdx, udmaInfo, path);
 
-    __gm__ SmemShmUdmaUbmemInfo *remoteMemInfo =
-        (__gm__ SmemShmUdmaUbmemInfo *)(udmaInfo->table.memPtr + sizeof(SmemShmUdmaUbmemInfo) * pe);
+    auto *remoteMemInfo = smem_shm_udma_get_mem_info(udmaInfo, pe, qpIdx, path);
 
     __gm__ SmemShmUdmaSqeCtx *sqeCtx = smem_shm_udma_get_sqe_ctx(qpCtxEntry, curHead, wqeSize);
     smem_shm_udma_fill_sqe_ctx(sqeCtx, remoteAddr, remoteMemInfo, curHead);
@@ -363,6 +410,9 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send(
 
     // WQE & SGE cache flush (1 BB for WRITE/READ)
     dcci_cachelines((__gm__ uint8_t *)sqeCtx, wqeSize);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+#endif
     curHead += 1; // UDMA_OP_WRITE/READ uses 1 BB
     smem_shm_udma_post_send_update_info(curHead, qpCtxEntry);
     qpCtxEntry->wqeCnt = wqeCnt + 1;
@@ -371,32 +421,48 @@ SMEM_SHM_INLINE_AICORE void smem_shm_udma_post_send(
 // Asynchronous UDMA Write (direct path).
 template <typename T>
 SMEM_SHM_INLINE_AICORE void smem_shm_udma_write(
-    uint32_t shmemId, __gm__ T *destAddr, __gm__ T *srcAddr, uint32_t pe, uint32_t qpIdx, uint64_t messageLen)
+    uint32_t shmemId, __gm__ T *destAddr, __gm__ T *srcAddr, uint32_t pe, uint32_t qpIdx, uint64_t messageLen,
+    uint32_t path = 0)
 {
     smem_shm_udma_post_send<SmemShmUdmaOpcode::UDMA_OP_WRITE>(
         shmemId, reinterpret_cast<__gm__ uint8_t *>(destAddr), reinterpret_cast<__gm__ uint8_t *>(srcAddr), pe, qpIdx,
-        messageLen);
+        messageLen, path);
 }
 
 // Asynchronous UDMA Read (direct path).
 // For READ: remoteAddr = src (remote), localAddr = dst (local).
 template <typename T>
 SMEM_SHM_INLINE_AICORE void smem_shm_udma_read(
-    uint32_t shmemId, __gm__ T *destAddr, __gm__ T *srcAddr, uint32_t srcPe, uint32_t qpIdx, uint64_t messageLen)
+    uint32_t shmemId, __gm__ T *destAddr, __gm__ T *srcAddr, uint32_t srcPe, uint32_t qpIdx, uint64_t messageLen,
+    uint32_t path = 0)
 {
     smem_shm_udma_post_send<SmemShmUdmaOpcode::UDMA_OP_READ>(
         shmemId, reinterpret_cast<__gm__ uint8_t *>(srcAddr), reinterpret_cast<__gm__ uint8_t *>(destAddr), srcPe, qpIdx,
-        messageLen);
+        messageLen, path);
 }
 
-// UDMA Quiet: drain all outstanding WQEs for the given pe by polling CQ.
+// Wait for completion on a single peer lane. The caller owns this lane and its physical CQ.
+SMEM_SHM_INLINE_AICORE uint32_t smem_shm_udma_wait(
+    __gm__ SmemShmAivUdmaInfo *info, uint32_t pe, uint32_t qpIdx, uint32_t path = 0)
+{
+    const auto *sq = smem_shm_udma_get_qp_ctx(info, pe, qpIdx, path);
+    return smem_shm_udma_poll_cq(pe, qpIdx, sq->wqeCnt, info, path);
+}
+
+// Compatibility entry point for callers using QP 0.
 SMEM_SHM_INLINE_AICORE void smem_shm_udma_quiet(uint32_t shmemId, int32_t pe)
 {
-    __gm__ SmemShmAivUdmaInfo *udmaInfo = smem_shm_udma_qp_info_fetch(shmemId);
-    uint32_t actualPe = static_cast<uint32_t>(pe);
-    __gm__ SmemShmUdmaWqCtx *qpCtxEntry = smem_shm_udma_get_qp_ctx(udmaInfo, actualPe, 0);
-    uint32_t wqeCnt = qpCtxEntry->wqeCnt;
-    (void)smem_shm_udma_poll_cq(actualPe, 0, wqeCnt, udmaInfo);
+    auto *info = smem_shm_udma_qp_info_fetch(shmemId);
+    if (info == nullptr || pe < 0 || static_cast<uint32_t>(pe) >= smem_shm_get_global_rank_size(shmemId)) {
+        AscendC::printf("[ERROR] UDMA quiet has no queue, shmemId=%u peer=%d\n", shmemId, pe);
+        trap();
+        return;
+    }
+    const auto status = smem_shm_udma_wait(info, static_cast<uint32_t>(pe), 0U);
+    if (status != 0) {
+        AscendC::printf("[ERROR] UDMA quiet failed, shmemId=%u peer=%d status=%u\n", shmemId, pe, status);
+        trap();
+    }
 }
 
 #endif // __MEMFABRIC_SMEM_AI_CORE_BASE_UDMA_H__

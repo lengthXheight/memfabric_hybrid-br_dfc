@@ -74,6 +74,7 @@ typedef enum : uint32_t {
     ZBAL_DATA_OP_MTE = 0,        /* AIV + MTE (memory-semantic) */
     ZBAL_DATA_OP_AIV_SDMA = 1,   /* AIV + STARS DMA  */
     ZBAL_DATA_OP_AICPU_SDMA = 2, /* AICPU + STARS DMA */
+    ZBAL_DATA_OP_AIV_UDMA = 3,   /* AIV + UB UDMA (GM->GM queue posting, no UB staging) */
 } zbal_data_op_type_t;
 
 typedef struct {

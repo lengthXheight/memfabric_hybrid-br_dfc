@@ -17,7 +17,7 @@
 | 名称                          | 含义                        | 取值范围                                                             |
 | ----------------------------- | --------------------------- | -------------------------------------------------------------------- |
 | `ZBAL_PROF_ENABLE`            | 是否启用profiling trace采集 | `0`（关闭）/ `1`（开启），默认 `0`                                   |
-| `ZBAL_PROF_MAX_TRACING_COUNT` | 每个核最大trace记录数       | 整数，范围 `[20480, 204800)`，默认 `20480`，超出范围自动重置为默认值 |
+| `ZBAL_PROF_MAX_TRACING_COUNT` | 每个核最大trace记录数       | 整数，范围 `[20480, 500000]`，默认 `20480`；低于下限重置为默认值，超出上限按 `500000` 处理 |
 | `ZBAL_PROF_DIR`               | Profiling trace输出文件目录 | 字符串（路径），默认 `/home/`                                        |
 
 ## MoE / DeepEP
@@ -32,8 +32,8 @@
 | `MOE_ENABLE_TOPK_NEG_ONE`         | 是否启用topk=-1（丢弃token功能） | `0`（关闭）/ `1`（开启），默认 `0`                |
 | `DEEP_NORMAL_MODE_USE_INT8_QUANT` | MoE dispatch是否使用INT8量化     | `"1"` 启用，其他值不启用，默认关闭                |
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
-| `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关             | `0`（关闭）/ 非0（开启），默认 `1`；decode 恒不生效 |
-| `ZBAL_DFC_WEIGHT_UDMA`            | 均衡搬迁的外来专家权重是否走 AIV UDMA（仅 A5 生效） | `1`（默认）启用；其他值回落到 AIV MTE 拷贝；mix alloc（vmm）下恒不启用 |
+| `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关   | 整数；未设或非 0 = 开启（默认），`0` 关闭；decode 恒关；进程启动读一次。行数上界为组行预算的 1.5× 每 rank 均值 |
+| `ZBAL_DFC_BALANCE_EXPERTS`        | prefill 均衡启发式相位全组外发专家总数上限 | 整数 `1..8`，默认 `4`；`0` 按 `1`，大于 `8` 收敛到 `8`；强制迁移相位不受此限制；进程启动读一次 |
 
 ## Memory / Allocator
 

@@ -43,6 +43,7 @@ struct TraceElement {
     uint64_t ts = 0;                 /* timestamp of trace line */
     uint64_t duration = 0;           /* duration of trace line */
     std::vector<uint64_t> attrs;     /* extra attributes */
+    std::vector<const char *> arg_names;
 
     TraceElement(const char *n, const char *p, const char *t, uint64_t timestamp, uint64_t d)
         : name(n), pid(p), tid(t), ts(timestamp), duration(d)
@@ -294,7 +295,8 @@ ALWAYS_INLINE std::ostream &operator<<(std::ostream &stream, const TraceElement 
         if (element.attrs.size() > 0) {
             stream << ", \"args\":{";
             for (size_t i = 0; i < element.attrs.size(); ++i) {
-                std::string key = i == 0 ? "LineNo" : "attr_" + std::to_string(i);
+                const std::string key = i < element.arg_names.size() ? element.arg_names[i] :
+                                        (i == 0 ? "LineNo" : "attr_" + std::to_string(i));
                 stream << "\"" << key << "\":" << element.attrs[i];
                 if (i != element.attrs.size() - 1) {
                     stream << ", ";

@@ -12,8 +12,8 @@
 
 namespace Catlass::Gemm::Kernel {
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE bool
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2OffloadOn(Params const &params)
@@ -21,8 +21,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     return params.w2.On() && params.balance != 0U;
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::LaunchedAicNum()
@@ -32,8 +32,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     return get_block_num();
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WorkAivNum(Params const &params)
@@ -43,8 +43,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 
 // Compute blocks that join the combine tile schedule: the copy blocks sit at
 // the tail, so every scheduled block keeps both subblocks for combine work.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WorkBlockNum(Params const &params)
@@ -52,8 +52,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     return params.w2.WorkBlockNum(params.aivNum);
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2CopyAivNum(Params const &params)
@@ -65,8 +65,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 
 // Dedicated copy blocks sit at the TAIL of the block index and skip the
 // compute sections; both subblocks of a copy block report as copy lanes.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE bool
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2IsCopyLane(Params const &params) const
@@ -76,8 +76,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 
 // Dense compute-lane id in [0, workAivNum) used by the pull and SwiGLU
 // stripes, so the copy blocks do not create holes in the work partition.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE uint32_t
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WorkLaneIdx(Params const &params) const
@@ -85,18 +85,17 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     return W2OffloadOn(params) ? params.w2.WorkLaneIdx(params.aivNum, coreIdx) : coreIdx;
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE auto
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
-                         ScenarioPolicy_, QuantMode_>::ResolveGmm2Weights(
-    Params const &params, uint32_t groupIdx, uint32_t groups) const -> Gmm2Weights
+                         ScenarioPolicy_, QuantMode_>::ResolveGmm2Weights(Params const &params, uint32_t groupIdx,
+                                                                          uint32_t groups) const -> Gmm2Weights
 {
     const uint32_t expert = PlanExpert(params, groupIdx);
     const int32_t slot = PlanSlot(params, groupIdx);
     if (!W2OffloadOn(params)) {
-        return {PlanWeightBase(params, slot, 2), PlanWeightBase(params, slot, 3),
-                PlanSlabIdx(params, expert, slot)};
+        return {PlanWeightBase(params, slot, 2), PlanWeightBase(params, slot, 3), PlanSlabIdx(params, expert, slot)};
     }
     if (params.w2.UseSlot(groupIdx, slot, groups)) {
         return {reinterpret_cast<uint64_t>(workspaceInfo.ptrSlotW2),
@@ -106,8 +105,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
             PlanSlabIdx(params, expert, slot)};
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WaitAivReady(GM_ADDR counterAddr, uint32_t expected)
@@ -129,15 +128,15 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 }
 
 // AIC side: publish "this core finished GMM1 stage" (one 512B slot per core/stage).
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2NotifyGmm1SwigluReady(uint32_t stageIdx)
 {
     const uint64_t slotIdx = static_cast<uint64_t>(get_block_idx()) * DFC_SWIGLU_CHUNKS + stageIdx;
-    __gm__ int32_t *slot = reinterpret_cast<__gm__ int32_t *>(
-        workspaceInfo.ptrGmm1SwigluReady + slotIdx * zbal::dfc::kW2Gmm1ReadyStride);
+    __gm__ int32_t *slot =
+        reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrGmm1SwigluReady + slotIdx * zbal::dfc::kW2Gmm1ReadyStride);
     AscendC::SetFlag<AscendC::HardEvent::FIX_MTE3>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE3>(EVENT_ID0);
     AscendC::PipeBarrier<PIPE_ALL>();
@@ -146,8 +145,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 }
 
 // AIV side: wait every live AIC's stage flag before reading its C rows.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2SwigluWaitGmm1(Params const &params, uint32_t stageIdx)
@@ -161,8 +160,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WAIT);
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2NotifyArrive(Params const &params, uint32_t groupIdx)
@@ -175,16 +174,15 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     zbal::dcciCacheline(reinterpret_cast<__gm__ uint8_t *>(slot));
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2WaitArrive(Params const &params, uint32_t groupIdx)
 {
     const int32_t target = static_cast<int32_t>(groupIdx + 1);
     const uint32_t copyAivNum = W2CopyAivNum(params);
-    zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
-                               ZBAL_PROF_DFC_AIC_GMM2_WAIT);
+    zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_AIC_GMM2_WAIT);
     for (uint32_t aivIdx = 0; aivIdx < copyAivNum; ++aivIdx) {
         __gm__ int32_t *slot = reinterpret_cast<__gm__ int32_t *>(
             workspaceInfo.ptrW2Arrive + static_cast<int64_t>(aivIdx) * zbal::dfc::kW2ArriveStride);
@@ -196,19 +194,19 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
             SPIN_WAIT_CYCLES();
         }
     }
-    zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
-                              ZBAL_PROF_DFC_AIC_GMM2_WAIT);
+    zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_AIC_GMM2_WAIT);
 }
 
 // Zero a per-launch sync region from the shared 4K-word zero buffer. The
 // counters compare against exact targets, so a stale value from the
 // previous launch would release a waiter early.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2ZeroSyncRegion(GM_ADDR region, int64_t bytes,
-    AscendC::LocalTensor<int32_t> const &zeroUb) const
+                                                                        AscendC::LocalTensor<int32_t> const &zeroUb)
+    const
 {
     constexpr int64_t kZeroWords = 4096;
     const int64_t words = bytes / static_cast<int64_t>(sizeof(int32_t));
@@ -220,12 +218,13 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     }
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::ClearW2SyncRegions(Params const &params,
-    AscendC::LocalTensor<int32_t> const &zeroUb) const
+                                                                          AscendC::LocalTensor<int32_t> const &zeroUb)
+    const
 {
     const int64_t gmm1Bytes =
         static_cast<int64_t>(LaunchedAicNum()) * DFC_SWIGLU_CHUNKS * zbal::dfc::kW2Gmm1ReadyStride;
@@ -236,8 +235,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
 
 // One group's w2/scale2 slabs from the home rank's pool region into the
 // private slot `groupIdx`, striped across the copy AIV lanes.
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2CopyGroup(Params const &params, uint32_t groupIdx)
@@ -281,8 +280,8 @@ DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEp
     zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_W2LOAD);
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
 CATLASS_DEVICE void
 DispatchFFNCombineKernel<BlockMmad_, BlockScheduler_, ElementGroupList_, BlockEpilogue1_, BlockEpilogue2_, BlockMmad2_,
                          ScenarioPolicy_, QuantMode_>::W2CopyAllGroups(Params const &params)

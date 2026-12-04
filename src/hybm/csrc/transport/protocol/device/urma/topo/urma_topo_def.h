@@ -133,6 +133,16 @@ struct TopoInfo {
     std::vector<Edge> edgeList;
 };
 
+enum class AivUrmaPathType : uint32_t { LEGACY = 0, PORT = 1, PG = 2 };
+enum class AivUrmaLinkPolicy : uint32_t { ALL = 0, FM_PRIORITY = 1, CLOS_PRIORITY = 2 };
+
+struct AivUrmaTopoPath {
+    uint64_t id;
+    AivUrmaPathType type;
+    uint32_t weight;
+    std::array<uint8_t, COMM_ADDR_EID_LEN> localEid;
+};
+
 struct urmaEntity {
     dcmi_urma_eid_info eidList[MAX_EID_PER_UE];
     unsigned int eidNum;

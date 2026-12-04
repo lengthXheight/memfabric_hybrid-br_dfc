@@ -245,25 +245,27 @@ void pybind11_allocator(pybind11::module_ &m)
         pybind11::arg("device") = -1,
         "get peak heap usage in bytes since init, return zero if heap is not inited");
 
-    // One static-pool slice as a tensor: peers address pool memory by GVA, so weights must come from the pool
-    // allocator itself. use_mem_pool is not used: expandable_segments makes torch silently skip the scope.
+    // One static-pool slice handed to torch as a tensor. Peers address pool memory by its GVA, so
+    // expert weights have to come from the pool allocator itself; torch's MemPool scope
+    // (use_mem_pool) is deliberately not used because it stops routing - silently - when
+    // PYTORCH_NPU_ALLOC_CONF=expandable_segments is set. Routes through at::from_blob over
+    // zbal_pluggable_malloc, the same path as the resident dfc workspace.
     m.def(
         "static_pool_tensor",
         [](const std::vector<int64_t> &sizes, at::ScalarType dtype, int64_t nbytes, int64_t device) {
             TORCH_CHECK(device >= 0, "static_pool_tensor: device must be resolved, got ", device);
             TORCH_CHECK(nbytes > 0, "static_pool_tensor: nbytes must be positive, got ", nbytes);
-
             const int32_t dev = static_cast<int32_t>(device);
             const size_t freeBytes = static_cast<size_t>(nbytes);
             auto stream = c10_npu::getCurrentNPUStream().stream(false);
             void *ptr = zbal_pluggable_malloc(freeBytes, dev, stream);
-            TORCH_CHECK(ptr != nullptr, "static_pool_tensor: pool alloc failed, bytes=", freeBytes, ", dev=", dev);
-
+            TORCH_CHECK(ptr != nullptr, "static_pool_tensor: pool allocation failed, bytes=", freeBytes,
+                        ", device=", dev, " (pool-only mode? see static_pool_stats())");
             const aclrtStream freeStream = stream;
             auto options = at::TensorOptions().dtype(dtype).device(c10::Device(c10::DeviceType::PrivateUse1, dev));
-            return at::from_blob(ptr, sizes, [dev, freeBytes, freeStream] (void *p) {
-                    zbal_pluggable_free(p, freeBytes, dev, freeStream); 
-                }, options);
+            return at::from_blob(
+                ptr, sizes,
+                [dev, freeBytes, freeStream](void *p) { zbal_pluggable_free(p, freeBytes, dev, freeStream); }, options);
         },
         pybind11::arg("sizes"), pybind11::arg("dtype"), pybind11::arg("nbytes"), pybind11::arg("device"),
         "tensor backed by one static-pool slice (pool-only mode only)");

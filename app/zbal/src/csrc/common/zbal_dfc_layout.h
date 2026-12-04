@@ -13,6 +13,7 @@
 #ifndef ZBAL_DFC_LAYOUT_H
 #define ZBAL_DFC_LAYOUT_H
 
+#include <cstddef>
 #include <cstdint>
 
 // Workspace byte arithmetic shared by adaptor, host tiling and device walk: change PayloadBytes for a new bit width.
@@ -122,19 +123,6 @@ ZBAL_DFC_LAYOUT_FN uint64_t W1SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloa
 // SwiGLU -> GMM2 chunk progress counters: one 32B slot per chunk (device chunk count lives in const_args.hpp).
 constexpr uint32_t DFC_SWIGLU_DONE_CHUNKS = 4;
 constexpr uint64_t DFC_SWIGLU_DONE_BYTES = static_cast<uint64_t>(DFC_SWIGLU_DONE_CHUNKS) * 8 * sizeof(uint32_t);
-
-// Dispatch -> GMM1 chunk readiness: one 32B counter per (plan group, DFC_DISPATCH_CHUNK_ROWS rows). A chunk must never
-// split a GMM1 M-tile, so it stays a multiple of the 128/256-row tile used by the official GEMM.
-constexpr uint32_t DFC_DISPATCH_CHUNK_ROWS = 1024;
-constexpr uint32_t DFC_DISPATCH_CHUNK_FLAG_BYTES = 32;
-ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkCount(uint64_t maxRows)
-{
-    return (maxRows + DFC_DISPATCH_CHUNK_ROWS - 1) / DFC_DISPATCH_CHUNK_ROWS;
-}
-ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkBytes(uint64_t maxRows, uint64_t listCap)
-{
-    return DfcDispatchChunkCount(maxRows) * listCap * DFC_DISPATCH_CHUNK_FLAG_BYTES;
-}
 // GMM2 -> Combine progress: one cache-line-isolated slot per launched AIC core holding the rounds that core retired.
 // Per-core slots are what make the release safe: a shared counter has a single publisher, and no AIC-side barrier
 // orders the other cores' C2 stores behind that publish (SyncAll<true> is isAIVOnly).
@@ -148,9 +136,141 @@ constexpr uint32_t kW2Gmm1ReadyStride = 512;
 // Workspace byte stride between per-copy-AIV W2 arrival counters.
 constexpr uint32_t kW2ArriveStride = 512;
 
-// Balance plan table entry {expertId, rowBase, rows, slot}: slot -1 marks a home expert.
-constexpr uint32_t DFC_PLAN_ENTRY_WORDS = 4;
-constexpr uint32_t DFC_PLAN_ENTRY_SLOT = 3;
+// Dispatch -> GMM1 row-chunk handshake: GMM1 can start on a 1024-row chunk before the rest of the group lands.
+// A chunk must never split a GMM1 M-tile, so it stays a multiple of the 128/256-row official GEMM tile.
+constexpr uint32_t DFC_DISPATCH_CHUNK_ROWS = 1024U;
+// One 32B ready block per (plan group, row chunk), group-major; mirrors DFC_READY_FLAG_INTS in the kernel.
+constexpr uint64_t DFC_DISPATCH_CHUNK_FLAG_BYTES = 32;
+
+ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkCount(uint64_t maxOutputSize)
+{
+    return (maxOutputSize + DFC_DISPATCH_CHUNK_ROWS - 1) / DFC_DISPATCH_CHUNK_ROWS;
+}
+
+ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkBytes(uint64_t maxOutputSize, uint64_t listCap)
+{
+    return DfcDispatchChunkCount(maxOutputSize) * listCap * DFC_DISPATCH_CHUNK_FLAG_BYTES;
+}
+
+constexpr uint32_t DFC_RELAY_MAX_RANKS = 128;
+constexpr uint32_t DFC_RELAY_MAX_TASKS = 64;
+constexpr uint32_t DFC_RELAY_ROWS = 16;
+constexpr uint32_t DFC_RELAY_COLS = 256;
+constexpr uint32_t DFC_RELAY_PLAN_FLAG_BYTES = 64;
+constexpr uint32_t DFC_RELAY_UB_OFFSET = 128 * 1024;
+constexpr uint32_t DFC_RELAY_TILE_BYTES = DFC_RELAY_ROWS * DFC_RELAY_COLS * sizeof(uint16_t);
+constexpr uint32_t DFC_RELAY_SIGNAL_UB_OFFSET = 192 * 1024 - 64;
+static_assert(DFC_RELAY_UB_OFFSET + 2 * DFC_RELAY_TILE_BYTES <= DFC_RELAY_SIGNAL_UB_OFFSET);
+
+struct DfcRelayTask {
+    uint64_t srcOffset; // Bytes from the source rank's gmC2.
+    uint64_t dstOffset; // Bytes from the destination rank's combine output.
+    uint16_t group;     // GMM2 group index on the source rank.
+    uint16_t expertId;  // Global expert id, including for migrated groups.
+    uint32_t groupRow;
+    uint32_t rows;
+    uint16_t peerRank; // Helper in an outgoing task, source in an incoming task.
+    uint16_t dstRank;
+};
+static_assert(sizeof(DfcRelayTask) == 32);
+
+struct DfcRelayGroupProgress {
+    uint32_t outgoingEnd;
+    uint32_t incomingEnd;
+    uint32_t ready;
+};
+
+struct alignas(64) DfcRelayPlanHeader {
+    uint32_t outgoingCount;
+    uint32_t incomingCount;
+};
+static_assert(sizeof(DfcRelayPlanHeader) == 64);
+
+struct DfcRelayPlan {
+    DfcRelayPlanHeader header;
+    DfcRelayTask outgoing[DFC_RELAY_MAX_TASKS];
+    DfcRelayTask incoming[DFC_RELAY_MAX_TASKS];
+};
+static_assert(offsetof(DfcRelayPlan, outgoing) % 64 == 0 && offsetof(DfcRelayPlan, incoming) % 64 == 0);
+
+struct DfcRelayTransfer {
+    uint32_t rows;
+    uint32_t groupRow;
+    uint8_t source;
+    uint8_t helper;
+    uint8_t destination;
+};
+static_assert(DFC_RELAY_MAX_RANKS <= UINT8_MAX + 1U);
+static_assert(DFC_RELAY_MAX_TASKS * sizeof(DfcRelayTransfer) % 64 == 0);
+
+struct alignas(64) DfcRelayAdaptiveDraft {
+    uint32_t peakCount;
+    uint32_t transferCount;
+    DfcRelayGroupProgress progress;
+};
+static_assert(sizeof(DfcRelayAdaptiveDraft) == sizeof(DfcRelayPlanHeader));
+
+struct DfcRelayGroup {
+    uint32_t rowBase;
+    uint32_t expertId;
+};
+
+struct DfcRelayRange {
+    uint32_t begin; // First row within the expert group.
+    uint32_t rows;
+    uint32_t dstRow;
+};
+
+struct alignas(64) DfcRelaySignal {
+    uint32_t c2Lo;
+    uint32_t c2Hi;
+    uint32_t addressPadding[6];
+    uint32_t generation;
+    uint32_t completedGroups;
+};
+constexpr uint32_t DFC_RELAY_READY_SIGNAL_OFFSET = offsetof(DfcRelaySignal, generation);
+static_assert(DFC_RELAY_READY_SIGNAL_OFFSET == 32);
+
+// Each group owns cache-line-aligned storage for its adaptive candidates.
+struct DfcRelayLayout {
+    ZBAL_DFC_LAYOUT_FN explicit DfcRelayLayout(uint32_t ranks) : ranks_(ranks) {}
+
+    ZBAL_DFC_LAYOUT_FN uint64_t AdaptiveTransfers(uint32_t groupCapacity) const
+    {
+        return sizeof(DfcRelayPlan) + static_cast<uint64_t>(groupCapacity) * sizeof(DfcRelayAdaptiveDraft);
+    }
+    ZBAL_DFC_LAYOUT_FN uint32_t AdaptiveTransferStride() const
+    {
+        return ranks_ * DFC_RELAY_MAX_TASKS * sizeof(DfcRelayTransfer);
+    }
+    ZBAL_DFC_LAYOUT_FN uint64_t GroupCounts(uint32_t groupCapacity) const
+    {
+        return AdaptiveTransfers(groupCapacity) + static_cast<uint64_t>(groupCapacity) * AdaptiveTransferStride();
+    }
+    ZBAL_DFC_LAYOUT_FN uint64_t Groups(uint32_t groupCapacity) const
+    {
+        // One count per source rank, followed by the maximum group count.
+        return GroupCounts(groupCapacity) + AlignUpTo((ranks_ + 1) * sizeof(uint32_t), 64);
+    }
+    ZBAL_DFC_LAYOUT_FN uint64_t Ranges(uint32_t groupCapacity) const
+    {
+        return Groups(groupCapacity) +
+               AlignUpTo(ranks_ * static_cast<uint64_t>(groupCapacity) * sizeof(DfcRelayGroup), 64);
+    }
+    ZBAL_DFC_LAYOUT_FN uint64_t PlanningFlags(uint32_t groupCapacity) const
+    {
+        const uint64_t range_bytes = static_cast<uint64_t>(ranks_) * ranks_ * groupCapacity * sizeof(DfcRelayRange);
+        return AlignUpTo(Ranges(groupCapacity) + range_bytes, DFC_RELAY_PLAN_FLAG_BYTES);
+    }
+    ZBAL_DFC_LAYOUT_FN uint64_t Bytes(uint32_t groupCapacity) const
+    {
+        // W2 copy lanes publish one input-ready slot and one slot per group.
+        return Align512(PlanningFlags(groupCapacity) + (groupCapacity + 1) * DFC_RELAY_PLAN_FLAG_BYTES);
+    }
+
+private:
+    uint32_t ranks_;
+};
 
 ZBAL_DFC_LAYOUT_FN uint64_t W2SlabBytes(uint64_t k, uint64_t n, uint32_t bPayloadBits)
 {

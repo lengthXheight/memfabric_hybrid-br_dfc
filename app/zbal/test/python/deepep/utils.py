@@ -38,16 +38,20 @@ def register_zbal(local_rank, rank, world_size, ip, port, pool_bytes=None):
     # smem TCP store bind failure cascades into "gva space not inited").
     g_ip_port = f"tcp://{ip}:{os.getenv('ZBAL_STORE_PORT', '23350')}"
     zbal_set_logger_level(3)
+    # Bring-up knob for the AIV-UDMA transport (0 = MTE, 3 = AIV_UDMA); the default keeps today's behavior.
+    data_op_type = int(os.getenv("ZBAL_DATA_OP_TYPE", "0"))
 
     if pool_bytes is not None:
         # Pool-only mode: caller-sized symmetric pool, torch keeps its native allocator. The pool runs AIV for
         # dispatch and combine; the bootstrap adds the UDMA data path on its own for the weight prefetch.
         zbal_init_static_pool(world_size, local_rank, rank, pool_bytes,
                        comm_meta_space_size=local_meta_size,
+                       data_op_type=data_op_type,
                        ip_port=g_ip_port)
     else:
         zbal_init(world_size, local_rank, rank, device_mem_size=local_mem_size,
                   comm_meta_space_size=local_meta_size,
+                  data_op_type=data_op_type,
                   ip_port=g_ip_port)
     meta_addr = 0
 

@@ -1152,6 +1152,7 @@ int32_t zbal_dispatch_ffn_combine(const zbal_tensor_info_t *x, const zbal_tensor
 
 |参数/返回值|含义|
 |-|-|
+|maxOutputSize|开启均衡（prefill）时为全组行预算（`bs*topk*EP`），工作区预留其每 rank 均值的 1.5× 行数；关闭均衡时为每 rank 预留输出行数|
 |返回值|成功返回 0，其他为错误码|
 
 ## 环境变量

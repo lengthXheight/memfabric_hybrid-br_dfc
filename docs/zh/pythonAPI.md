@@ -754,10 +754,11 @@ Buffer.dispatch_ffn_combine(x, topk_idx, weight1, scale1, weight2, scale2, topk_
 |-|-|
 |mode|`prefill` / `decode`|
 |quant_mode|1 = int8，6 = MX fp8 / W4A8（以路由表为准）|
+|max_output_size|开启均衡（prefill 且 `ZBAL_DFC_BALANCE` 非 0）时为**全组行预算**（`bs*topk*ep_rank_size`），launch 预留其每 rank 均值的 1.5× 行数，强制迁移保证各 rank 不超该上界；关闭均衡（decode）时为每 rank 预留输出行数|
 |返回值|`(output, expert_token_nums)`|
 
 启用 W2 卸载时，先用 `prepare_host_w2` 为当前 Buffer 登记一组权重，再调用同一个
-`dispatch_ffn_combine`。支持 INT8/MX FP8 的 balanced prefill，要求启用 `ZBAL_DFC_BALANCE`。
+`dispatch_ffn_combine`。支持 INT8/MX FP8 的 balanced prefill，要求启用 `ZBAL_DFC_BALANCE`（非 0）。
 `ZBAL_OFF_W2_RATIO < 100` 时传入真实 `weight2/scale2` 并保留至异步算子结束。
 比例为 100 时可将两者都传为 `None`。
 
@@ -791,5 +792,9 @@ Buffer.get_dfc_workspace_size(bs, h, ffn_dim, num_local_experts, ep_rank_size, t
 Buffer.malloc_dfc_workspace(bytes_: int) -> None
 ```
 
-开启卸载时，在启用 `ZBAL_DFC_BALANCE` 的条件下用 `w2_offload=True` 查询工作区。
+`max_output_size` 语义与 `dispatch_ffn_combine` 一致：开启均衡时为全组行预算（默认
+`bs*topk*ep_rank_size`），查询返回按 `ceil(1.5*预算/ep_rank_size)` 行预留的工作区；关闭均衡时
+为每 rank 预留输出行数（默认 `bs*topk`）。
+
+开启卸载时，在启用 `ZBAL_DFC_BALANCE`（非 0） 的条件下用 `w2_offload=True` 查询工作区。
 benchmark 用 `--backend zbal-dfc --w2-offload` 开启，普通 DFC 使用 `--backend zbal-dfc`。

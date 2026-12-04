@@ -210,11 +210,11 @@ class Buffer:
             num_local_experts: weight1.shape[0] == num_experts // ep_rank_size.
             ep_rank_size: number of ranks in the expert-parallel group.
             topk: number of experts per token, topk_idx.shape[1].
-            max_output_size: reserved max output rows. With expert balance on (prefill) this
-                is the group-wide row bound — tokens x topk x ep_rank_size, the same value
-                on every rank — and the operator reserves 1.5x its per-rank mean so the
-                hottest rank fits without truncation. Balance off: rows per rank; None (or a
-                negative value) means bs * topk.
+            max_output_size: with balance on (prefill, ZBAL_DFC_BALANCE non-zero),
+                the group-wide row budget (bs * topk * ep_rank_size); the workspace
+                reserves ceil(1.5 * budget / ep_rank_size) rows per rank. With balance
+                off (decode), reserved max output rows per rank. None (or a negative
+                value) means bs * topk * ep_rank_size with balance on, bs * topk off.
             mode: scenario selection, "prefill" (default) or "decode" — same meaning
                 as in dispatch_ffn_combine. Balance is prefill-only, and it changes
                 both the row capacity and the prefetch slot budget.
@@ -227,9 +227,7 @@ class Buffer:
             workspace bytes, a multiple of 2 MiB.
         """
         if mode not in ("prefill", "decode"):
-            raise ValueError(
-                f"get_dfc_workspace_size: mode must be 'prefill' or 'decode', got {mode!r}"
-            )
+            raise ValueError(f"get_dfc_workspace_size: mode must be 'prefill' or 'decode', got {mode!r}")
         if max_output_size is None:
             max_output_size = -1
         return deepep_adaptor.get_dfc_workspace_size(
@@ -764,23 +762,23 @@ class Buffer:
         )
 
     def dispatch_ffn_combine(
-            self,
-            x: torch.Tensor,
-            topk_idx: torch.Tensor,
-            weight1: torch.Tensor,
-            scale1: torch.Tensor,
-            weight2: Optional[torch.Tensor],
-            scale2: Optional[torch.Tensor],
-            topk_weights: torch.Tensor,
-            max_output_size: int,
-            num_experts: int,
-            quant_mode: int = 1,
-            swiglu_limit: float = 0.0,
-            mode: str = "prefill",
-            shared_weight1: Optional[torch.Tensor] = None,
-            shared_scale1: Optional[torch.Tensor] = None,
-            shared_weight2: Optional[torch.Tensor] = None,
-            shared_scale2: Optional[torch.Tensor] = None,
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        weight1: torch.Tensor,
+        scale1: torch.Tensor,
+        weight2: Optional[torch.Tensor],
+        scale2: Optional[torch.Tensor],
+        topk_weights: torch.Tensor,
+        max_output_size: int,
+        num_experts: int,
+        quant_mode: int = 1,
+        swiglu_limit: float = 0.0,
+        mode: str = "prefill",
+        shared_weight1: Optional[torch.Tensor] = None,
+        shared_scale1: Optional[torch.Tensor] = None,
+        shared_weight2: Optional[torch.Tensor] = None,
+        shared_scale2: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Fused dispatch + GMM1 + SwiGLU + GMM2 + combine MoE operation with zbal pull-style EP.
@@ -793,10 +791,10 @@ class Buffer:
             weight2: GMM2 expert weight, same flavor as weight1. May be None with full W2 offload.
             scale2: GMM2 weight scale. May be None with full W2 offload.
             topk_weights: per-token expert weights.
-            max_output_size: reserved max output rows. With expert balance on (prefill) this
-                is the group-wide row bound — tokens x topk x ep_rank_size, identical on every
-                rank — and the plan keeps every rank under 1.5x its per-rank mean; balance off
-                it is the per-rank row count.
+            max_output_size: with balance on (prefill), the group-wide row budget
+                (bs * topk * ep_rank_size); the launch reserves 1.5x its per-rank mean
+                and forced migration keeps every rank under that ceiling. With balance
+                off (decode), reserved max number of output tokens per rank.
             num_experts: total number of MoE experts.
             quant_mode: 1 = INT8 (default), 6 = W4A8; FP8 is selected by weight dtype.
             swiglu_limit: W4A8-only SwiGLU clamp, 0 disables it.

@@ -20,14 +20,13 @@ constexpr static int32_t UB_ALIGN = 32;
 //                      adds 1 once its own MTE3 copies for that group are queued, so the AIC waits for aivNum adds
 //                      before that group's MMAD. No grid barrier and no 0x2 channel: a lane never idles waiting for
 //                      the slowest peer's slice, and the AIV is never throttled by how far GMM1 has consumed.
-//                      The AIC no longer polls this counter: every pull lane doubles as a relay (lagging by
-//                      DFC_DISPATCH_RELAY_LOOKAHEAD groups) and releases the group's bank stripe, so the wait
-//                      below sleeps on hardware.
+//                      On flag-bank paths, every pull lane waits on the counter and releases the group's bank
+//                      stripe after DFC_DISPATCH_RELAY_LOOKAHEAD groups. MX chunk pulls and W4A8 keep their waits.
 //   GMM1 -> SwiGLU   : AIC retired C1 for one epilogue half; AIV waits before activating that half. Two per launch.
 //   SwiGLU -> GMM2   : AIV retired the activated rows of one half; AIC waits before GMM2 reads them. Two per launch.
 //   GMM2 -> Combine  : AIC retired one group's C2; AIV waits before combining those rows. Per group, on one of two
-//                      channels: the w2-offload path still publishes per-AIC workspace progress slots (no 0x2 id,
-//                      no ack), while every other TU walks the bank stripes below, whose wait sleeps on the flag.
+//                      channels: MX prefill (including Combine Relay) and W2 offload publish per-AIC workspace
+//                      progress slots. Other paths wait on the bank stripes below.
 //
 // The two per-half boundaries fire a fixed two times per launch, so they take a plain id and never need an ack. The
 // GMM2 -> Combine and shared-expert quant boundaries both use the reverse ack: the consumer acks on the *_RV id every
@@ -57,7 +56,7 @@ constexpr uint16_t DFC_COMBINE_BANK_IDS[DFC_COMBINE_BANK_PAIRS][2] = {
     {14, 15}, {17, 13}, {18, 19}, {20, 21}, {22, 23},
     {24, 25}, {26, 27}, {28, 29}, {30, 31},
 };
-// dispatch (dispatch -> GMM1), shared expert on: 7 pairs over {14, 15, 19, 20..31}; 19 is the spare id.
+// dispatch (dispatch -> GMM1), shared expert on: 7 pairs over {14, 15, 20..31}.
 constexpr uint32_t DFC_DISPATCH_BANK_PAIRS_ON = 7;
 constexpr uint16_t DFC_DISPATCH_BANK_IDS_ON[DFC_DISPATCH_BANK_PAIRS_ON][2] = {
     {14, 15}, {20, 21}, {22, 23}, {24, 25}, {26, 27}, {28, 29}, {30, 31},
@@ -97,7 +96,6 @@ constexpr uint32_t DFC_SWIGLU_CHUNKS = 4;
 // runs after the w4a8 w2 slab prologue; that prologue waits on the AIC's per-group GMM2 rounds, so the AIC parked on
 // its 15th set and starved the pipeline its own ack depended on. Retiring the rounds inside the prologue loop fixed
 // it. If a TU ever grows a new AIC-dependent stage between SwiGLU and Combine, retire its rounds before that stage,
-// not after it. The w2-offload slot channel has no ack and therefore no credit to run out of, which is why it stays
-// the channel for that boundary: its producer is allowed to run far ahead.
+// not after it. The slot channel has no ack, so its producer can run far ahead in MX prefill and W2 offload.
 
 #endif

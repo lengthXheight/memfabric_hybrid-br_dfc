@@ -134,11 +134,10 @@ Result BuildPodClosLevel(int32_t npuId, uint32_t mainboardId, Level &level, cons
             addr.ports.push_back(std::to_string(die) + "/" + std::to_string(portId));
             ++portNum;
         }
+        addr.planeId = rule->planeId;
         if (portNum >= PRIMARY_PORT_THRESHOLD) {
-            addr.planeId = "plane_0";
             level.rankAddrList.insert(level.rankAddrList.begin(), std::move(addr));
         } else {
-            addr.planeId = "plane_1";
             auto secondaryPos = level.rankAddrList.begin();
             if (secondaryPos != level.rankAddrList.end()) {
                 ++secondaryPos;

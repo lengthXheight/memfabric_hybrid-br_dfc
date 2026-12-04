@@ -251,7 +251,6 @@ __aicore__ inline void MoeExpertTokenCount::ReduceCountSlots()
         DataCopyPad(slotLocal, countSlotsGm[c * this->slotStride], inParams, {false, 0, 0, 0});
         expertTokenIdxCopyInQueue.EnQue<int32_t>(slotLocal);
         LocalTensor<int32_t> slotIn = expertTokenIdxCopyInQueue.DeQue<int32_t>();
-
         // DeQue alone does not make the copied words visible to a vector read.
         SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
         Add(accLocal, accLocal, slotIn, static_cast<int32_t>(len));

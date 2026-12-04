@@ -33,10 +33,6 @@ WORLD_COMM_NAME = "zbal_world"
 
 _POOL_ALIGN_BYTES = 2 * 1024 * 1024
 
-# A static pool always presents MTE: dispatch and combine copy over AIV. The bootstrap adds the UDMA data path on
-# top when the platform offers it, so the balanced weight prefetch can move the pooled MoE weights by UDMA.
-_POOL_DATA_OP_TYPE = 0
-
 
 def _align_up_pool(bytes_: int) -> int:
     return (bytes_ + _POOL_ALIGN_BYTES - 1) // _POOL_ALIGN_BYTES * _POOL_ALIGN_BYTES
@@ -191,6 +187,7 @@ def zbal_init_static_pool(
     pool_bytes: int,
     bootstrap_type: ZBALBootstrapType = ZBALBootstrapType.BOOT_BY_MEMFABRIC,
     start_config_server: bool = False,
+    data_op_type: int = 0,
     comm_meta_space_size: int = 1024,
     comm_group_cap: int = 64,
     flags: int = 0,
@@ -217,6 +214,7 @@ def zbal_init_static_pool(
         comm_meta_space_size * 1024 * comm_group_cap + align2MiB(pool_bytes)
     :param bootstrap_type: under memory bootstrap type, memfabric support only
     :param start_config_server: whether to start config server
+    :param data_op_type: data operator type
     :param comm_meta_space_size: collective communication meta space size, unit is KB
     :param comm_group_cap: number of collective communication
     :param flags: reserve flag
@@ -236,7 +234,7 @@ def zbal_init_static_pool(
         take_over_allocator=False,
         bootstrap_type=bootstrap_type,
         start_config_server=start_config_server,
-        data_op_type=_POOL_DATA_OP_TYPE,
+        data_op_type=data_op_type,
         comm_meta_space_size=comm_meta_space_size,
         comm_group_cap=comm_group_cap,
         flags=flags,
@@ -418,7 +416,9 @@ def static_pool_tensor(shape, dtype, device=None, zero=False):
     :param zero: zero-fill the slice in place after mapping it
     '''
     if _init_mode != "pool":
-        raise RuntimeError(f"static_pool_tensor() requires pool-only mode; current: {_init_mode!r}")
+        raise RuntimeError(
+            f"static_pool_tensor() requires pool-only mode (zbal_init_static_pool); current mode: {_init_mode!r}"
+        )
     sizes = (int(shape),) if isinstance(shape, int) else tuple(int(dim) for dim in shape)
     if not sizes or any(dim <= 0 for dim in sizes):
         raise ValueError(f"static_pool_tensor: invalid shape {sizes}")
@@ -426,14 +426,14 @@ def static_pool_tensor(shape, dtype, device=None, zero=False):
     for dim in sizes:
         numel *= dim
     nbytes = numel * int(dtype.itemsize)
-
     if device is None:
-        device = torch.npu.current_device()
-    dev = device.index if isinstance(device, torch.device) else device
-    if dev is None:
-        raise ValueError(f"static_pool_tensor: device {device} has no index")
-    dev = int(dev)
-
+        dev = int(torch.npu.current_device())
+    elif isinstance(device, torch.device):
+        if device.index is None:
+            raise ValueError(f"static_pool_tensor: device {device} has no index")
+        dev = int(device.index)
+    else:
+        dev = int(device)
     tensor = _static_pool_tensor(sizes, dtype, nbytes, dev)
     # Self-check: a pool tensor is only useful when peers can address it by GVA.
     if not static_pool_contains(tensor.data_ptr()):
@@ -441,3 +441,15 @@ def static_pool_tensor(shape, dtype, device=None, zero=False):
     if zero:
         tensor.zero_()
     return tensor
+
+
+def static_pool_alloc(num_bytes: int):
+    '''
+    One-off buffer (uint8, `num_bytes` bytes) allocated from the static pool.
+
+    This is a plain pooled allocation, not the dispatch_ffn_combine workspace: that one is
+    resident per Buffer and requested via Buffer.malloc_dfc_workspace().
+    '''
+    if num_bytes <= 0:
+        raise ValueError(f"static_pool_alloc: num_bytes must be positive, got {num_bytes}")
+    return static_pool_tensor((num_bytes,), torch.uint8)

@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -207,6 +208,7 @@ Result UrmaTopoManager::ParseLevelList(const std::string &json, std::vector<Leve
 
 void UrmaTopoManager::ParseRankObj(const std::string &objJson, Rank &rank)
 {
+    rank.localId = -1;
     (void)device::ExtractIntField(objJson, "\"device_id\"", rank.deviceId);
     (void)device::ExtractIntField(objJson, "\"local_id\"", rank.localId);
     (void)ParseLevelList(objJson, rank.levelList);
@@ -311,7 +313,9 @@ Result UrmaTopoManager::ParseEdgeList(const std::string &json, std::vector<Edge>
             return vr.result;
         }
         std::string edgeJson(begin + pos, vr.offset - pos);
-        Edge edge;
+        Edge edge{};
+        edge.localA = -1;
+        edge.localB = -1;
         (void)device::ExtractStrField(edgeJson, "\"link_type\"", edge.linkType);
         (void)device::ExtractStrField(edgeJson, "\"topo_type\"", edge.topoType);
         (void)device::ExtractStrField(edgeJson, "\"topo_attr\"", edge.topoAttr);
@@ -369,6 +373,9 @@ Result UrmaTopoManager::Initialize(int32_t deviceId, uint32_t rankId)
         BM_LOG_ERROR("TopoManager: local rank not found in rootinfo, deviceId="
                      << userDeviceId_ << " phyDeviceId=" << phyDeviceId_ << " rankId=" << rankId_);
         return BM_ERROR;
+    }
+    if (rootInfo_.rankList.front().localId >= 0) {
+        localId_ = rootInfo_.rankList.front().localId;
     }
     BM_LOG_ERROR_RETURN_IT_IF_NOT_OK(
         BuildTopoInfo(), "TopoManager: BuildTopoInfo failed, deviceId=" << userDeviceId_ << " rankId=" << rankId_);
@@ -490,10 +497,11 @@ Result UrmaTopoManager::BuildPeer2PeerMap()
     }
     const auto &rank = rootInfo_.rankList[0];
     for (const auto &edge : topoInfo_.edgeList) {
-        if (edge.localA != localId_ && edge.localB != localId_) {
+        if (edge.linkType != "PEER2PEER" || (edge.localA != localId_ && edge.localB != localId_)) {
             continue;
         }
-        for (const auto &edgePort : edge.localAPorts) {
+        const auto &ports = edge.localA == localId_ ? edge.localAPorts : edge.localBPorts;
+        for (const auto &edgePort : ports) {
             std::array<uint8_t, COMM_ADDR_EID_LEN> eid{};
             bool found = false;
             for (const auto &level : rank.levelList) {
@@ -582,6 +590,121 @@ Result UrmaTopoManager::GetPeer2PeerEids(std::unordered_map<int32_t, std::array<
 {
     eidInfos = peer2PeerMap_;
     return BM_OK;
+}
+
+namespace {
+
+uint64_t AivUrmaPathId(const std::string &key)
+{
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : key) {
+        hash = (hash ^ c) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+Result AppendAivUrmaPath(const RankAddr &addr, const std::string &key, AivUrmaPathType type, uint32_t weight,
+                         std::vector<AivUrmaTopoPath> &paths)
+{
+    AivUrmaTopoPath path{AivUrmaPathId(key), type, weight, {}};
+    if (path.id == 0 || device::ParsePeer2NetEid(addr.addr, COMM_PROTOCOL_UBC_CTP, path.localEid) != BM_OK) {
+        BM_LOG_ERROR("AIV URMA invalid path EID, pathId=" << path.id << " plane=" << addr.planeId);
+        return BM_INVALID_PARAM;
+    }
+    const auto match = std::find_if(paths.begin(), paths.end(), [&path](const AivUrmaTopoPath &other) {
+        return other.id == path.id;
+    });
+    if (match == paths.end()) {
+        paths.push_back(path);
+    } else if (match->type != type || match->weight != weight || match->localEid != path.localEid) {
+        BM_LOG_ERROR("AIV URMA conflicting local paths, pathId=" << path.id << " plane=" << addr.planeId);
+        return BM_INVALID_PARAM;
+    }
+    return BM_OK;
+}
+
+Result CollectAivUrmaPortPaths(const Rank &rank, const std::vector<Edge> &edges, int32_t localId,
+                               std::vector<AivUrmaTopoPath> &paths)
+{
+    for (const auto &edge : edges) {
+        if (edge.position != "DEVICE" || edge.linkType != "PEER2PEER" ||
+            !device::ContainsValue(edge.protocols, "UB_CTP") ||
+            (edge.localA != localId && edge.localB != localId)) {
+            continue;
+        }
+        if (edge.localAPorts.size() != 1 || edge.localBPorts.size() != 1) {
+            continue;
+        }
+        const auto &a = edge.localAPorts.front();
+        const auto &b = edge.localBPorts.front();
+        const auto &localPort = edge.localA == localId ? a : b;
+        const bool asc = edge.localA < edge.localB;
+        const std::string key = "PORT:" + std::to_string(edge.netLayer) + ":" +
+            std::to_string(edge.topoInstanceId) + ":" + std::to_string(std::min(edge.localA, edge.localB)) + ":" +
+            std::to_string(std::max(edge.localA, edge.localB)) + ":" + (asc ? a : b) + ":" + (asc ? b : a);
+        for (const auto &level : rank.levelList) {
+            if (level.netLayer != edge.netLayer) {
+                continue;
+            }
+            for (const auto &addr : level.rankAddrList) {
+                if (addr.addrType == ADDR_TYPE_EID && addr.ports.size() == 1 && addr.ports.front() == localPort) {
+                    const auto ret = AppendAivUrmaPath(addr, key, AivUrmaPathType::PORT, 1, paths);
+                    if (ret != BM_OK) {
+                        return ret;
+                    }
+                }
+            }
+        }
+    }
+    return BM_OK;
+}
+
+Result CollectAivUrmaGroupPaths(const Rank &rank, const TopoInfo &topo, int32_t localId,
+                                std::vector<AivUrmaTopoPath> &paths)
+{
+    const auto groupPorts = device::CollectPeer2NetPorts(topo, localId, "UB_CTP");
+    for (const auto &level : rank.levelList) {
+        const auto ports = groupPorts.find(level.netLayer);
+        if (ports == groupPorts.end()) {
+            continue;
+        }
+        for (const auto &addr : level.rankAddrList) {
+            if (addr.addrType != ADDR_TYPE_EID || addr.planeId.empty()) {
+                continue;
+            }
+            std::set<std::string> common;
+            for (const auto &port : addr.ports) {
+                if (device::ContainsValue(ports->second, port)) {
+                    common.insert(port);
+                }
+            }
+            if (common.empty()) {
+                continue;
+            }
+            const std::string key = "PG:" + std::to_string(level.netLayer) + ":" + level.netInstanceId +
+                ":" + addr.planeId;
+            const auto ret = AppendAivUrmaPath(addr, key, AivUrmaPathType::PG,
+                                              static_cast<uint32_t>(common.size()), paths);
+            if (ret != BM_OK) {
+                return ret;
+            }
+        }
+    }
+    return BM_OK;
+}
+
+} // namespace
+
+Result UrmaTopoManager::GetAivUrmaLocalPaths(std::vector<AivUrmaTopoPath> &paths) const
+{
+    paths.clear();
+    if (rootInfo_.rankList.empty()) {
+        BM_LOG_ERROR("AIV URMA local rank missing, rank=" << rankId_ << " deviceId=" << phyDeviceId_);
+        return BM_NOT_INITIALIZED;
+    }
+    const auto &rank = rootInfo_.rankList.front();
+    const auto ret = CollectAivUrmaPortPaths(rank, topoInfo_.edgeList, localId_, paths);
+    return ret == BM_OK ? CollectAivUrmaGroupPaths(rank, topoInfo_, localId_, paths) : ret;
 }
 
 Result UrmaTopoManager::GetRootInfo(RootInfo &rootInfo)

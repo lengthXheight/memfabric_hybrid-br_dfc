@@ -134,6 +134,9 @@ ZResult MemFabricBoostrap::CreateSHMSpace() noexcept
         case ZBAL_DATA_OP_AICPU_SDMA:
             shmDataOpType = SMEMS_DATA_OP_SDMA;
             break;
+        case ZBAL_DATA_OP_AIV_UDMA:
+            shmDataOpType = SMEMS_DATA_OP_UDMA;
+            break;
         default:
             ZBAL_LOG_AND_SET_LAST_ERROR("Unsupported data operation type: " << dataOpType);
             DlMfApi::SmemUnInit();
@@ -141,7 +144,6 @@ ZResult MemFabricBoostrap::CreateSHMSpace() noexcept
             return Z_INVALID_PARAM;
     }
 
-    // The pool can provide UDMA for weights while the communicator continues to select MTE for combine.
     if (dataOpType == ZBAL_DATA_OP_MTE && options_.rankCount > 1 && EnvHelper::DfcBalanceEnabled(0) &&
         EnvHelper::DfcWeightUdmaEnabled()) {
         shmDataOpType = static_cast<smem_shm_data_op_type>(shmDataOpType | SMEMS_DATA_OP_UDMA);

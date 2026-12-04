@@ -18,79 +18,129 @@
 namespace zbal {
 namespace udma {
 
-// The original SMEM UDMA transport exposes QP 0 for each peer.
-constexpr uint32_t ZBAL_UDMA_QP_IDX = 0U;
-
-// GM -> peer GM without touching UB: the SGE points straight at the local bytes and the queue carries one WQE,
-// so the per-row staging (and its copy bandwidth) disappears. dst/src are symmetric-window GVA addresses.
-__aicore__ inline void WriteRemote(uint32_t shmemId, __gm__ uint8_t *dst, __gm__ uint8_t *src, uint32_t pe,
-                                   uint64_t bytes)
-{
-    smem_shm_udma_write<uint8_t>(shmemId, dst, src, pe, ZBAL_UDMA_QP_IDX, bytes);
-}
-
-__aicore__ inline __gm__ SmemShmAivUdmaInfo *GetSerialInfo(uint32_t shmemId)
+__aicore__ inline __gm__ SmemShmAivUdmaInfo *GetInfo(uint32_t shmemId)
 {
     auto *info = smem_shm_udma_qp_info_fetch(shmemId);
-    return info != nullptr && info->qpNum == 1U && info->table.sqPtr != 0 && info->table.scqPtr != 0 ? info : nullptr;
+    if (info == nullptr || info->pathCapacity == 0 || info->activeLanes == 0 || info->activeLanes > info->qpNum ||
+        info->table.sqPtr == 0 || info->table.scqPtr == 0 || info->table.memPtr == 0 || info->laneLocks == 0) {
+        return nullptr;
+    }
+    return info;
 }
 
-__aicore__ inline bool SerialPeerReady(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer)
+__aicore__ inline uint32_t WorkerCount(__gm__ SmemShmAivUdmaInfo *info, uint32_t cores)
+{
+    return cores < info->activeLanes ? cores : info->activeLanes;
+}
+
+__aicore__ inline uint32_t PathCount(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer)
 {
     if (peer >= smem_shm_get_global_rank_size(shmemId) || peer == smem_shm_get_global_rank(shmemId)) {
-        return false;
+        return 0;
     }
-    auto *cq = reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(info->table.scqPtr) + peer;
-    auto *sq = smem_shm_udma_get_qp_ctx(info, peer, ZBAL_UDMA_QP_IDX);
-    return cq->bufAddr != 0 && cq->dbAddr != 0 && sq->bufAddr != 0 && sq->dbAddr != 0;
+    const uint32_t count = smem_shm_udma_get_mem_info(info, peer, 0U)->peerPathCount;
+    return count <= info->pathCapacity ? count : 0U;
 }
 
-// The caller owns all QP 0 contexts and finishes each peer's batch before posting to another peer.
-__aicore__ inline void DrainSerial(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer)
+__aicore__ inline bool PeerReady(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
 {
-    auto *sq = smem_shm_udma_get_qp_ctx(info, peer, ZBAL_UDMA_QP_IDX);
-    const uint32_t posted = sq->wqeCnt;
-    if (posted == sq->tail) {
-        return;
+    return lane < info->activeLanes && PathCount(shmemId, info, peer) != 0 &&
+        smem_shm_udma_get_mem_info(info, peer, lane)->pathWeight != 0;
+}
+
+__aicore__ inline uint32_t RemotePathWeight(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane,
+                                            uint32_t path, uint64_t address, uint64_t bytes)
+{
+    const auto *mem = smem_shm_udma_get_mem_info(info, peer, lane, path);
+    if (address < mem->addr || address - mem->addr > mem->len || bytes > mem->len - (address - mem->addr)) {
+        return 0;
     }
-    auto *cqs = reinterpret_cast<__gm__ SmemShmUdmaCqCtx *>(info->table.scqPtr);
-    auto *cq = cqs + peer;
-    auto *physicalCq = cq;
-    // Peers that share a CQ ring advance the cursor in the first context for that ring.
-    for (uint32_t other = 0; other < peer; ++other) {
-        if (cqs[other].bufAddr == cq->bufAddr) {
-            physicalCq = cqs + other;
-            break;
+    return mem->pathWeight;
+}
+
+__aicore__ inline void FlushQueues(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane, uint32_t path = 0)
+{
+    auto *sq = smem_shm_udma_get_qp_ctx(info, peer, lane, path);
+    auto *cq = smem_shm_udma_get_cq_ctx(info, peer, lane, path);
+    dcci_cachelines(reinterpret_cast<__gm__ uint8_t *>(sq), sizeof(*sq));
+    dcci_cachelines(reinterpret_cast<__gm__ uint8_t *>(cq), sizeof(*cq));
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+#endif
+}
+
+// One AIV owns a lane's paths within a kernel. The lock also protects them across kernel launches.
+__aicore__ inline void AcquireLane(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
+{
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    auto *lock = reinterpret_cast<__gm__ uint32_t *>(info->laneLocks + lane * SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE);
+    constexpr uint32_t kLockPolls = 1000000U;
+    for (uint32_t poll = 0; poll < kLockPolls; ++poll) {
+        if (AscendC::AtomicCas(lock, 0U, 1U) == 0U) {
+            return;
         }
+        AscendC::Nop<500>();
     }
-    constexpr uint32_t kCqDoorbellMask = 0xFFFFFFU;
-    cq->tail = physicalCq->tail & kCqDoorbellMask;
-    const uint32_t target = cq->tail + (posted - sq->tail);
-    const uint32_t status = smem_shm_udma_poll_cq(peer, ZBAL_UDMA_QP_IDX, target, info);
+    AscendC::printf("[ERROR] UDMA lane lock timeout, peer=%u lane=%u\n", peer, lane);
+    trap();
+#else
+    (void)info;
+    (void)peer;
+    (void)lane;
+#endif
+}
+
+__aicore__ inline void ReleaseLane(__gm__ SmemShmAivUdmaInfo *info, uint32_t lane)
+{
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+    auto *lock = reinterpret_cast<__gm__ uint32_t *>(info->laneLocks + lane * SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE);
+    (void)AscendC::AtomicCas(lock, 1U, 0U);
+#else
+    (void)info;
+    (void)lane;
+#endif
+}
+
+__aicore__ inline void Acquire(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
+{
+    AcquireLane(info, peer, lane);
+    FlushQueues(info, peer, lane);
+}
+
+__aicore__ inline void Release(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
+{
+    FlushQueues(info, peer, lane);
+    ReleaseLane(info, lane);
+}
+
+__aicore__ inline void Drain(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane,
+                             uint32_t path = 0)
+{
+    const uint32_t status = smem_shm_udma_wait(info, peer, lane, path);
     if (status != 0U) {
-        AscendC::printf("[ERROR] UDMA CQ failed, shmemId=%u peer=%u status=%u\n", shmemId, peer, status);
+        AscendC::printf("[ERROR] UDMA CQ failed, shmemId=%u peer=%u lane=%u path=%u status=%u\n",
+                        shmemId, peer, lane, path, status);
         trap();
     }
-    physicalCq->tail = target;
-    sq->tail = posted;
 }
 
 template <SmemShmUdmaOpcode Op>
-__aicore__ inline void PostSerial(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer,
-                                  __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t bytes,
-                                  uint64_t chunkBytes, uint32_t &pending)
+__aicore__ inline void Post(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane,
+                            __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t bytes,
+                            uint32_t chunkBytes, uint32_t &pending)
 {
     constexpr uint32_t kBatchWqes = SMEM_SHM_UDMA_SQ_BASKBLK_CNT - SMEM_SHM_UDMA_POLL_CQ_THRESHOLD;
     static_assert(kBatchWqes < SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT, "A UDMA batch must fit in the CQ");
     for (uint64_t off = 0; off < bytes; off += chunkBytes) {
         const uint64_t slice = bytes - off < chunkBytes ? bytes - off : chunkBytes;
         if constexpr (Op == SmemShmUdmaOpcode::UDMA_OP_READ) {
-            smem_shm_udma_read<uint8_t>(shmemId, dst + off, src + off, peer, ZBAL_UDMA_QP_IDX, slice);
+            smem_shm_udma_read<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice);
         } else {
-            WriteRemote(shmemId, dst + off, src + off, peer, slice);
+            smem_shm_udma_write<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice);
         }
         if (++pending == kBatchWqes) {
-            DrainSerial(shmemId, info, peer);
+            Drain(shmemId, info, peer, lane);
             pending = 0;
         }
     }

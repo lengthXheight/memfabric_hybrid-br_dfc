@@ -21,6 +21,7 @@
 #include "catlass/detail/callback.hpp"
 
 #include "dispatch_ffn_combine_kernel/utils/common/layout3d.hpp"
+#include "zbal_dfc_layout.h"
 
 namespace Catlass::Epilogue {
 
@@ -68,6 +69,9 @@ public:
         __gm__ int32_t *planEntrySrcCnt{nullptr};
         __gm__ int32_t *planEntrySrcOff{nullptr};
         int32_t planLen{0};
+        // Optional per-destination rows for the current combine work (one expert): the caller clears it before
+        // the group and dumps it after the group (nullptr disables the record).
+        uint32_t *groupRowsByRank{nullptr};
         CATLASS_DEVICE
         Params() {};
         CATLASS_DEVICE
@@ -219,6 +223,9 @@ public:
             if (lenData <= 0) {
                 continue;
             }
+            if (params.groupRowsByRank != nullptr) {
+                params.groupRowsByRank[dstEpIdx] += lenData;
+            }
 
             uint32_t dstOffsetInExpert = 0;
             if (stTile > stRankInExpert) {
@@ -290,6 +297,9 @@ public:
         __gm__ int32_t *planEntrySrcCnt{nullptr};
         __gm__ int32_t *planEntrySrcOff{nullptr};
         int32_t planLen{0};
+        // Optional per-destination rows for the current combine work (one expert): the caller clears it before
+        // the group and dumps it after the group (nullptr disables the record).
+        uint32_t *groupRowsByRank{nullptr};
         CATLASS_DEVICE
         Params() {
         };
@@ -417,6 +427,9 @@ public:
             if (lenData <= 0) {
                 continue;
             }
+            if (params.groupRowsByRank != nullptr) {
+                params.groupRowsByRank[dstEpIdx] += lenData;
+            }
 
             uint32_t dstOffsetInExpert = 0;
             if (stTile > stRankInExpert) {
@@ -457,7 +470,9 @@ private:
     AscendC::LocalTensor<ElementD> ubDList[UB_STAGES];
     AscendC::LocalTensor<float> ubFp32List[UB_STAGES];
 
-    int32_t max_len = 8 * 32 / 4 * 128;
+    static constexpr int32_t max_len = 8 * 32 / 4 * 128;
+    static_assert(2 * max_len * (sizeof(ElementC) + sizeof(ElementD) + sizeof(float)) <=
+                  zbal::dfc::DFC_RELAY_UB_OFFSET);
     int32_t n0;
     bool is_ping = false;
 

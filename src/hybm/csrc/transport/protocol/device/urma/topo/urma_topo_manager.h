@@ -59,6 +59,7 @@ public:
     // then select the EID with the most total ports among addresses sharing a port with a matching edge.
     Result GetPeer2NetEid(CommProtocol protocol, std::array<uint8_t, COMM_ADDR_EID_LEN> &eidData);
     Result GetPeer2PeerEids(std::unordered_map<int32_t, std::array<uint8_t, COMM_ADDR_EID_LEN>> &eidInfos);
+    Result GetAivUrmaLocalPaths(std::vector<AivUrmaTopoPath> &paths) const;
     Result GetRootInfo(RootInfo &rootInfo);
     Result GetLocalId(int32_t &localId);
 

@@ -21,6 +21,7 @@
 #define ZBAL_PROFILING_DEVICE_IDX_OFF   8
 #define ZBAL_PROFILING_DEVICE_TRACE_OFF 16
 #define ZBAL_PROFILING_FRAME_SHIFT      56
+// A trace record is [63]=begin/end, [56..62]=name id, [0..55]=cycle stamp.
 #define ZBAL_PROFILING_FRAME_MASK       0x7F00000000000000ULL
 #define ZBAL_PROFILING_BE_SHIFT         63
 #define ZBAL_MAX_RANKS                  1024
@@ -85,6 +86,8 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_SWIGLU,
     ZBAL_PROF_DFC_COMBINE,
     ZBAL_PROF_DFC_COMBINE_DONE,
+    // Split of the old COMBINE_DONE span, finest granularity: grid barrier, receiver read-back probe, done-flag
+    // publish, wait for every (rank, subblock) slot, and the final unpermute.
     ZBAL_PROF_DFC_COMBINE_DONE_BARRIER,
     ZBAL_PROF_DFC_COMBINE_DONE_PROBE,
     ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH,
@@ -107,12 +110,18 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_SWIGLU_WAIT,
     ZBAL_PROF_DFC_DISPATCH_DRAIN,
     ZBAL_PROF_DFC_DISPATCH_BARRIER,
+    // Actual-work spans: the copy/compute of a stage with the waits, syncs and barriers it also contains charged to
+    // the matching *_WAIT / *_SYNC / *_DRAIN lanes instead, so each module's busy time is readable on its own.
     ZBAL_PROF_DFC_DISPATCH_WORK,
     ZBAL_PROF_DFC_SWIGLU_WORK,
     ZBAL_PROF_DFC_COMBINE_WORK,
     ZBAL_PROF_DFC_COMBINE_DRAIN,
+    // One sample per expert group on each AIC: that group's tile issue and MMAD time, with the group's readiness
+    // waits (GMM1_WAIT / GMM2_HALF_WAIT / SWIGLU chunk waits) excluded.
     ZBAL_PROF_DFC_GMM1_WORK,
     ZBAL_PROF_DFC_GMM2_WORK,
+    ZBAL_PROF_DFC_COMBINE_RELAY_PLAN,
+    ZBAL_PROF_DFC_COMBINE_RELAY_HELPER,
     ZBAL_PROF_DFC_W2LOAD,
     ZBAL_PROF_DFC_AIC_GMM2_WAIT,
 
@@ -120,7 +129,29 @@ enum zbal_profiling_name_t : uint16_t {
 };
 
 // The name id rides bits 56..62 (7 bits) and the begin/end flag owns bit 63: the table must fit before the shift.
-static_assert(static_cast<uint32_t>(ZBAL_PROF_BUTT) <= (1U << 7), "ZBAL_PROF_BUTT exceeds the 7-bit name id");
+static_assert(static_cast<uint32_t>(ZBAL_PROF_BUTT) <= (1U << 7),
+              "zbal_profiling_name_t exceeds the 7-bit frame id");
+
+// A relay helper span stores a begin word, this packed source/expert payload, then an end word.
+constexpr uint32_t ZBAL_DFC_RELAY_PROF_SOURCE_SHIFT = 16;
+
+// DFC LINE_NO payload tags shared by the device and the host trace decoder.
+enum DfcProfilingTag : uint64_t {
+    ZBAL_DFC_PROF_TAG_WEIGHT_COPY = 2,
+    ZBAL_DFC_PROF_TAG_DISPATCH_TOKEN_COUNT = 8,
+    ZBAL_DFC_PROF_TAG_GMM1_WORK = 9,
+    ZBAL_DFC_PROF_TAG_GMM2_WORK = 10,
+    // Rank-granularity token records. Tag 11 is one dispatch pull segment (src rank, tokens); tag 12 is one
+    // combine work (one expert) with its per-destination split (expert, dst rank, tokens); tags 13/14 are the
+    // stage-end totals per source/destination rank.
+    ZBAL_DFC_PROF_TAG_DISPATCH_RECV_BY_RANK = 11,
+    ZBAL_DFC_PROF_TAG_COMBINE_SEND_BY_EXPERT_RANK = 12,
+    ZBAL_DFC_PROF_TAG_DISPATCH_RECV_TOTAL = 13,
+    ZBAL_DFC_PROF_TAG_COMBINE_SEND_TOTAL = 14,
+    ZBAL_DFC_PROF_TAG_COMBINE_RELAY_HELPER = 15,
+    ZBAL_DFC_PROF_TAG_RELAY_EXPERT_TOKENS = 19,
+    ZBAL_DFC_PROF_TAG_COMBINE_EXPERT_SEND_TOTAL = 21,
+};
 
 const std::vector<std::pair<std::string, bool>> g_profName = {
     {"UNKNOWN", false},         {"LINE_NO", true},
@@ -177,6 +208,8 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_SWIGLU_WORK", false},   {"DFC_COMBINE_WORK", false},
     {"DFC_COMBINE_DRAIN", false},
     {"DFC_GMM1_WORK", false},     {"DFC_GMM2_WORK", false},
+    {"DFC_COMBINE_RELAY_PLAN", false},
+    {"DFC_COMBINE_RELAY_HELPER", false},
     {"DFC_W2LOAD", false},   {"DFC_AIC_GMM2_WAIT", false},
 };
 

@@ -21,7 +21,7 @@ namespace ZbalCam {
 
 // Prefill dispatch stage: the multi-core moe pipeline (mrgsort variant by tilingKey); counts go to the exchange window.
 struct PrefillDispatchStage {
-    template <class ElementD2, class ParamsT, class WorkspaceInfoT>
+    template<class ElementD2, class ParamsT, class WorkspaceInfoT>
     __aicore__ inline static void Run(ParamsT const &params, WorkspaceInfoT const &workspaceInfo,
                                       GM_ADDR localTokenPerExpert, uint64_t moeWsOff)
     {
@@ -29,13 +29,12 @@ struct PrefillDispatchStage {
         // Shared expert (approach B): reuse the routed int8 quant of x.
         moe_init_routing_quant<ElementD2>(
             reinterpret_cast<GM_ADDR>(params.ptrA), params.expertIdx, params.moeInitRoutingQuantScale,
-            workspaceInfo.ptrMoeExpandedX, workspaceInfo.expandedRowIdx,
-            localTokenPerExpert, params.expertTokensBeforeCapacity,
-            nullptr,  // dynamicQuantScale: MX consumes the block scale in-row
+            workspaceInfo.ptrMoeExpandedX, workspaceInfo.expandedRowIdx, localTokenPerExpert,
+            params.expertTokensBeforeCapacity,
+            nullptr, // dynamicQuantScale: MX consumes the block scale in-row
             reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint8_t *>(params.ptrWorkspace) + moeWsOff),
-            &params.moeInitRoutingQuantTilingData,
-            params.initRoutingQuantTilingKey, workspaceInfo.ptrAShared, workspaceInfo.ptrASharedScale,
-            params.sharedExpert != 0, params.profBuf, params.profTracePerCore);
+            &params.moeInitRoutingQuantTilingData, params.initRoutingQuantTilingKey, workspaceInfo.ptrAShared,
+            workspaceInfo.ptrASharedScale, params.sharedExpert != 0, params.profBuf, params.profTracePerCore);
     }
 };
 
@@ -49,7 +48,7 @@ struct PrefillPolicy {
     // WeightSource Resident: weights stay in the caller's buffers for the whole run.
     static constexpr bool kStreamedWeights = false;
 
-    // ExpertListSource: the balance planner may replace the identity list and pull layout (balance on).
+    // ExpertListSource: the balance planner may replace the identity list and pull layout (balance != 0).
     static constexpr bool kExpertBalance = true;
 
     // Every (expert group, source rank) pull segment is sliced over coreNum/EP lanes (ResolvePullSlices).
@@ -58,6 +57,6 @@ struct PrefillPolicy {
     using DispatchStage = PrefillDispatchStage;
 };
 
-}  // namespace ZbalCam
+} // namespace ZbalCam
 
-#endif  // ZBAL_DFC_POLICY_PREFILL_POLICY_H
+#endif // ZBAL_DFC_POLICY_PREFILL_POLICY_H

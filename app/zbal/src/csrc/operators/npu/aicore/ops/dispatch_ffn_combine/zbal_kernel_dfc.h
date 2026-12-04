@@ -47,16 +47,15 @@ using namespace Catlass;
 
 namespace ZbalCam {
 // QuantMode_ is explicit in every TU; ScenarioPolicy_ picks prefill/decode. The default lives only here.
-#define TemplateMMA2AClass \
-    typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, \
-    zbal_quant_mode_t QuantMode_, typename ScenarioPolicy_
+#define TemplateMMA2AClass                                                                               \
+    typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, zbal_quant_mode_t QuantMode_, \
+        typename ScenarioPolicy_
 #define TemplateMMA2ACFunc AType_, BType_, CType_, TB_, Nz_, QuantMode_, ScenarioPolicy_
 
 using namespace AscendC;
 
-__aicore__ inline void CopyGatherOutTilingDataGMToLocal(
-    const __gm__ optiling::InnerMoeGatherOutComputeTilingData *src,
-    optiling::InnerMoeGatherOutComputeTilingData *dst)
+__aicore__ inline void CopyGatherOutTilingDataGMToLocal(const __gm__ optiling::InnerMoeGatherOutComputeTilingData *src,
+                                                        optiling::InnerMoeGatherOutComputeTilingData *dst)
 {
     dst->needCoreNum = src->needCoreNum;
     dst->activateRows = src->activateRows;
@@ -73,9 +72,9 @@ __aicore__ inline void CopyGatherOutTilingDataGMToLocal(
     dst->colLoops = src->colLoops;
 }
 
-__aicore__ inline void CopyMoeInitRoutingQuantTilingDataGMToLocal(
-    const __gm__ optiling::MoeInitRoutingQuantTilingData *src,
-    optiling::MoeInitRoutingQuantTilingData *dst)
+__aicore__ inline void
+CopyMoeInitRoutingQuantTilingDataGMToLocal(const __gm__ optiling::MoeInitRoutingQuantTilingData *src,
+                                           optiling::MoeInitRoutingQuantTilingData *dst)
 {
     dst->coreNum = src->coreNum;
     dst->n = src->n;
@@ -104,16 +103,14 @@ __aicore__ inline void CopyMoeInitRoutingQuantTilingDataGMToLocal(
     CopyGatherOutTilingDataGMToLocal(&src->gatherOutComputeParamsOp, &dst->gatherOutComputeParamsOp);
 }
 
-template <typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, zbal_quant_mode_t QuantMode_,
-          typename ScenarioPolicy_ = ZbalCam::PrefillPolicy>
-class DispatchFFNCombine
-{
+template<typename AType_, typename BType_, typename CType_, bool TB_, bool Nz_, zbal_quant_mode_t QuantMode_,
+         typename ScenarioPolicy_ = ZbalCam::PrefillPolicy>
+class DispatchFFNCombine {
 public:
     __aicore__ inline DispatchFFNCombine(){};
     __aicore__ inline void Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_ADDR weight2GM, GM_ADDR expertIdGM, GM_ADDR scale1GM,
                                 GM_ADDR scale2GM, GM_ADDR probs, GM_ADDR outGM, GM_ADDR expertTokenNums,
-                                GM_ADDR workspaceGM, GM_ADDR tilingGM, GM_ADDR epMetaGM,
-                                uint32_t execFlag);
+                                GM_ADDR workspaceGM, GM_ADDR tilingGM, GM_ADDR epMetaGM, uint32_t execFlag);
     __aicore__ inline void Process();
 
 private:
@@ -130,7 +127,7 @@ private:
 
     GM_ADDR moeInitRoutingQuantScale = nullptr;
     GM_ADDR expertTokensBeforeCapacity = nullptr;
-    GM_ADDR epMetaGM_ = nullptr;  // defer dereference to AIV-only path
+    GM_ADDR epMetaGM_ = nullptr; // defer dereference to AIV-only path
 
     TBuf<AscendC::TPosition::VECCALC> uBuf_;
 
@@ -163,30 +160,31 @@ private:
     uint64_t initRoutingQuantTilingKey;
     uint32_t execFlag_;
     uint64_t moeWorkspaceOffset_ = 0;
-    uint32_t balance_ = 0;
-    uint32_t balanceSlots_ = 0;           // foreign-expert prefetch slots (balance slot budget) via tiling
+    uint32_t balance_ = 0;        // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = migration on
+    uint32_t balanceSlots_ = 0;   // foreign-expert prefetch slots, forced-migration worst case via tiling
+    uint32_t balanceExperts_ = 1; // group migrated-expert budget, from ZBAL_DFC_BALANCE_EXPERTS via tiling
     float swigluLimit_ = 0.0f;
-    __gm__ uint64_t *profBuf_ = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
-    uint64_t profTracePerCore_ = 0;       // ZBAL_PROF ring capacity per core
-    uint32_t dataOpType_ = 0;             // combine data path (zbal_data_op_type_t)
-    uint32_t smemId_ = 0;                 // smem shm id backing the AIV-UDMA queue table
+    __gm__ uint64_t *profBuf_ = nullptr; // ZBAL_PROF ring base (AIC-safe, injected via tiling)
+    uint64_t profTracePerCore_ = 0;      // ZBAL_PROF ring capacity per core
+    uint32_t dataOpType_ = 0;            // combine data path (zbal_data_op_type_t)
+    uint32_t shmemId_ = 0;               // smem shm id backing the AIV-UDMA queue table
     bool weightUdma_ = false;
+    bool combineRelayEnabled_ = false;
     // dfc w2 host offload, copied from tiling in Init.
     DfcW2OffloadPolicy w2Offload_;
-    uint32_t sharedExpert_ = 0;           // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
-    GM_ADDR sharedW1GM_ = nullptr;        // shared expert w1
-    GM_ADDR sharedS1GM_ = nullptr;        // shared expert w1 scales
-    GM_ADDR sharedW2GM_ = nullptr;        // shared expert w2
-    GM_ADDR sharedS2GM_ = nullptr;        // shared expert w2 scales
+    uint32_t sharedExpert_ = 0;    // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
+    GM_ADDR sharedW1GM_ = nullptr; // shared expert w1
+    GM_ADDR sharedS1GM_ = nullptr; // shared expert w1 scales
+    GM_ADDR sharedW2GM_ = nullptr; // shared expert w2
+    GM_ADDR sharedS2GM_ = nullptr; // shared expert w2 scales
 };
 
-template <TemplateMMA2AClass>
-__aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_ADDR weight2GM,
-                                                                    GM_ADDR expertIdGM, GM_ADDR scale1GM,
-                                                                    GM_ADDR scale2GM, GM_ADDR probs, GM_ADDR outGM,
-                                                                    GM_ADDR expertTokenNums, GM_ADDR workspaceGM,
-                                                                    GM_ADDR tilingGM, GM_ADDR epMetaGM,
-                                                                    uint32_t execFlag)
+template<TemplateMMA2AClass>
+__aicore__ inline void
+DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_ADDR weight2GM, GM_ADDR expertIdGM,
+                                             GM_ADDR scale1GM, GM_ADDR scale2GM, GM_ADDR probs, GM_ADDR outGM,
+                                             GM_ADDR expertTokenNums, GM_ADDR workspaceGM, GM_ADDR tilingGM,
+                                             GM_ADDR epMetaGM, uint32_t execFlag)
 {
     execFlag_ = execFlag;
     auto tiling = (__gm__ DispatchFFNCombineTilingData *)tilingGM;
@@ -225,18 +223,20 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     commNpuSplit = tiling->cocTiling.commNpuSplit;
     commDataSplit = tiling->cocTiling.commDataSplit;
     lenPerLoop = tiling->cocTiling.lenPerLoop;
-    CopyMoeInitRoutingQuantTilingDataGMToLocal(
-        &tiling->cocTiling.moeInitRoutingQuantTilingData, &moeInitRoutingQuantTilingData);
+    CopyMoeInitRoutingQuantTilingDataGMToLocal(&tiling->cocTiling.moeInitRoutingQuantTilingData,
+                                               &moeInitRoutingQuantTilingData);
     initRoutingQuantTilingKey = tiling->cocTiling.initRoutingQuantTilingKey;
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
     balance_ = tiling->dispatchFFNCombineInfo.balance;
     balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
+    balanceExperts_ = tiling->dispatchFFNCombineInfo.balanceExperts;
     swigluLimit_ = tiling->dispatchFFNCombineInfo.swigluLimit;
     profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
     profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
     dataOpType_ = tiling->dispatchFFNCombineInfo.dataOpType;
-    smemId_ = tiling->dispatchFFNCombineInfo.smemId;
+    shmemId_ = tiling->dispatchFFNCombineInfo.shmemId;
     weightUdma_ = tiling->dispatchFFNCombineInfo.weightUdma != 0U;
+    combineRelayEnabled_ = tiling->dispatchFFNCombineInfo.combineRelayEnabled != 0;
     // dfc w2 host offload: the tiling carries the pool bases and the copy-core split.
     w2Offload_.enabled = tiling->dispatchFFNCombineInfo.w2Offload;
     w2Offload_.ratio = tiling->dispatchFFNCombineInfo.w2OffloadRatio;
@@ -256,7 +256,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM,
     rankSize = static_cast<int32_t>(tiling->dispatchFFNCombineInfo.worldSize);
 }
 
-template <TemplateMMA2AClass>
+template<TemplateMMA2AClass>
 __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
 {
     // Define ArchTag
@@ -302,26 +302,26 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                                                 l0CStages, enableUnitFlag, enableShuffleK>;
 
     using L0TileShape = GemmShape<128, 256, 128>;
-// MX route A: AType_/BType_ flow into GMM1 BlockMmad; GMM2 consumes the SwiGLU requant rows.
+    // MX route A: AType_/BType_ flow into GMM1 BlockMmad; GMM2 consumes the SwiGLU requant rows.
 
     using BlockMmad = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape, AType, BType, CType>;
 #endif
     constexpr uint32_t ubStages = 2;
 
-    using EpilogueDispatchPolicy1 = typename std::
-        conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2SwigluQuantMx<ubStages, QuantMode_ == QUANT_MXFP4_W4A8>,
-                    Epilogue::EpilogueAtlasA2PerTokenDequantSwigluQuant<ubStages>>::type;
+    using EpilogueDispatchPolicy1 =
+        typename std::conditional<kIsAPayloadMxFp8,
+                                  Epilogue::EpilogueAtlasA2SwigluQuantMx<ubStages, QuantMode_ == QUANT_MXFP4_W4A8>,
+                                  Epilogue::EpilogueAtlasA2PerTokenDequantSwigluQuant<ubStages>>::type;
 
 // MX: GMM1's TileMmad uses the direct-Mmad wrapper on the L0 mx types (catlass cannot type the CANN fp8 typedefs).
 #if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
     using MxTileMmadT = Gemm::Tile::MxTileMmad<typename Gemm::Tile::MxL0Element<AType_>::type,
                                                typename Gemm::Tile::MxL0Element<BType_>::type>;
-    using TileMmadT =
-        typename std::conditional<kIsAPayloadMxFp8, MxTileMmadT,
-                                  Gemm::Tile::TileMmad<ArchTag, AType, BType, void>>::type;
+    using TileMmadT = typename std::conditional<kIsAPayloadMxFp8, MxTileMmadT,
+                                                Gemm::Tile::TileMmad<ArchTag, AType, BType, void>>::type;
     // MX: e8m0 scales share L0B, so the fp8 GEMM1 runs single-buffered L0B (2 stages overflow 64KB, device 507015).
     using DispatchPolicyMx = Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, l1Stages, l0AStages, 1, l0CStages,
-                                                                 enableUnitFlag, enableShuffleK>;
+                                                                  enableUnitFlag, enableShuffleK>;
     // MX: L1 K must stay <= 256 (K=512 leaves the l0scale merge ineffective), so the fp8 GEMM1 has its own L1 tile.
     using MxL1TileShape = GemmShape<128, 256, 256>;
     using BlockMmadMx = Gemm::Block::BlockMmad<DispatchPolicyMx, MxL1TileShape, L0TileShape, AType, BType, CType, void,
@@ -329,14 +329,13 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     using BlockMmadGmm1 = typename std::conditional<kIsAPayloadMxFp8, BlockMmadMx, BlockMmad>::type;
 
     // GMM2: int8 requant rows or the MX fp8 pair; M=64 tile with a third B stage.
-    using Gmm2DispatchPolicy =
-        Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, 3, l0AStages, l0BStages, l0CStages,
-                                             enableUnitFlag, enableShuffleK>;
+    using Gmm2DispatchPolicy = Gemm::MmadAtlasA2PreloadAsyncFixpipe<preloadStages, 3, l0AStages, l0BStages, l0CStages,
+                                                                    enableUnitFlag, enableShuffleK>;
     using Gmm2L1TileShape = GemmShape<64, 256, 512>;
     using Gmm2L0TileShape = GemmShape<64, 256, 128>;
-    using BlockMmad2Int8 = Gemm::Block::BlockMmad<Gmm2DispatchPolicy, Gmm2L1TileShape, Gmm2L0TileShape,
-                                                  Gemm::GemmType<int8_t, layout::RowMajor>,
-                                                  Gemm::GemmType<int8_t, LayoutB>, CType>;
+    using BlockMmad2Int8 =
+        Gemm::Block::BlockMmad<Gmm2DispatchPolicy, Gmm2L1TileShape, Gmm2L0TileShape,
+                               Gemm::GemmType<int8_t, layout::RowMajor>, Gemm::GemmType<int8_t, LayoutB>, CType>;
     using BlockMmad2Mx = BlockMmadMx;
     using BlockMmad2 = typename std::conditional<kIsAPayloadMxFp8, BlockMmad2Mx, BlockMmad2Int8>::type;
 #else
@@ -369,14 +368,14 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
                                                           TileElemWiseMuls, TileCopy1>;
 
     // MX: gmC2 is already dequantized fp16, so the combine epilogue only splits and pushes.
-    using EpilogueDispatchPolicy2 = typename std::
-        conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2Copy<ubStages>,
-                    Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>>::type;
+    using EpilogueDispatchPolicy2 =
+        typename std::conditional<kIsAPayloadMxFp8, Epilogue::EpilogueAtlasA2Copy<ubStages>,
+                                  Epilogue::EpilogueAtlasA2PerTokenDequantV2<ubStages>>::type;
     // The prefill MX leg pushes C2 out unchanged, so C2 carries the output encoding and a bucket copy can stay a
     // plain byte move; the int8/W4A8 legs dequantize and decode keeps its cast, so both stay on the fp16 C2.
-    using CType2 = typename std::conditional<kIsAPayloadMxFp8 && QuantMode_ != QUANT_MXFP4_W4A8 &&
-                                                 ScenarioPolicy_::kPrefill,
-                                             D2Type, CType>::type;
+    using CType2 =
+        typename std::conditional<kIsAPayloadMxFp8 && QuantMode_ != QUANT_MXFP4_W4A8 && ScenarioPolicy_::kPrefill,
+                                  D2Type, CType>::type;
     using TileCopy2 = Epilogue::Tile::TileCopy<ArchTag, CType2, ScaleType, PerTokenScaleType, D2Type>;
     using BlockEpilogue2 =
         Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy2, CType2, PerTokenScaleType, D2Type, TileCopy2>;
@@ -435,6 +434,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
     params.balance = balance_;
     params.balanceSlots = balanceSlots_;
+    params.balanceExperts = balanceExperts_;
     params.swigluLimit = swigluLimit_;
     params.w2 = w2Offload_;
     params.aivNum = static_cast<uint32_t>(aivNum);
@@ -442,8 +442,9 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.profBuf = profBuf_;
     params.profTracePerCore = profTracePerCore_;
     params.dataOpType = dataOpType_;
-    params.smemId = smemId_;
+    params.shmemId = shmemId_;
     params.weightUdma = weightUdma_;
+    params.combineRelayEnabled = combineRelayEnabled_;
     // Shared-expert fusion (approach B): int8 on A3, MX fp8 on A5; 0/nullptr disables it.
     params.sharedExpert = sharedExpert_;
     params.sharedW1 = sharedW1GM_;

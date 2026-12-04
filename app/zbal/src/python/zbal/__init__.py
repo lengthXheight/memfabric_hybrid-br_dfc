@@ -113,7 +113,7 @@ from .zbal_module import zbal_init, zbal_uninit
 from .zbal_module import switch_to_allocator, zbal_get_symm_base_addr
 from .zbal_module import mem_get_info
 from .zbal_module import (zbal_init_static_pool, get_static_pool, static_pool_stats, static_pool_peak,
-                          static_pool_tensor, static_pool_contains, create_world_comm)
+                          static_pool_alloc, static_pool_tensor, static_pool_contains, create_world_comm)
 from .zbal_module import __version__
 
 from .zbal_buffer import Buffer
@@ -131,6 +131,7 @@ __all__ = [
     "get_static_pool",
     "static_pool_stats",
     "static_pool_peak",
+    "static_pool_alloc",
     "static_pool_tensor",
     "static_pool_contains",
     "create_world_comm",

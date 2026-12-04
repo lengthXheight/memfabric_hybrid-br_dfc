@@ -41,8 +41,8 @@
 #include "zbal_kernel_trace.h"
 #include "zbal_kernel_udma_data_op.h"
 #include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
-#include "dispatch_ffn_combine_kernel/utils/common/swiglu_chunks.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/layout3d.hpp"
+#include "dispatch_ffn_combine_kernel/utils/common/swiglu_chunks.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant_tiling_struct.h"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant.cpp"
 // Scenario policies must follow the moe pipeline include (PrefillDispatchStage::Run resolves it by name lookup).
@@ -53,7 +53,6 @@
 #include "policy/dfc_w2_offload_policy.hpp"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant/fullload/moe_fullload_dynamic_int8_quant.h"
 #include "dispatch_ffn_combine_kernel/unpermute/moe_token_unpermute.h"
-
 
 using namespace AscendC;
 
@@ -67,11 +66,16 @@ using zbal::dfc::Align32;
 using zbal::dfc::Align128;
 using zbal::dfc::Align256;
 using zbal::dfc::Align512;
-using zbal::dfc::DFC_PLAN_ENTRY_SLOT;
-using zbal::dfc::DFC_PLAN_ENTRY_WORDS;
-using zbal::dfc::DFC_DISPATCH_CHUNK_ROWS;
+using zbal::dfc::DfcRelayLayout;
+using zbal::dfc::DfcRelayPlan;
+using zbal::dfc::DfcRelaySignal;
+using zbal::dfc::DfcRelayTask;
 using zbal::dfc::DFC_SWIGLU_DONE_BYTES;
 using zbal::dfc::DFC_SWIGLU_DONE_CHUNKS;
+using zbal::dfc::DFC_DISPATCH_CHUNK_ROWS;
+using zbal::dfc::DFC_DISPATCH_CHUNK_FLAG_BYTES;
+using zbal::dfc::DfcDispatchChunkCount;
+using zbal::dfc::DfcDispatchChunkBytes;
 using zbal::dfc::MxScaleSlotRow;
 using zbal::dfc::MxScaleTensorRow;
 using zbal::dfc::S1SlabBytes;
@@ -91,6 +95,11 @@ constexpr uint32_t MMAD_SAFE_M = 128;
 // One 32B flag block per dispatch-ready counter: the AIV atomic add is only proven on a whole 32B block
 // (see dispatch_combine_low_latency), and the extra words give every counter its own aligned slot.
 constexpr int32_t DFC_READY_FLAG_INTS = 8;
+static_assert(static_cast<uint64_t>(DFC_READY_FLAG_INTS) * sizeof(uint32_t) == DFC_DISPATCH_CHUNK_FLAG_BYTES,
+              "dispatch chunk ready block must match DFC_READY_FLAG_INTS");
+
+// The host sizes the SwiGLU-chunk counters from its own copy of the chunk count; keep them equal at compile time.
+static_assert(DFC_SWIGLU_CHUNKS == DFC_SWIGLU_DONE_CHUNKS, "SwiGLU chunk count must match the host tiling copy");
 
 // GMM2 -> Combine release, two channels over the same boundary:
 //   - per-AIC progress slots (below) for balanced MX prefill and the w2-offload path, where the AIC must be able to
@@ -113,13 +122,14 @@ __aicore__ inline void SPIN_WAIT_CYCLES()
 {
     constexpr int64_t SLEEP_CYCLE = 25;
     int64_t st = AscendC::GetSystemCycle();
-    while (AscendC::GetSystemCycle() - st < SLEEP_CYCLE) { ; }
+    while (AscendC::GetSystemCycle() - st < SLEEP_CYCLE) {
+        ;
+    }
 }
 
-template <class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_,
-          class BlockEpilogue2_, class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
-class DispatchFFNCombineKernel
-{
+template<class BlockMmad_, class BlockScheduler_, class ElementGroupList_, class BlockEpilogue1_, class BlockEpilogue2_,
+         class BlockMmad2_, class ScenarioPolicy_, zbal_quant_mode_t QuantMode_>
+class DispatchFFNCombineKernel {
 public:
     static constexpr bool kIsW4A8 = QuantMode_ == QUANT_MXFP4_W4A8;
     static constexpr uint32_t kBWeightBits = kIsW4A8 ? 4u : 8u;
@@ -197,24 +207,26 @@ public:
         uint32_t rankSize;
         int32_t ubMoveNum;
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
-        uint32_t balance = 0;
-        uint32_t balanceSlots = 0;  // foreign-expert prefetch slots (balance slot budget) via tiling
+        uint32_t balance = 0;            // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = expert migration on
+        uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
+        uint32_t balanceExperts = 1; // group migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS via tiling)
         float swigluLimit = 0.0f;
-        GM_ADDR epMetaGM;  // raw pointer, dereferenced only by AIV cores
-        __gm__ uint64_t *profBuf = nullptr;  // ZBAL_PROF ring base (AIC-safe, injected via tiling)
-        uint64_t profTracePerCore = 0;       // ring capacity per core
-        uint32_t dataOpType = 0;             // combine data path (zbal_data_op_type_t)
-        uint32_t smemId = 0;                 // smem shm id backing the AIV-UDMA queue table
+        GM_ADDR epMetaGM;                   // raw pointer, dereferenced only by AIV cores
+        __gm__ uint64_t *profBuf = nullptr; // ZBAL_PROF ring base (AIC-safe, injected via tiling)
+        uint64_t profTracePerCore = 0;      // ring capacity per core
+        uint32_t dataOpType = 0;            // combine data path (zbal_data_op_type_t)
+        uint32_t shmemId = 0;               // smem shm id backing the AIV-UDMA queue table
         bool weightUdma = false;
+        bool combineRelayEnabled = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
         // Shared-expert fusion (approach B): prefill and decode, int8 on A3/A5 or MX fp8 on A5; independent of
         // the balance plan.
         uint32_t sharedExpert = 0;
-        GM_ADDR sharedW1 = nullptr;  // shared expert w1
-        GM_ADDR sharedS1 = nullptr;  // shared expert w1 scales
-        GM_ADDR sharedW2 = nullptr;  // shared expert w2
-        GM_ADDR sharedS2 = nullptr;  // shared expert w2 scales
+        GM_ADDR sharedW1 = nullptr; // shared expert w1
+        GM_ADDR sharedS1 = nullptr; // shared expert w1 scales
+        GM_ADDR sharedW2 = nullptr; // shared expert w2
+        GM_ADDR sharedS2 = nullptr; // shared expert w2 scales
         //--------------
         GM_ADDR expertIdx;
         GM_ADDR moeInitRoutingQuantScale;
@@ -237,46 +249,25 @@ public:
         CATLASS_HOST_DEVICE
         Params(GemmCoord problemShape_, uint32_t EP_, uint32_t listLen_, uint32_t expertPerRank_,
                uint32_t maxOutputSize_, uint32_t rank_, uint32_t rankSize_, int64_t topK_,
-               uint64_t initRoutingQuantTilingKey_, uint32_t epilogueCoreNum_,
-               GM_ADDR ptrA_, LayoutA layoutA_, LayoutA layoutA2_, GM_ADDR ptrB1_, LayoutB layoutB1_, GM_ADDR ptrB2_,
-               LayoutB layoutB2_, GM_ADDR ptrScale1_, LayoutScale layoutScale1_, GM_ADDR ptrScale2_,
-               LayoutScale layoutScale2_, GM_ADDR ptrOutput_, LayoutD2 layoutD1_, LayoutD2 layoutD2_,
-               GM_ADDR expertIdx_, GM_ADDR moeInitRoutingQuantScale_, GM_ADDR expertTokensBeforeCapacity_,
-               GM_ADDR probs_, GM_ADDR ptrWorkspace_, GM_ADDR gmExpertTokenNums_,
-               int32_t ubMoveNum_, GM_ADDR epMetaGM_,
+               uint64_t initRoutingQuantTilingKey_, uint32_t epilogueCoreNum_, GM_ADDR ptrA_, LayoutA layoutA_,
+               LayoutA layoutA2_, GM_ADDR ptrB1_, LayoutB layoutB1_, GM_ADDR ptrB2_, LayoutB layoutB2_,
+               GM_ADDR ptrScale1_, LayoutScale layoutScale1_, GM_ADDR ptrScale2_, LayoutScale layoutScale2_,
+               GM_ADDR ptrOutput_, LayoutD2 layoutD1_, LayoutD2 layoutD2_, GM_ADDR expertIdx_,
+               GM_ADDR moeInitRoutingQuantScale_, GM_ADDR expertTokensBeforeCapacity_, GM_ADDR probs_,
+               GM_ADDR ptrWorkspace_, GM_ADDR gmExpertTokenNums_, int32_t ubMoveNum_, GM_ADDR epMetaGM_,
                optiling::MoeInitRoutingQuantTilingData moeInitRoutingQuantTilingData_)
-            : problemShape(problemShape_),
-              EP(EP_),
-              listLen(listLen_),
-              expertPerRank(expertPerRank_),
-              maxOutputSize(maxOutputSize_),
-              rank(rank_),
-              rankSize(rankSize_),
-              topK(topK_),
-              initRoutingQuantTilingKey(initRoutingQuantTilingKey_),
-              epilogueCoreNum(epilogueCoreNum_),
-              ptrA(reinterpret_cast<__gm__ ElementA *>(ptrA_)),
-              layoutA(layoutA_),
-              layoutA2(layoutA2_),
-              ptrB1(reinterpret_cast<__gm__ ElementB *>(ptrB1_)),
-              layoutB1(layoutB1_),
-              ptrB2(reinterpret_cast<__gm__ ElementB *>(ptrB2_)),
-              layoutB2(layoutB2_),
-              ptrScale1(reinterpret_cast<__gm__ ElementScale *>(ptrScale1_)),
-              layoutScale1(layoutScale1_),
-              ptrScale2(reinterpret_cast<__gm__ ElementScale *>(ptrScale2_)),
-              layoutScale2(layoutScale2_),
-              ptrOutput(reinterpret_cast<__gm__ ElementD2 *>(ptrOutput_)),
-              layoutD1(layoutD1_),
-              layoutD2(layoutD2_),
-              expertIdx(expertIdx_),
-              moeInitRoutingQuantScale(moeInitRoutingQuantScale_),
-              expertTokensBeforeCapacity(expertTokensBeforeCapacity_),
-              probs(probs_),
-              ptrWorkspace(ptrWorkspace_),
-              ptrExpertTokenNums(gmExpertTokenNums_),
-              ubMoveNum(ubMoveNum_),
-              epMetaGM(epMetaGM_),
+            : problemShape(problemShape_), EP(EP_), listLen(listLen_), expertPerRank(expertPerRank_),
+              maxOutputSize(maxOutputSize_), rank(rank_), rankSize(rankSize_), topK(topK_),
+              initRoutingQuantTilingKey(initRoutingQuantTilingKey_), epilogueCoreNum(epilogueCoreNum_),
+              ptrA(reinterpret_cast<__gm__ ElementA *>(ptrA_)), layoutA(layoutA_), layoutA2(layoutA2_),
+              ptrB1(reinterpret_cast<__gm__ ElementB *>(ptrB1_)), layoutB1(layoutB1_),
+              ptrB2(reinterpret_cast<__gm__ ElementB *>(ptrB2_)), layoutB2(layoutB2_),
+              ptrScale1(reinterpret_cast<__gm__ ElementScale *>(ptrScale1_)), layoutScale1(layoutScale1_),
+              ptrScale2(reinterpret_cast<__gm__ ElementScale *>(ptrScale2_)), layoutScale2(layoutScale2_),
+              ptrOutput(reinterpret_cast<__gm__ ElementD2 *>(ptrOutput_)), layoutD1(layoutD1_), layoutD2(layoutD2_),
+              expertIdx(expertIdx_), moeInitRoutingQuantScale(moeInitRoutingQuantScale_),
+              expertTokensBeforeCapacity(expertTokensBeforeCapacity_), probs(probs_), ptrWorkspace(ptrWorkspace_),
+              ptrExpertTokenNums(gmExpertTokenNums_), ubMoveNum(ubMoveNum_), epMetaGM(epMetaGM_),
               moeInitRoutingQuantTilingData(moeInitRoutingQuantTilingData_)
         {}
     };
@@ -294,6 +285,10 @@ public:
             coreIdx = get_block_idx() + get_subblockid() * get_block_num();
             // Use GetSubBlockNum(), not get_subblockdim(): the latter returns 1 here while the former may return 2.
             coreNum = get_block_num() * AscendC::GetSubBlockNum();
+            // Stage-total counters are plain arrays, not zero-initialized by the AIV runtime.
+            for (uint32_t peer = 0; peer < DFC_MAX_EP; ++peer) {
+                dispatchRecvTokens_[peer] = 0;
+            }
         }
 
         initBuffer(params);
@@ -303,78 +298,86 @@ public:
     ~DispatchFFNCombineKernel() {}
 
     // AIC compiles only GMM1/GMM2, AIV only DispatchAndCombine: avoids icache pollution and extra register pressure.
-    template <int32_t CORE_TYPE = g_coreType>
+    template<int32_t CORE_TYPE = g_coreType>
     CATLASS_DEVICE void operator()(Params const &params);
 
-    template <>
+    template<>
     CATLASS_DEVICE void operator()<AscendC::AIC>(Params const &params)
     {
-        ProfStart(params, ZBAL_PROF_DFC_KERNEL_ALL);
-        ProfStart(params, ZBAL_PROF_DFC_GMM1_RUN);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
         GMM1(params);
-        // Pair GMM1_RUN's start: an unclosed slice makes the viewer swallow KERNEL_ALL's end and
-        // report every launch as "Did Not Finish".
-        ProfStop(params, ZBAL_PROF_DFC_GMM1_RUN);
-        // Each 0x2 channel owns its own id now, so SyncAll<true> orders only the AIVs. The GMM1 -> GMM2 turn across
-        // AIC cores needs the barrier below only for the aliased C2-over-C window: C2 rows are hidden-wide while C rows
-        // are ffn-wide, so only when hidden > ffn does a group's C2 store reach forward into C rows another core may
-        // still be writing. All cores see the same shape, so this branch is uniform across the grid.
-        AscendC::SyncAll<true>();
-        if (params.problemShape.k() > params.problemShape.n()) {
-            Arch::CrossCoreBarrier<0x0, PIPE_FIX>();
-        }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_RUN);
+        SyncGemmWriters(params);
         // GMM2 start gate: the AIC parks here until SwiGLU retires its first half.
-        ProfStart(params, ZBAL_PROF_DFC_GMM2_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WAIT);
         if (W2OffloadOn(params)) {
             const uint32_t chunks = SwiGLUChunkCount(PlanGroupCount(params));
             WaitSwigluDone(params, chunks < 2 ? 0 : chunks / 2 - 1);
         } else {
             AscendC::CrossCoreWaitFlag<0x2>(DFC_SWIGLU_GMM2_FLAG_ID);
         }
-        ProfStop(params, ZBAL_PROF_DFC_GMM2_WAIT);
-        ProfStart(params, ZBAL_PROF_DFC_GMM2_RUN);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         GMM2(params);
-        ProfStop(params, ZBAL_PROF_DFC_GMM2_RUN);
-        ProfStop(params, ZBAL_PROF_DFC_KERNEL_ALL);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
 
-    template <>
+    template<>
     CATLASS_DEVICE void operator()<AscendC::AIV>(Params const &params)
     {
-        ProfStart(params, ZBAL_PROF_DFC_KERNEL_ALL);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
         DispatchAndCombine(params);
-        ProfStop(params, ZBAL_PROF_DFC_KERNEL_ALL);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
 
 private:
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
     // Official 3510 legs drive this instance's resource, workspace, core identity and plan/wait helpers, so befriended.
-    template <class> friend struct official::Legs;
+    template<class>
+    friend struct official::Legs;
     using OfficialLegs = official::Legs<DispatchFFNCombineKernel>;
+    // MX prefill Combine distributes GMM2 output in AIV tiles and can route those tiles through helpers.
+    static constexpr bool kUseAivGmm2Tiles =
+        ScenarioPolicy::kExpertBalance && !kIsW4A8 && Gemm::Tile::IsMxFp8Payload<ElementA>::value;
+#else
+    static constexpr bool kUseAivGmm2Tiles = false;
 #endif
+
+    CATLASS_DEVICE static void SyncGemmWriters(Params const &params)
+    {
+        // Widening C2 can reach rows in C that another AIC has yet to finish writing.
+        if (kUseAivGmm2Tiles || params.problemShape.k() > params.problemShape.n()) {
+            Arch::CrossCoreBarrier<0x0, PIPE_FIX>();
+        } else {
+            AscendC::SyncAll<true>();
+        }
+    }
 
     CATLASS_DEVICE void initBuffer(Params const &params)
     {
-        // Every bank stripe owns its reverse-ack counter, so each stripe starts at count 0 every launch. Both core
-        // types construct the arrays (the objects are per-core), but only the producer and consumer sides touch them.
-        for (uint32_t s = 0; s < DFC_COMBINE_BANK_PAIRS; ++s) {
-            uint16_t dataId = 0;
-            uint16_t ackId = 0;
-            DfcBankPair(DFC_COMBINE_BANK_IDS, s, dataId, ackId);
-            combineFlags_[s] = ReverseFlag(dataId, ackId);
-        }
-        // sharedExpert selects the dispatch pool: 7 pairs (19 kept spare) or the contiguous 9-pair window.
-        for (uint32_t s = 0; s < DispatchBankPairs(params); ++s) {
-            uint16_t dataId = 0;
-            uint16_t ackId = 0;
-            if (params.sharedExpert != 0) {
-                DfcBankPair(DFC_DISPATCH_BANK_IDS_ON, s, dataId, ackId);
-            } else {
-                DfcBankPair(DFC_DISPATCH_BANK_IDS_OFF, s, dataId, ackId);
-            }
-            dispatchFlags_[s] = ReverseFlag(dataId, ackId);
-        }
         workspaceInfo = WorkspaceInfo(params);
+        if (!UseGmm2ProgressSlots(params)) {
+            for (uint32_t stripe = 0; stripe < DFC_COMBINE_BANK_PAIRS; ++stripe) {
+                uint16_t data_id = 0;
+                uint16_t ack_id = 0;
+                DfcBankPair(DFC_COMBINE_BANK_IDS, stripe, data_id, ack_id);
+                combineFlags_[stripe] = ReverseFlag(data_id, ack_id);
+            }
+        }
+        if (UseDispatchFlagBank(params)) {
+            for (uint32_t stripe = 0; stripe < DispatchBankPairs(params); ++stripe) {
+                uint16_t data_id = 0;
+                uint16_t ack_id = 0;
+                if (params.sharedExpert != 0) {
+                    DfcBankPair(DFC_DISPATCH_BANK_IDS_ON, stripe, data_id, ack_id);
+                } else {
+                    DfcBankPair(DFC_DISPATCH_BANK_IDS_OFF, stripe, data_id, ack_id);
+                }
+                dispatchFlags_[stripe] = ReverseFlag(data_id, ack_id);
+            }
+        }
         cumsumMM.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrcumsumMM));
         gmA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(workspaceInfo.ptrA));
         gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC));
@@ -389,12 +392,10 @@ private:
         eprCumsum.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrEprCumsum));
         // Shared-expert workspace regions (always reserved).
         gmAShared.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared));
-        gmASharedScale.SetGlobalBuffer(
-            reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrASharedScale));
+        gmASharedScale.SetGlobalBuffer(reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrASharedScale));
         gmCShared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrCShared));
         gmPermutedShared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD1 *>(workspaceInfo.ptrPermutedShared));
-        gmScale2Shared.SetGlobalBuffer(
-            reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrScale2Shared));
+        gmScale2Shared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementPerTokenScale *>(workspaceInfo.ptrScale2Shared));
         gmC2Shared.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(workspaceInfo.ptrC2Shared));
         gmSharedOut.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2 *>(workspaceInfo.ptrSharedOut));
     }
@@ -411,9 +412,9 @@ private:
         }
     }
 
-    template <typename T>
-    CATLASS_DEVICE void CopyGMToGM(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<T> src,
-                                   int32_t elemNum, int32_t ubMoveNum)
+    template<typename T>
+    CATLASS_DEVICE void CopyGMToGM(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<T> src, int32_t elemNum,
+                                   int32_t ubMoveNum)
     {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -424,10 +425,10 @@ private:
         CopyGmToUb copyGmToUb;
         CopyUbToGm copyUbToGm;
         constexpr int32_t BufferNum = 2;
-        int tmpBufferSize = ubMoveNum;  // elements per chunk, sized by the caller
+        int tmpBufferSize = ubMoveNum; // elements per chunk, sized by the caller
         AscendC::LocalTensor<T> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<T>(0);
         tmpBuffer1.SetSize(tmpBufferSize);
-        int tmpBufferOffset = ubMoveNum * sizeof(T);  // second buffer sits right behind the first
+        int tmpBufferOffset = ubMoveNum * sizeof(T); // second buffer sits right behind the first
         AscendC::LocalTensor<T> tmpBuffer2 = resource.ubBuf.template GetBufferByByte<T>(tmpBufferOffset);
         tmpBuffer2.SetSize(tmpBufferSize);
 
@@ -462,7 +463,7 @@ private:
     }
 
     // Copy each token row plus trailing 4B scale together, then write them apart; self/remote ranks share this path.
-    template <typename T>
+    template<typename T>
     CATLASS_DEVICE void CopyGMToGMPerToken(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<float> dstScale,
                                            AscendC::GlobalTensor<T> src, int32_t rows, int32_t hiddenSize)
     {
@@ -471,7 +472,7 @@ private:
 
         constexpr int32_t BufferNum = 2;
         AscendC::LocalTensor<T> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<T>(0);
-        constexpr int tmpBufferOffset = 96 * 1024;  // half of UB
+        constexpr int tmpBufferOffset = 96 * 1024; // half of UB
         AscendC::LocalTensor<T> tmpBuffer2 = resource.ubBuf.template GetBufferByByte<T>(tmpBufferOffset);
         uint32_t copyInNum = hiddenSize + ALIGN_512;
         // [ReduceScatter] 2. Pre Interface Sync
@@ -502,9 +503,8 @@ private:
     }
 
     // MXFP8 variant: moe rows keep (e8m0 at Ceil(h,256)*256, stride h+512); payload dense in gmA, e8m0 in gmXScale8.
-    template <typename T>
-    CATLASS_DEVICE void CopyGMToGMPerTokenMx(AscendC::GlobalTensor<T> dst,
-                                             AscendC::GlobalTensor<int8_t> dstScale8,
+    template<typename T>
+    CATLASS_DEVICE void CopyGMToGMPerTokenMx(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<int8_t> dstScale8,
                                              AscendC::GlobalTensor<T> src, int32_t rows, int32_t hiddenSize)
     {
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -512,11 +512,11 @@ private:
 
         constexpr int32_t BufferNum = 2;
         AscendC::LocalTensor<T> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<T>(0);
-        constexpr int tmpBufferOffset = 96 * 1024;  // half of UB
+        constexpr int tmpBufferOffset = 96 * 1024; // half of UB
         AscendC::LocalTensor<T> tmpBuffer2 = resource.ubBuf.template GetBufferByByte<T>(tmpBufferOffset);
         uint32_t copyInNum = hiddenSize + ALIGN_512;
         uint32_t scaleSrcOffset = (static_cast<uint32_t>(hiddenSize) + 255U) / 256U * 256U;
-        uint32_t scaleBytes = (static_cast<uint32_t>(hiddenSize) + 31U) / 32U;  // one e8m0 per 32 elements
+        uint32_t scaleBytes = (static_cast<uint32_t>(hiddenSize) + 31U) / 32U; // one e8m0 per 32 elements
         uint32_t scaleBytesAlign = (scaleBytes + 31U) / 32U * 32U;
         int pingpongId = 0;
         for (uint32_t processIndex = 0; processIndex < static_cast<uint32_t>(rows); ++processIndex) {
@@ -594,17 +594,6 @@ private:
         return 3 * get_block_idx() + 1 + get_subblockid();
     }
 
-    // Lane boundary markers: the ring and lane arguments live here so every call site stays one line.
-    CATLASS_DEVICE void ProfStart(Params const &params, zbal_profiling_name_t lane)
-    {
-        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), lane);
-    }
-
-    CATLASS_DEVICE void ProfStop(Params const &params, zbal_profiling_name_t lane)
-    {
-        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), lane);
-    }
-
     // Dispatch -> GMM1 readiness lives in workspace: one counter per plan group. Every AIV lane bumps its group
     // counter once that lane's own MTE3 copies are queued (drain first), so a lane never idles at a grid barrier
     // waiting for the slowest peer's slice, and the AIC waits for aivNum bumps instead of a broadcast flag.
@@ -635,8 +624,8 @@ private:
         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_DISPATCH_START_FLAG_ID);
     }
 
-    // AIV: atomic-add one 32B block whose word 0 carries value. The whole block must be written because the atomic add
-    // is only proven on a 32B granularity (see dispatch_combine_low_latency).
+    // AIV: bump one 32B ready block with a single atomic add. The add rides the MTE3 queue behind this lane's
+    // copies, so the block reaching its expected value proves the data landed without a grid barrier.
     CATLASS_DEVICE void AddReadyBlock(__gm__ int32_t *addr, int32_t value)
     {
         AscendC::LocalTensor<int32_t> oneUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
@@ -663,31 +652,17 @@ private:
         AddReadyBlock(DispatchReadyAddr() + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS, 1);
     }
 
-    // (group, chunk) readiness counter. chunk = row / DFC_DISPATCH_CHUNK_ROWS inside the group.
+    // Row-chunk ready blocks: one per DFC_DISPATCH_CHUNK_ROWS rows of a plan group, laid out group-major.
     CATLASS_DEVICE __gm__ int32_t *DispatchChunkAddr(Params const &params, uint32_t group, uint32_t chunk) const
     {
-        const uint64_t chunks = zbal::dfc::DfcDispatchChunkCount(static_cast<uint64_t>(params.maxOutputSize));
+        const uint64_t chunks = DfcDispatchChunkCount(static_cast<uint64_t>(params.maxOutputSize));
         return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchChunks) +
                (static_cast<int64_t>(group) * static_cast<int64_t>(chunks) + static_cast<int64_t>(chunk)) *
                    DFC_READY_FLAG_INTS;
     }
 
-    // AIC: a GMM1 M-tile's rows are in GM; the counter sums every lane's published slice of this chunk.
-    CATLASS_DEVICE void WaitDispatchChunk(Params const &params, uint32_t group, uint32_t chunk, uint32_t rows)
-    {
-        __gm__ uint32_t *cnt = reinterpret_cast<__gm__ uint32_t *>(DispatchChunkAddr(params, group, chunk));
-        ProfStop(params, ZBAL_PROF_DFC_GMM1_WORK);
-        ProfStart(params, ZBAL_PROF_DFC_GMM1_WAIT);
-        while (ReadWorkspaceFlag(cnt) < rows) {
-            SPIN_WAIT_CYCLES();
-        }
-        ProfStop(params, ZBAL_PROF_DFC_GMM1_WAIT);
-        ProfStart(params, ZBAL_PROF_DFC_GMM1_WORK);
-    }
-
-    // Chunk-level dispatch release: only the official MXFP8 GMM1 (non-W4A8) consumes per-chunk readiness, and only for
-    // home groups, whose weights are local so no weight prefetch has to land before the first tile.
-    CATLASS_DEVICE bool UsesDispatchChunks(Params const &params, int32_t slot) const
+    // Only official MXFP8 GMM1 consumes chunk counters. Foreign slots and W4A8 keep the group handshake.
+    CATLASS_DEVICE bool UsesDispatchChunks([[maybe_unused]] Params const &params, [[maybe_unused]] int32_t slot) const
     {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value && !kIsW4A8) {
@@ -697,11 +672,21 @@ private:
         return false;
     }
 
-    // AIV: same predicate the AIC applies before it skips the group handshake. BalanceEnabled is checked before
-    // PlanSlot so the identity path, which has no plan table, never reads it.
-    CATLASS_DEVICE bool ChunkReleasedGroup(Params const &params, uint32_t group) const
+    // AIC: block until every row of the chunk has landed. Rows are added monotonically and the AIV clamps at
+    // maxOutputSize, so the counter reaches exactly the chunk's row count once all of them are in GM.
+    CATLASS_DEVICE void WaitDispatchChunk(Params const &params, uint32_t group, uint32_t chunk, uint32_t rows) const
     {
-        return BalanceEnabled(params) && UsesDispatchChunks(params, PlanSlot(params, group));
+        __gm__ uint32_t *cnt = reinterpret_cast<__gm__ uint32_t *>(DispatchChunkAddr(params, group, chunk));
+        if (ReadWorkspaceFlag(cnt) >= rows) {
+            return;
+        }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WORK);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
+        do {
+            SPIN_WAIT_CYCLES();
+        } while (ReadWorkspaceFlag(cnt) < rows);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WORK);
     }
 
     // AIV: publish one SwiGLU chunk. The MTE3 drain retires this lane's permuted copies, then the add makes the
@@ -718,7 +703,8 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::GlobalTensor<int32_t> cnt;
         cnt.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrSwigluDone) +
-                                static_cast<int64_t>(chunk) * DFC_READY_FLAG_INTS, DFC_READY_FLAG_INTS);
+                                static_cast<int64_t>(chunk) * DFC_READY_FLAG_INTS,
+                            DFC_READY_FLAG_INTS);
         AscendC::SetAtomicAdd<int32_t>();
         AscendC::DataCopy(cnt, oneUb, DFC_READY_FLAG_INTS);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
@@ -743,16 +729,20 @@ private:
         }
     }
 
-    // Dispatch bank: sharedExpert picks 7 or 9 pairs, and both the relay (producer) and Gmm1WaitGroups (consumer)
-    // resolve a stripe through these helpers so the mapping cannot drift between the two ends.
+    CATLASS_DEVICE bool UseDispatchFlagBank(Params const &params) const
+    {
+        // MX chunk pulls and W4A8 slab credits can advance before the lagged group notification.
+        return !kIsW4A8 && !UsesDispatchChunks(params, -1);
+    }
+
     CATLASS_DEVICE static uint32_t DispatchBankPairs(Params const &params)
     {
         return params.sharedExpert != 0 ? DFC_DISPATCH_BANK_PAIRS_ON : DFC_DISPATCH_BANK_PAIRS_OFF;
     }
 
-    CATLASS_DEVICE ReverseFlag &DispatchBankFlag(Params const &params, uint32_t stripe)
+    CATLASS_DEVICE ReverseFlag &DispatchBankFlag(Params const &params, uint32_t group)
     {
-        return dispatchFlags_[stripe % DispatchBankPairs(params)];
+        return dispatchFlags_[group % DispatchBankPairs(params)];
     }
 
     // Consumes dispatch flags up to targetGroup inclusive; no-op when already synced.
@@ -762,41 +752,35 @@ private:
             return;
         }
         // AIC starvation window: the wait returns only after this group's AIV pull (tokens + weight prefetch) landed.
-        ProfStart(params, ZBAL_PROF_DFC_GMM1_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
+        const bool use_bank = UseDispatchFlagBank(params);
         for (; syncGroupIdx <= targetGroup; syncGroupIdx++) {
-            // R1: hardware sleep on the bank stripe; the relay sets it only after the global counter reached aivNum.
-            Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(DispatchBankFlag(params, syncGroupIdx));
+            if (use_bank) {
+                Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_FIX>(DispatchBankFlag(params, syncGroupIdx));
+            } else {
+                WaitDispatchReady(params, syncGroupIdx);
+            }
         }
-        ProfStop(params, ZBAL_PROF_DFC_GMM1_WAIT);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WAIT);
     }
 
-    // AIV: notify the stripe of group (doneGroup - L). This lane has already added its own bump for every group up to
-    // doneGroup, so the lagging group's global count is normally satisfied and the wait below does not spin.
     CATLASS_DEVICE void RelayDispatchNotify(Params const &params, uint32_t doneGroup)
     {
-        if (doneGroup < DFC_DISPATCH_RELAY_LOOKAHEAD) {
-            return;
+        if (doneGroup >= DFC_DISPATCH_RELAY_LOOKAHEAD && UseDispatchFlagBank(params)) {
+            const uint32_t group = doneGroup - DFC_DISPATCH_RELAY_LOOKAHEAD;
+            WaitDispatchReady(params, group);
+            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
         }
-        const uint32_t group = doneGroup - DFC_DISPATCH_RELAY_LOOKAHEAD;
-        WaitDispatchReady(params, group);
-        // Chunk-released groups are woken by the (group, chunk) counters, so the AIC never waits on this stripe.
-        // Skipping the set keeps both ends at zero and the bank mapping 1:1.
-        if (ChunkReleasedGroup(params, group)) {
-            return;
-        }
-        Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
     }
 
-    // AIV: drain the lagging tail groups so every non-chunk group gets exactly one set per lane, including empty
-    // groups. Chunk-released groups are skipped here as well to stay 1:1 with the AIC's skipped waits.
     CATLASS_DEVICE void RelayDispatchDrain(Params const &params, uint32_t groups)
     {
-        const uint32_t lag = groups < DFC_DISPATCH_RELAY_LOOKAHEAD ? groups : DFC_DISPATCH_RELAY_LOOKAHEAD;
+        if (!UseDispatchFlagBank(params)) {
+            return;
+        }
+        const uint32_t lag = min(groups, DFC_DISPATCH_RELAY_LOOKAHEAD);
         for (uint32_t group = groups - lag; group < groups; ++group) {
             WaitDispatchReady(params, group);
-            if (ChunkReleasedGroup(params, group)) {
-                continue;
-            }
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(DispatchBankFlag(params, group));
         }
     }
@@ -819,18 +803,18 @@ private:
         }
     }
 
-    // AIC: drain the fixpipe behind this core's C2 stores, then publish the round count it retired in its own slot.
-    // The store rides behind the drain, so a consumer that sees the count sees this core's rows as well.
+    // The scalar progress store must wait for this core's Fixpipe writes to C2 to complete.
     CATLASS_DEVICE void PublishGmm2Retired(uint32_t retiredRounds)
     {
-        AscendC::PipeBarrier<PIPE_FIX>();
+        AscendC::PipeBarrier<PIPE_ALL>();
         ZbalStateFlagSet(Gmm2ProgressAddr(), retiredRounds);
     }
 
-    // Only the w2-offload path still publishes in the slots; every other GMM2 round walks the bank stripes.
+    // MX prefill stripes Combine tiles across AIV lanes, which can read output from any AIC.
+    // W2 copy lanes skip Combine and cannot acknowledge its per-block hardware flags.
     CATLASS_DEVICE static bool UseGmm2ProgressSlots(Params const &params)
     {
-        return W2OffloadOn(params);
+        return kUseAivGmm2Tiles || W2OffloadOn(params);
     }
 
     // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
@@ -850,16 +834,16 @@ private:
     CATLASS_DEVICE void WaitSwigluChunk(Params const &params, uint32_t needRow, const uint32_t *chunkRow,
                                         uint32_t nChunks, uint32_t &nextChunk)
     {
-        ProfStart(params, ZBAL_PROF_DFC_GMM2_HALF_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_HALF_WAIT);
         while (nextChunk < nChunks && chunkRow[nextChunk] < needRow) {
             WaitSwigluDone(params, nextChunk);
             ++nextChunk;
         }
-        ProfStop(params, ZBAL_PROF_DFC_GMM2_HALF_WAIT);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_HALF_WAIT);
     }
 
-    // Rows of group g as the GMM2 loops see them: PlanGroupM truncated at maxOutputSize.
-    CATLASS_DEVICE uint32_t Gmm2GroupRows(Params const &params, uint32_t g, int64_t done) const
+    // Rows of group g within the dispatch output capacity.
+    CATLASS_DEVICE uint32_t ClippedPlanGroupRows(Params const &params, uint32_t g, int64_t done) const
     {
         if (done >= static_cast<int64_t>(params.maxOutputSize)) {
             return 0;
@@ -883,7 +867,7 @@ private:
         int64_t rows = 0;
         int64_t done = 0;
         for (uint32_t g = 0; g < groups; ++g) {
-            const uint32_t inGroup = Gmm2GroupRows(params, g, done);
+            const uint32_t inGroup = ClippedPlanGroupRows(params, g, done);
             done += inGroup;
             rows += inGroup;
         }
@@ -893,7 +877,7 @@ private:
         int64_t acc = 0;
         done = 0;
         for (uint32_t g = 0; g + 1 < groups; ++g) {
-            const uint32_t inGroup = Gmm2GroupRows(params, g, done);
+            const uint32_t inGroup = ClippedPlanGroupRows(params, g, done);
             done += inGroup;
             acc += inGroup;
             const int64_t diff = acc * static_cast<int64_t>(total) - want;
@@ -916,7 +900,7 @@ private:
         for (uint32_t c = 1; c <= n; ++c) {
             const uint32_t bound = (c == n) ? groups : EpilogueSplitGroup(params, groups, n, c);
             for (; g < bound; ++g) {
-                done += static_cast<int64_t>(Gmm2GroupRows(params, g, done));
+                done += static_cast<int64_t>(ClippedPlanGroupRows(params, g, done));
             }
             rows[c] = static_cast<uint32_t>(done);
         }
@@ -955,9 +939,8 @@ private:
         }
     }
 
-    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, while the
-    // bank flag consumes one round per core set. syncLoopIdx is the group cursor (consumption is strictly in order),
-    // so the stripe is exactly group % pairs and stays monotone across calls.
+    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, the flag
+    // consumes one round per core set, and syncLoopIdx keeps the cursor monotone across calls.
     CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
     {
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
@@ -965,6 +948,10 @@ private:
         }
         if (UseGmm2ProgressSlots(params)) {
             WaitGmm2Retired(params, targetGroup + 1U);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            // Relay publishes from the same progress floor: it is the global count of retired GMM2 groups.
+            PublishRelayGroups(params, gmm2SlotFloor_);
+#endif
         } else {
             while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
                 const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
@@ -977,10 +964,9 @@ private:
 
     CATLASS_DEVICE void SwigluWaitGmm1(Params const &params)
     {
-        // AIV idle here until GMM1 retires the rows of the next SwiGLU chunk.
-        ProfStart(params, ZBAL_PROF_DFC_SWIGLU_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WAIT);
         AscendC::CrossCoreWaitFlag<0x2>(DFC_GMM1_SWIGLU_FLAG_ID);
-        ProfStop(params, ZBAL_PROF_DFC_SWIGLU_WAIT);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WAIT);
     }
 
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
@@ -992,8 +978,8 @@ private:
         // Decode tracks the TU element type: GetL0Element maps e4m3/e5m2 to matching mx_fp8 types; never hardcode.
         using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
-        using OffC = half;  // gmC region is fp16: the AIV epilogues decode it via the kernel-level CType
-                            // (hardcoded float16_t), NOT the TU's CType_ - bf16 bytes read as fp16 = garbage
+        using OffC = half; // gmC region is fp16: the AIV epilogues decode it via the kernel-level CType
+                           // (hardcoded float16_t), NOT the TU's CType_ - bf16 bytes read as fp16 = garbage
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
         const uint32_t nTotal = params.problemShape.n();
@@ -1004,12 +990,10 @@ private:
         const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
         auto layoutScaleA = tla::MakeLayout(
             tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-            tla::MakeShape(static_cast<uint32_t>(1), kb));
-        auto layoutScaleB = tla::MakeLayout(
-            tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
-            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
-            tla::MakeShape(kb, nTotal));
+            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})), tla::MakeShape(static_cast<uint32_t>(1), kb));
+        auto layoutScaleB = tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
+                                            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
+                                            tla::MakeShape(kb, nTotal));
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
@@ -1044,8 +1028,8 @@ private:
         // re-reads every B tile once more per M row and moves 1.5x what the 256-row tile does. Measured -1.5 ms
         // of wall clock at the real shape. W4A8 keeps its 128-row tile, which its block and prologue are built on.
         constexpr uint32_t kG1TileM = kIsW4A8 ? 128U : 256U;
+        static_assert(DFC_DISPATCH_CHUNK_ROWS % kG1TileM == 0, "GMM1 tiles must fit within dispatch chunks");
         constexpr uint32_t kG1TileN = 256U;
-        static_assert(DFC_DISPATCH_CHUNK_ROWS % kG1TileM == 0, "chunk release must not split a GMM1 M-tile");
         BlockScheduler blockScheduler1;
         uint32_t startCoreIdx1 = 0;
         const uint32_t groups1 = PlanGroupCount(params);
@@ -1061,16 +1045,16 @@ private:
                 currentM = params.maxOutputSize - preCurrentmSum;
             }
 
-            // wait current group dispatch done; chunk-released groups skip this rendezvous and wait per GMM1 tile.
             const int32_t slot1 = PlanSlot(params, groupIdx);
             const bool chunkRelease = UsesDispatchChunks(params, slot1);
             if (chunkRelease) {
+                // The per-chunk waits below cover every row this group contributes; skip the group rendezvous.
                 syncGroupIdx = groupIdx + 1;
             } else {
                 Gmm1WaitGroups(params, groupIdx, syncGroupIdx);
             }
             const bool groupPrefetched = groupIdx < b1PrefetchDepth;
-            ProfStart(params, ZBAL_PROF_DFC_GMM1_WORK);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WORK);
 
             // local slab for home experts, prefetch slot for foreign experts
             uint32_t kbRowB = static_cast<uint32_t>(MxScaleSlotRow(kTotal));
@@ -1092,12 +1076,12 @@ private:
             if (kIsW4A8 || currentM <= L1TileShape::M) {
                 ogmScaleB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
-            auto tScaleB = tla::MakeTensor(
-                ogmScaleB,
-                tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (kbRowB + 1) / 2), nTotal),
-                                tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbRowB),
-                                tla::MakeShape(kb, nTotal)),
-                Arch::PositionGM{});
+            auto tScaleB =
+                tla::MakeTensor(ogmScaleB,
+                                tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (kbRowB + 1) / 2), nTotal),
+                                                tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbRowB),
+                                                tla::MakeShape(kb, nTotal)),
+                                Arch::PositionGM{});
 
             AscendC::GlobalTensor<OffElem> ogmA;
             ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrA) +
@@ -1108,12 +1092,10 @@ private:
             AscendC::GlobalTensor<OffC> ogmC;
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC) + gmGroupOffsetC);
             // Dense-K row stride mirrors the pull's dense gmA write; K is 512-divisible in supported shapes.
-            auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal),
-                                        tla::MakeStride(kTotal, Int<1>{}));
-            auto layScaleA = tla::MakeLayout(
-                tla::MakeShape(currentM, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-                tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-                tla::MakeShape(currentM, kb));
+            auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal), tla::MakeStride(kTotal, Int<1>{}));
+            auto layScaleA = tla::MakeLayout(tla::MakeShape(currentM, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+                                             tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+                                             tla::MakeShape(currentM, kb));
             auto layC = tla::MakeLayout<OffC, TagC>(currentM, nTotal);
             auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
             auto tScaleA = tla::MakeTensor(ogmScaleA, layScaleA, Arch::PositionGM{});
@@ -1123,18 +1105,17 @@ private:
             blockScheduler1.Update(GemmCoord{currentM, nTotal, kTotal}, MakeCoord(kG1TileM, kG1TileN));
             uint32_t coreLoops = blockScheduler1.GetCoreLoops();
             uint32_t startLoopIdx = ((coreIdx < startCoreIdx1) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx1;
-            uint32_t readyChunk = 0xFFFFFFFFU;
+            uint32_t readyChunk = UINT32_MAX;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
                 GemmCoord blockCoord = blockScheduler1.GetBlockCoord(loopIdx);
-                GemmCoord blockShape = blockScheduler1.GetActualBlockShape(blockCoord);
-                uint32_t mOff = blockCoord.m() * kG1TileM;
-                const uint32_t chunkId = mOff / DFC_DISPATCH_CHUNK_ROWS;
-                if (chunkRelease && chunkId != readyChunk) {
-                    const uint32_t chunkRows = currentM - chunkId * DFC_DISPATCH_CHUNK_ROWS;
-                    WaitDispatchChunk(params, groupIdx, chunkId,
-                                      chunkRows < DFC_DISPATCH_CHUNK_ROWS ? chunkRows : DFC_DISPATCH_CHUNK_ROWS);
-                    readyChunk = chunkId;
+                const uint32_t mOff = blockCoord.m() * kG1TileM;
+                const uint32_t chunk = mOff / DFC_DISPATCH_CHUNK_ROWS;
+                if (chunkRelease && chunk != readyChunk) {
+                    const uint32_t rows = currentM - chunk * DFC_DISPATCH_CHUNK_ROWS;
+                    WaitDispatchChunk(params, groupIdx, chunk, min(rows, DFC_DISPATCH_CHUNK_ROWS));
+                    readyChunk = chunk;
                 }
+                GemmCoord blockShape = blockScheduler1.GetActualBlockShape(blockCoord);
                 uint32_t nOff = blockCoord.n() * kG1TileN;
                 auto tbA = tla::GetTile(tA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kTotal));
                 auto tbScA = tla::GetTile(tScaleA, tla::MakeCoord(mOff, 0), tla::MakeShape(blockShape.m(), kb));
@@ -1148,12 +1129,12 @@ private:
                     offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
                 }
             }
-            ProfStop(params, ZBAL_PROF_DFC_GMM1_WORK);
-            // Token count of this GMM1 part (one plan group = one expert): tag 8, group index, M rows, the running
-            // token offset in gmC, expert id, and slot+1 (0 = local slab, >0 = foreign prefetch slot).
-            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 8, groupIdx,
-                                      currentM, static_cast<uint64_t>(preCurrentmSum), eid1,
-                                      static_cast<uint64_t>(slot1 + 1));
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM1_WORK);
+            // Token count of this GMM1 part (one plan group = one expert): GMM1_WORK tag, group index, M rows,
+            // the running token offset in gmC, expert id, and slot+1 (0 = local slab, >0 = foreign prefetch slot).
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                      ZBAL_DFC_PROF_TAG_GMM1_WORK, groupIdx, currentM,
+                                      static_cast<uint64_t>(preCurrentmSum), eid1, static_cast<uint64_t>(slot1 + 1));
             startCoreIdx1 = (startCoreIdx1 + coreLoops) % coreNum;
             AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -1178,24 +1159,23 @@ private:
         // Same TU-tracking element as GMM1: SwiGLU requant encodes gmPermutedToken by the TU fmt, so e5m2 stays e5m2.
         using OffElem = std::conditional_t<kIsW4A8, W4A8Gemm::A, ElementA>;
         using OffScale = float8_e8m0_t;
-        using OffC = ElementC2;  // the combine epilogue reads gmC2 as ElementC2, so the fixpipe must emit that encoding
+        using OffC = ElementC2; // the combine epilogue reads gmC2 as ElementC2, so the fixpipe must emit that encoding
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
-        const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
-        const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
+        const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
+        const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
         const uint32_t kb = (kTotal + 31) / 32;
-        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal));  // gmPermutedToken row stride
-        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));   // gmXScale2 row stride
-        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));    // python pads B pairs to 4-pair tiles
+        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal)); // gmPermutedToken row stride
+        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));          // gmXScale2 row stride
+        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));           // python pads B pairs to 4-pair tiles
         struct MkScaleA {
             uint32_t kb;
             uint32_t kbRow;
             CATLASS_DEVICE auto operator()(uint32_t rows) const
             {
-                return tla::MakeLayout(
-                    tla::MakeShape(rows, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-                    tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-                    tla::MakeShape(rows, kb));
+                return tla::MakeLayout(tla::MakeShape(rows, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+                                       tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+                                       tla::MakeShape(rows, kb));
             }
         };
         struct MkScaleB {
@@ -1204,10 +1184,9 @@ private:
             uint32_t nTotal;
             CATLASS_DEVICE auto operator()() const
             {
-                return tla::MakeLayout(
-                    tla::MakeShape(tla::MakeShape(Int<2>{}, (pairsB + 1) / 2), nTotal),
-                    tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), pairsB),
-                    tla::MakeShape(kb, nTotal));
+                return tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (pairsB + 1) / 2), nTotal),
+                                       tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), pairsB),
+                                       tla::MakeShape(kb, nTotal));
             }
         };
         MkScaleA mkScaleA{kb, kbRowA};
@@ -1265,7 +1244,7 @@ private:
                 needRow = chunkRow2[nChunks2];
             }
             WaitSwigluChunk(params, static_cast<uint32_t>(needRow), chunkRow2, nChunks2, swigluChunk2);
-            ProfStart(params, ZBAL_PROF_DFC_GMM2_WORK);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WORK);
 
             AscendC::GlobalTensor<OffElem> ogmA;
             ogmA.SetGlobalBuffer(reinterpret_cast<__gm__ OffElem *>(workspaceInfo.ptrPermutedToken) + gmGroupOffsetA);
@@ -1296,8 +1275,7 @@ private:
             ogmC.SetGlobalBuffer(reinterpret_cast<__gm__ OffC *>(workspaceInfo.ptrC2) + gmGroupOffsetC);
             // C must reach GM: another block's AIV reads it, and the GMM2->Combine flag can outrun an L2 write.
             ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal),
-                                        tla::MakeStride(permStride, Int<1>{}));
+            auto layA = tla::MakeLayout(tla::MakeShape(currentM, kTotal), tla::MakeStride(permStride, Int<1>{}));
             auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
             auto tScaleA = tla::MakeTensor(ogmScaleA, mkScaleA(currentM), Arch::PositionGM{});
             auto tScaleB = tla::MakeTensor(ogmScaleB, mkScaleB(), Arch::PositionGM{});
@@ -1325,12 +1303,12 @@ private:
                     offBlock(tbA, tbB, tbC, GemmCoord{blockShape.m(), blockShape.n(), kTotal}, tbScA, tbScB);
                 }
             }
-            ProfStop(params, ZBAL_PROF_DFC_GMM2_WORK);
-            // Token count of this GMM2 part (one plan group = one expert): tag 9, group index, M rows, the running
-            // token offset in gmC2, expert id, and slot+1 (0 = local slab, >0 = foreign prefetch slot).
-            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 9, groupIdx,
-                                      currentM, static_cast<uint64_t>(preCurrentmSum), eid2,
-                                      static_cast<uint64_t>(slot2 + 1));
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WORK);
+            // Token count of this GMM2 part (one plan group = one expert): GMM2_WORK tag, group index, M rows,
+            // the running token offset in gmC2, expert id, and slot+1 (0 = local slab, >0 = foreign prefetch slot).
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                      ZBAL_DFC_PROF_TAG_GMM2_WORK, groupIdx, currentM,
+                                      static_cast<uint64_t>(preCurrentmSum), eid2, static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
             ReleaseGmm2Group(params, groupIdx);
@@ -1359,8 +1337,8 @@ private:
         if (params.listLen != 1 || BalanceEnabled(params) || perRank == 0) {
             return 0;
         }
-        const int64_t slabBytes = static_cast<int64_t>(
-            W1SlabBytes(params.problemShape.k(), params.problemShape.n(), kBWeightBits));
+        const int64_t slabBytes =
+            static_cast<int64_t>(W1SlabBytes(params.problemShape.k(), params.problemShape.n(), kBWeightBits));
         if (slabBytes <= 0) {
             return 0;
         }
@@ -1375,8 +1353,8 @@ private:
     {
         AscendC::LocalTensor<int8_t> scratch =
             resource.l1Buf.template GetBufferByByte<int8_t>(DFC_B_PREFETCH_L1_OFFSET);
-        const int64_t slabBytes = static_cast<int64_t>(params.problemShape.k()) *
-                                  static_cast<int64_t>(params.problemShape.n());
+        const int64_t slabBytes =
+            static_cast<int64_t>(params.problemShape.k()) * static_cast<int64_t>(params.problemShape.n());
         const int64_t sliceBytes = DfcAlign512((slabBytes + coreNum - 1) / coreNum);
         const int64_t begin = static_cast<int64_t>(coreIdx) * sliceBytes;
         if (begin >= slabBytes) {
@@ -1427,7 +1405,7 @@ private:
         using OffArch = Arch::Ascend950;
         using OffElem = ElementA;
         using OffScale = float8_e8m0_t;
-        using OffC = half;  // gmCShared is fp16: the AIV SwiGLU decodes it via the kernel-level CType
+        using OffC = half; // gmCShared is fp16: the AIV SwiGLU decodes it via the kernel-level CType
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
         const uint32_t nTotal = params.problemShape.n();
@@ -1437,14 +1415,12 @@ private:
         // Mirror rows are dense K; e8m0 rows are 32B-padded like the routed A-scale rows.
         const uint32_t kbRow = static_cast<uint32_t>(Align32(kb));
         const uint32_t kbGroupRow = static_cast<uint32_t>(Align8(kb));
-        auto layoutScaleB = tla::MakeLayout(
-            tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
-            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
-            tla::MakeShape(kb, nTotal));
+        auto layoutScaleB = tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (kb + 1) / 2), nTotal),
+                                            tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), kbGroupRow),
+                                            tla::MakeShape(kb, nTotal));
         auto layoutScaleA = tla::MakeLayout(
             tla::MakeShape(static_cast<uint32_t>(1), tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-            tla::MakeShape(static_cast<uint32_t>(1), kb));
+            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})), tla::MakeShape(static_cast<uint32_t>(1), kb));
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
@@ -1474,10 +1450,9 @@ private:
         ogmC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
 
         auto layA = tla::MakeLayout(tla::MakeShape(m, kTotal), tla::MakeStride(kTotal, Int<1>{}));
-        auto layScaleA = tla::MakeLayout(
-            tla::MakeShape(m, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-            tla::MakeShape(m, kb));
+        auto layScaleA =
+            tla::MakeLayout(tla::MakeShape(m, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+                            tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})), tla::MakeShape(m, kb));
         auto tA = tla::MakeTensor(ogmA, layA, Arch::PositionGM{});
         auto tScaleA = tla::MakeTensor(ogmScaleA, layScaleA, Arch::PositionGM{});
         auto tScaleB = tla::MakeTensor(ogmScaleB, layoutScaleB, Arch::PositionGM{});
@@ -1518,25 +1493,24 @@ private:
         using OffArch = Arch::Ascend950;
         using OffElem = ElementA;
         using OffScale = float8_e8m0_t;
-        using OffC = half;  // same fp16 gmC2 contract as the routed GMM2
+        using OffC = half; // same fp16 gmC2 contract as the routed GMM2
         using TagB = Catlass::layout::ColumnMajor;
         using TagC = Catlass::layout::RowMajor;
-        const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
-        const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
+        const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
+        const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
         const uint32_t m = params.problemShape.m();
         const uint32_t kb = (kTotal + 31) / 32;
-        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal));  // shared SwiGLU row stride
-        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));            // shared e8m0 row stride
-        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));             // python pads B pairs
+        const uint32_t permStride = static_cast<uint32_t>(Align512(kTotal)); // shared SwiGLU row stride
+        const uint32_t kbRowA = static_cast<uint32_t>(Align32(kb));          // shared e8m0 row stride
+        const uint32_t pairsB = static_cast<uint32_t>(Align8(kb));           // python pads B pairs
         struct MkScaleA {
             uint32_t kb;
             uint32_t kbRow;
             CATLASS_DEVICE auto operator()(uint32_t rows) const
             {
-                return tla::MakeLayout(
-                    tla::MakeShape(rows, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
-                    tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
-                    tla::MakeShape(rows, kb));
+                return tla::MakeLayout(tla::MakeShape(rows, tla::MakeShape(Int<2>{}, (kb + 1) / 2)),
+                                       tla::MakeStride(kbRow, tla::MakeStride(Int<1>{}, Int<2>{})),
+                                       tla::MakeShape(rows, kb));
             }
         };
         struct MkScaleB {
@@ -1545,10 +1519,9 @@ private:
             uint32_t nTotal;
             CATLASS_DEVICE auto operator()() const
             {
-                return tla::MakeLayout(
-                    tla::MakeShape(tla::MakeShape(Int<2>{}, (pairsB + 1) / 2), nTotal),
-                    tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), pairsB),
-                    tla::MakeShape(kb, nTotal));
+                return tla::MakeLayout(tla::MakeShape(tla::MakeShape(Int<2>{}, (pairsB + 1) / 2), nTotal),
+                                       tla::MakeStride(tla::MakeStride(Int<1>{}, Int<2>{}), pairsB),
+                                       tla::MakeShape(kb, nTotal));
             }
         };
         MkScaleA mkScaleA{kb, kbRowA};
@@ -1627,14 +1600,13 @@ private:
         const uint32_t kTotal = params.problemShape.k();
         // Shared weights stay local and reused by every block: keep the default L2 hint on B/Q.
         uint32_t startCoreIdx = 0;
-        OfficialLegs::Int8TileLoop(offBlock, GemmCoord{m, nTotal, kTotal},
-                                   reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared),
-                                   reinterpret_cast<__gm__ int8_t *>(params.sharedW1),
-                                   reinterpret_cast<__gm__ uint64_t *>(params.sharedS1),
-                                   reinterpret_cast<__gm__ half *>(workspaceInfo.ptrCShared),
-                                   /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/false,
-                                   OfficialLegs::OFFICIAL_INT8_TILE_M, OfficialLegs::OFFICIAL_INT8_TILE_N,
-                                   /*expertPerRank=*/0, /*bypassA=*/true);
+        OfficialLegs::Int8TileLoop(
+            offBlock, GemmCoord{m, nTotal, kTotal}, reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrAShared),
+            reinterpret_cast<__gm__ int8_t *>(params.sharedW1), reinterpret_cast<__gm__ uint64_t *>(params.sharedS1),
+            reinterpret_cast<__gm__ half *>(workspaceInfo.ptrCShared),
+            /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/false, OfficialLegs::OFFICIAL_INT8_TILE_M,
+            OfficialLegs::OFFICIAL_INT8_TILE_N,
+            /*expertPerRank=*/0, /*bypassA=*/true);
         // AIC-grid barrier first, then release the shared SwiGLU.
         AscendC::PipeBarrier<PIPE_FIX>();
         AscendC::SyncAll<true>();
@@ -1656,20 +1628,19 @@ private:
         OffBlock offBlock(offResource);
 
         const uint32_t m = params.problemShape.m();
-        const uint32_t nTotal = params.problemShape.k();      // GEMM2 N = hidden
-        const uint32_t kTotal = params.problemShape.n() / 2;  // GEMM2 K = ffn/2
+        const uint32_t nTotal = params.problemShape.k();     // GEMM2 N = hidden
+        const uint32_t kTotal = params.problemShape.n() / 2; // GEMM2 K = ffn/2
         uint32_t startCoreIdx = 0;
-        OfficialLegs::Int8TileLoop(offBlock, GemmCoord{m, nTotal, kTotal},
-                                   reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrPermutedShared),
-                                   reinterpret_cast<__gm__ int8_t *>(params.sharedW2),
-                                   reinterpret_cast<__gm__ uint64_t *>(params.sharedS2),
-                                   reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2Shared),
-                                   /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/true,
-                                   L1TileShape::M, L1TileShape::N, /*expertPerRank=*/0, /*bypassA=*/true);
+        OfficialLegs::Int8TileLoop(
+            offBlock, GemmCoord{m, nTotal, kTotal}, reinterpret_cast<__gm__ int8_t *>(workspaceInfo.ptrPermutedShared),
+            reinterpret_cast<__gm__ int8_t *>(params.sharedW2), reinterpret_cast<__gm__ uint64_t *>(params.sharedS2),
+            reinterpret_cast<__gm__ half *>(workspaceInfo.ptrC2Shared),
+            /*bypassL2=*/false, coreIdx, coreNum, startCoreIdx, /*isGmm2=*/true, L1TileShape::M, L1TileShape::N,
+            /*expertPerRank=*/0, /*bypassA=*/true);
         // One extra GMM2->Combine round so SharedDequantOut sees the shared C2, on this TU's release channel.
         ReleaseGmm2Group(params, PlanGroupCount(params));
     }
-#endif  // CATLASS_ARCH 3510
+#endif // CATLASS_ARCH 3510
 
     // Prefetch the leading groups' B1 weights into the shared L2.
     CATLASS_DEVICE
@@ -1740,8 +1711,8 @@ private:
                 gmChunkC.SetGlobalBuffer(c1Ptr);
                 gmChunkC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 blockMmad(gmChunkA, layoutAChunk, gmB1[gmOffsetB], layoutB1, gmChunkC, layoutCChunk, gmS[gmOffsetS],
-                          layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA,
-                          gmMxScaleB, 0, 0);
+                          layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA, gmMxScaleB,
+                          0, 0);
             }
         }
         if constexpr (BlockMmad::DispatchPolicy::ASYNC) {
@@ -1808,7 +1779,7 @@ private:
 
         // First plan read on this core: drop any stale line first.
         if constexpr (ScenarioPolicy::kExpertBalance) {
-            if (params.balance != 0U) {
+            if (params.balance != 0) {
                 DcciPlanTables(params);
             }
         }
@@ -1885,8 +1856,7 @@ private:
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
                 int64_t gmOffsetB = layoutB1.GetOffset(offsetB);
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-                int64_t gmOffsetS =
-                    blockCoord.n() * L1TileShape::N;  // scale slab offset lives in the base
+                int64_t gmOffsetS = blockCoord.n() * L1TileShape::N; // scale slab offset lives in the base
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
@@ -1932,9 +1902,8 @@ private:
                         gmChunkC.SetGlobalBuffer(c1Ptr);
                         gmChunkC.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                         blockMmad(gmChunkA, layoutAChunk, gmB1[gmOffsetB], layoutB1, gmChunkC, layoutCChunk,
-                                  gmS[gmOffsetS], layoutScale,
-                                  GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA,
-                                  gmMxScaleB, bScaleKTilteStride, bScaleKBRowTotal);
+                                  gmS[gmOffsetS], layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0,
+                                  gmMxScaleA, gmMxScaleB, bScaleKTilteStride, bScaleKBRowTotal);
                     }
                 }
             }
@@ -2043,7 +2012,7 @@ private:
                 gmB2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                 gmS2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             }
-            GemmCoord inGroupProblemShape{currentM, n2, k2};  // M N K
+            GemmCoord inGroupProblemShape{currentM, n2, k2}; // M N K
 
             LayoutA layoutA = params.layoutA2.GetTileLayout(inGroupProblemShape.GetCoordMK());
             LayoutB layoutB2 = params.layoutB2;
@@ -2069,7 +2038,6 @@ private:
             WaitSwigluChunk(params, static_cast<uint32_t>(needRow), chunkRowG2, nChunksG2, swigluChunkG2);
 
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-
                 // Compute block location
                 GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
                 GemmCoord blockShape = blockScheduler.GetActualBlockShape(blockCoord);
@@ -2082,7 +2050,7 @@ private:
                 int64_t gmOffsetA = layoutA.GetOffset(offsetA);
                 int64_t gmOffsetB = layoutB2.GetOffset(offsetB);
                 int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-                int64_t gmOffsetS = blockCoord.n() * L1TileShape2::N;  // scale slab offset lives in the base
+                int64_t gmOffsetS = blockCoord.n() * L1TileShape2::N; // scale slab offset lives in the base
                 if (currentM > 0) {
                     for (uint32_t mBase = 0; mBase < blockShape.m(); mBase += MMAD_SAFE_M) {
                         uint32_t mRows = (blockShape.m() - mBase < MMAD_SAFE_M) ? blockShape.m() - mBase : MMAD_SAFE_M;
@@ -2096,8 +2064,8 @@ private:
                         if constexpr (kGmm2Mx) {
                             uint32_t fullKb2 = (k2 + 31) / 32;
                             uint32_t scaleRowBytes2 = static_cast<uint32_t>(Align32(fullKb2));
-                            int64_t rowAbs = (gmGroupOffsetA + gmOffsetA) / inGroupProblemShape.k() +
-                                             static_cast<int64_t>(mBase);
+                            int64_t rowAbs =
+                                (gmGroupOffsetA + gmOffsetA) / inGroupProblemShape.k() + static_cast<int64_t>(mBase);
                             gmMxScaleA2.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(workspaceInfo.ptrXScale2) +
                                                         rowAbs * scaleRowBytes2);
                             // Same official ColumnMajor-isB [N, kbRow] layout as GEMM1.
@@ -2126,9 +2094,8 @@ private:
                         gmChunkA2.SetGlobalBuffer(a2Ptr);
                         gmChunkA2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
                         blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk,
-                                  gmS2[gmOffsetS], layoutScale,
-                                  GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA2,
-                                  gmMxScaleB2, bScaleKTilteStride2, bScaleKBRowTotal2);
+                                  gmS2[gmOffsetS], layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0,
+                                  gmMxScaleA2, gmMxScaleB2, bScaleKTilteStride2, bScaleKBRowTotal2);
                     }
                 }
             }
@@ -2203,9 +2170,9 @@ private:
                 AscendC::GlobalTensor<ElementC> gmChunkC2;
                 gmChunkC2.SetGlobalBuffer(c2Ptr);
                 gmChunkC2.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-                blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk,
-                          gmS2[gmOffsetS], layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0,
-                          gmMxScaleA2, gmMxScaleB2, 0, 0);
+                blockMmad(gmChunkA2, layoutAChunk, gmB2[gmOffsetB], layoutB2, gmChunkC2, layoutCChunk, gmS2[gmOffsetS],
+                          layoutScale, GemmCoord{mRows, blockShape.n(), blockShape.k()}, -1, 0, gmMxScaleA2,
+                          gmMxScaleB2, 0, 0);
             }
         }
         // One extra GMM2->Combine round for the shared dequant, on this TU's release channel.
@@ -2240,18 +2207,18 @@ private:
         AscendC::LocalTensor<int32_t> tmpBuffer = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         AscendC::LocalTensor<int32_t> prevSumBuf = tmpBuffer[numPerCore];
         // Metadata UB buffer after tmpBuffer + prevSumBuf (no overlap).
-        int32_t metaUbByteOff = AlignUp(
-            (numPerCore + params.expertPerRank) * static_cast<int32_t>(sizeof(int32_t)), 32);
+        int32_t metaUbByteOff =
+            AlignUp((numPerCore + params.expertPerRank) * static_cast<int32_t>(sizeof(int32_t)), 32);
         AscendC::LocalTensor<int32_t> metaUb = resource.ubBuf.template GetBufferByByte<int32_t>(metaUbByteOff);
 
         for (int32_t dstEpIdx = coreIdx; dstEpIdx < params.EP; dstEpIdx += coreNum) {
             uint32_t peerRowTotal = 0;
             if (dstEpIdx != params.rank) {
-                // VECIN poll of the full 64B GVA slot (five GVAs + row total + flag); bypasses L2, no DCCI.
+                // Poll the full 64B GVA slot through VECIN to bypass L2.
                 constexpr uint32_t kUbTop = 192 * 1024;
-                constexpr uint32_t vBuf = kUbTop - 64;  // 64B VECIN buffer at top
+                constexpr uint32_t vBuf = kUbTop - 64; // 64B VECIN buffer at top
                 GM_ADDR slotBase = GetZbalStateAddr(&epZbalContext_, params.rank,
-                    DFC_STATE_DISPATCH_GVA_OFFSET + dstEpIdx * metaSlotSize_);
+                                                    DFC_STATE_DISPATCH_GVA_OFFSET + dstEpIdx * metaSlotSize_);
                 AscendC::GlobalTensor<int32_t> slotGm;
                 slotGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(slotBase));
                 do {
@@ -2358,20 +2325,32 @@ private:
                 if (r == params.rank) {
                     remoteMoeGva_[r] = reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX);
                     remoteW1Gva_[r] = reinterpret_cast<uint64_t>(params.ptrB1);
-                    remoteW2Gva_[r] = W2OffloadOn(params) ? params.w2.poolW2Gva
-                                                          : reinterpret_cast<uint64_t>(params.ptrB2);
+                    remoteW2Gva_[r] =
+                        W2OffloadOn(params) ? params.w2.poolW2Gva : reinterpret_cast<uint64_t>(params.ptrB2);
                     remoteS1Gva_[r] = reinterpret_cast<uint64_t>(params.ptrScale1);
-                    remoteS2Gva_[r] = W2OffloadOn(params) ? params.w2.poolS2Gva
-                                                          : reinterpret_cast<uint64_t>(params.ptrScale2);
+                    remoteS2Gva_[r] =
+                        W2OffloadOn(params) ? params.w2.poolS2Gva : reinterpret_cast<uint64_t>(params.ptrScale2);
+                    remoteCombineGva_[r] = reinterpret_cast<uint64_t>(workspaceInfo.ptrCombineOutput);
                 } else {
-                    uint64_t *dst[5] = {&remoteMoeGva_[r], &remoteW1Gva_[r], &remoteW2Gva_[r], &remoteS1Gva_[r],
-                                        &remoteS2Gva_[r]};
-                    for (uint32_t w = 0; w < 5; w++) {
+                    uint64_t *dst[DFC_META_SLOT_GVA_COUNT] = {
+                        &remoteMoeGva_[r], &remoteW1Gva_[r], &remoteW2Gva_[r],
+                        &remoteS1Gva_[r],  &remoteS2Gva_[r], &remoteCombineGva_[r],
+                    };
+                    for (uint32_t w = 0; w < DFC_META_SLOT_GVA_COUNT; w++) {
                         uint32_t lo = static_cast<uint32_t>(metaUb(r * slotDwords + w * 2));
                         uint32_t hi = static_cast<uint32_t>(metaUb(r * slotDwords + w * 2 + 1));
                         *dst[w] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
                     }
                 }
+                rankMaxOutputRows_[r] =
+                    r == params.rank ? params.maxOutputSize
+                                     : static_cast<uint32_t>(metaUb(r * slotDwords + DFC_META_SLOT_MAX_OUTPUT_WORD));
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+                const uint32_t config =
+                    r == params.rank ? RelayLaunchConfig(params)
+                                     : static_cast<uint32_t>(metaUb(r * slotDwords + DFC_META_SLOT_RELAY_CONFIG_WORD));
+                relayConfig_[r] = config;
+#endif
             }
         }
     }
@@ -2381,12 +2360,12 @@ private:
     void WaitCountsDone(const Params &params, int32_t srcRank)
     {
         constexpr uint32_t kUbTop = 192 * 1024;
-        constexpr uint32_t vBuf = kUbTop - 32;  // 32B VECIN buffer at top
+        constexpr uint32_t vBuf = kUbTop - 32; // 32B VECIN buffer at top
         constexpr uint32_t kSlotDwords = DFC_STATE_CNT_DONE_STRIDE / sizeof(int32_t);
         AscendC::GlobalTensor<int32_t> doneGm;
         doneGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
             GetZbalStateAddr(&epZbalContext_, params.rank,
-                DFC_STATE_CNT_DONE_OFFSET + static_cast<uint64_t>(srcRank) * DFC_STATE_CNT_DONE_STRIDE)));
+                             DFC_STATE_CNT_DONE_OFFSET + static_cast<uint64_t>(srcRank) * DFC_STATE_CNT_DONE_STRIDE)));
         // Core 0 times its own peer wait for the front-stage split (LINE_NO tag 4).
         const int64_t waitStart = (params.profBuf != nullptr && coreIdx == 0) ? AscendC::GetSystemCycle() : 0;
         do {
@@ -2427,8 +2406,7 @@ private:
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
         // Own counts generation stamp, written before the done flags: the accept gate rejects a stale counts row by it.
-        if (startRank <= static_cast<uint32_t>(params.rank) &&
-            static_cast<uint32_t>(params.rank) < endRank) {
+        if (startRank <= static_cast<uint32_t>(params.rank) && static_cast<uint32_t>(params.rank) < endRank) {
             AscendC::GlobalTensor<int32_t> genGm;
             genGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
                 GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_CNT_GEN_OFFSET)));
@@ -2436,9 +2414,8 @@ private:
         }
         for (uint32_t r = startRank; r < endRank; r++) {
             AscendC::GlobalTensor<int32_t> dstGm;
-            dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
-                GetZbalStateAddr(&epZbalContext_, r,
-                    DFC_STATE_CNT_DONE_OFFSET + params.rank * DFC_STATE_CNT_DONE_STRIDE)));
+            dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(GetZbalStateAddr(
+                &epZbalContext_, r, DFC_STATE_CNT_DONE_OFFSET + params.rank * DFC_STATE_CNT_DONE_STRIDE)));
             AscendC::DataCopy(dstGm, doneUb, kSlotDwords);
         }
     }
@@ -2466,28 +2443,36 @@ private:
 
         constexpr uint32_t kUbSize = 192 * 1024;
 
-        // --- Build meta slot (five GVAs + publisher row total + flag word) ---
+        // Publish the combine destination itself: its offset depends on the publisher's local row capacity.
         AscendC::LocalTensor<int32_t> slotUb =
             resource.ubBuf.template GetBufferByByte<int32_t>(kUbSize - metaSlotSize_);
         {
             // dfc w2 offload: peers read this rank's w2/scale2 from its host-pool
             // regions, so the published pair carries the pool GVAs instead.
-            const uint64_t w2Gva = W2OffloadOn(params) ? params.w2.poolW2Gva
-                                                       : reinterpret_cast<uint64_t>(params.ptrB2);
-            const uint64_t s2Gva = W2OffloadOn(params) ? params.w2.poolS2Gva
-                                                       : reinterpret_cast<uint64_t>(params.ptrScale2);
-            const uint64_t gvas[5] = {reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX),
-                                      reinterpret_cast<uint64_t>(params.ptrB1),
-                                      w2Gva,
-                                      reinterpret_cast<uint64_t>(params.ptrScale1),
-                                      s2Gva};
-            for (uint32_t g = 0; g < 5; g++) {
+            const uint64_t w2Gva = W2OffloadOn(params) ? params.w2.poolW2Gva : reinterpret_cast<uint64_t>(params.ptrB2);
+            const uint64_t s2Gva =
+                W2OffloadOn(params) ? params.w2.poolS2Gva : reinterpret_cast<uint64_t>(params.ptrScale2);
+            const uint64_t gvas[DFC_META_SLOT_GVA_COUNT] = {
+                reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedX),
+                reinterpret_cast<uint64_t>(params.ptrB1),
+                w2Gva,
+                reinterpret_cast<uint64_t>(params.ptrScale1),
+                s2Gva,
+                reinterpret_cast<uint64_t>(workspaceInfo.ptrCombineOutput),
+            };
+            for (uint32_t g = 0; g < DFC_META_SLOT_GVA_COUNT; g++) {
                 slotUb.SetValue(g * 2, static_cast<int32_t>(gvas[g] & 0xFFFFFFFFULL));
                 slotUb.SetValue(g * 2 + 1, static_cast<int32_t>((gvas[g] >> 32) & 0xFFFFFFFFULL));
             }
             // Row total rides before the flag word, so the flag-gated read of the same 64B copy covers it too.
             const uint32_t rowTotal =
                 static_cast<uint32_t>(params.problemShape.m()) * static_cast<uint32_t>(params.topK);
+            slotUb.SetValue(DFC_META_SLOT_MAX_OUTPUT_WORD, static_cast<int32_t>(params.maxOutputSize));
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            slotUb.SetValue(DFC_META_SLOT_RELAY_CONFIG_WORD, static_cast<int32_t>(RelayLaunchConfig(params)));
+#else
+            slotUb.SetValue(DFC_META_SLOT_RELAY_CONFIG_WORD, 0);
+#endif
             slotUb.SetValue(DFC_META_SLOT_ROW_TOTAL_WORD, static_cast<int32_t>(rowTotal));
             slotUb.SetValue(DFC_META_SLOT_FLAG_WORD, static_cast<int32_t>(crossRankFlagValue_));
             for (uint32_t i = DFC_META_SLOT_FLAG_WORD + 1; i < metaDwords; i++) {
@@ -2588,7 +2573,7 @@ private:
         if constexpr (!ScenarioPolicy::kExpertBalance) {
             return false;
         }
-        return params.balance != 0U;
+        return params.balance != 0;
     }
 
     CATLASS_DEVICE __gm__ int32_t *PlanEntries() const
@@ -2631,7 +2616,7 @@ private:
         if constexpr (!ScenarioPolicy::kExpertBalance) {
             return static_cast<uint32_t>(params.expertPerRank);
         }
-        if (params.balance == 0U) {
+        if (params.balance == 0) {
             return static_cast<uint32_t>(params.expertPerRank);
         }
         const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
@@ -2645,10 +2630,19 @@ private:
         if constexpr (!ScenarioPolicy::kExpertBalance) {
             return cumsumMM((params.EP - 1) * params.expertPerRank + g);
         }
-        if (params.balance == 0U) {
+        if (params.balance == 0) {
             return cumsumMM((params.EP - 1) * params.expertPerRank + g);
         }
         return BalanceEntryRows(PlanEntries(), g);
+    }
+
+    CATLASS_DEVICE uint32_t CombineGroupRowsForRank(Params const &params, uint32_t group, uint32_t peer) const
+    {
+        if (BalanceEnabled(params)) {
+            const auto *counts = reinterpret_cast<__gm__ const int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt);
+            return counts[group * params.EP + peer];
+        }
+        return tokenPerExpert(tokenPerExpertLayout(peer, params.rank, group));
     }
 
     // Global expert id of compute-list
@@ -2657,7 +2651,7 @@ private:
         if constexpr (!ScenarioPolicy::kExpertBalance) {
             return static_cast<uint32_t>(params.rank) * static_cast<uint32_t>(params.expertPerRank) + g;
         }
-        if (params.balance == 0U) {
+        if (params.balance == 0) {
             return static_cast<uint32_t>(params.rank) * static_cast<uint32_t>(params.expertPerRank) + g;
         }
         return BalanceEntryExpert(PlanEntries(), g);
@@ -2669,7 +2663,7 @@ private:
         if constexpr (!ScenarioPolicy::kExpertBalance) {
             return -1;
         }
-        if (params.balance == 0U) {
+        if (params.balance == 0) {
             return -1;
         }
         return BalanceEntrySlot(PlanEntries(), g);
@@ -2689,10 +2683,9 @@ private:
                                    workspaceInfo.ptrSlotS2};
             return reinterpret_cast<uint64_t>(slotBase[which]);
         }
-        const uint64_t mine[4] = {reinterpret_cast<uint64_t>(params.ptrB1),
-                                  reinterpret_cast<uint64_t>(params.ptrScale1),
-                                  reinterpret_cast<uint64_t>(params.ptrB2),
-                                  reinterpret_cast<uint64_t>(params.ptrScale2)};
+        const uint64_t mine[4] = {
+            reinterpret_cast<uint64_t>(params.ptrB1), reinterpret_cast<uint64_t>(params.ptrScale1),
+            reinterpret_cast<uint64_t>(params.ptrB2), reinterpret_cast<uint64_t>(params.ptrScale2)};
         return mine[which];
     }
 
@@ -2718,9 +2711,8 @@ private:
     CATLASS_DEVICE void W2NotifyArrive(Params const &params, uint32_t groupIdx);
     CATLASS_DEVICE void W2WaitArrive(Params const &params, uint32_t groupIdx);
     CATLASS_DEVICE void W2ZeroSyncRegion(GM_ADDR region, int64_t bytes,
-        AscendC::LocalTensor<int32_t> const &zeroUb) const;
-    CATLASS_DEVICE void ClearW2SyncRegions(Params const &params,
-        AscendC::LocalTensor<int32_t> const &zeroUb) const;
+                                         AscendC::LocalTensor<int32_t> const &zeroUb) const;
+    CATLASS_DEVICE void ClearW2SyncRegions(Params const &params, AscendC::LocalTensor<int32_t> const &zeroUb) const;
     CATLASS_DEVICE void W2CopyGroup(Params const &params, uint32_t groupIdx);
     CATLASS_DEVICE void W2CopyAllGroups(Params const &params);
 
@@ -2740,33 +2732,77 @@ private:
         }
     }
 
+    struct WeightCopySample {
+        uint64_t bytes = 0;
+        uint64_t cycles = 0;
+        int64_t startCycle = 0;
+    };
+
+    CATLASS_DEVICE void RecordWeightCopySlice(Params const &params, WeightCopySample &sample, uint64_t bytes)
+    {
+        if (params.profBuf == nullptr || params.profTracePerCore == 0) {
+            return;
+        }
+        if (sample.bytes == 0) {
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_LOAD_REMOTE_WEIGHT);
+            sample.startCycle = AscendC::GetSystemCycle();
+        }
+        sample.bytes += bytes;
+    }
+
+    CATLASS_DEVICE void FinishWeightCopy(Params const &params, WeightCopySample &sample)
+    {
+        if (sample.bytes == 0) {
+            return;
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        sample.cycles = static_cast<uint64_t>(AscendC::GetSystemCycle() - sample.startCycle);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                  ZBAL_PROF_DFC_LOAD_REMOTE_WEIGHT);
+    }
+
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
     CATLASS_DEVICE void LoadBalanceWeightUdma(Params const &params, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer,
                                               const uint64_t (&homeGva)[4], GM_ADDR (&slotBase)[4],
-                                              const int64_t (&per)[4], int64_t localIdx, int32_t slot)
+                                              const int64_t (&per)[4], int64_t localIdx, int32_t slot, uint32_t workers,
+                                              WeightCopySample &sample)
     {
-        constexpr uint64_t kReadChunkBytes = 2U * 1024U * 1024U;
+        constexpr uint32_t kReadChunkBytes = 2U * 1024U * 1024U;
+        zbal::udma::Acquire(info, peer, coreIdx);
         uint32_t pending = 0;
         const uint32_t kindEnd = W2OffloadOn(params) ? 2u : 4u;
         for (uint32_t kind = 0; kind < kindEnd; ++kind) {
-            auto *src = reinterpret_cast<__gm__ uint8_t *>(homeGva[kind]) + localIdx * per[kind];
-            auto *dst = slotBase[kind] + static_cast<int64_t>(slot) * per[kind];
-            zbal::udma::PostSerial<SmemShmUdmaOpcode::UDMA_OP_READ>(
-                params.smemId, info, peer, dst, src, static_cast<uint64_t>(per[kind]), kReadChunkBytes, pending);
+            const uint64_t bytes = static_cast<uint64_t>(per[kind]);
+            const uint64_t part =
+                zbal::dfc::AlignUpTo((bytes + workers - 1U) / workers, SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE);
+            const uint64_t offset = coreIdx * part;
+            if (offset >= bytes) {
+                continue;
+            }
+            const uint64_t count = bytes - offset < part ? bytes - offset : part;
+            auto *src = reinterpret_cast<__gm__ uint8_t *>(homeGva[kind]) + localIdx * bytes + offset;
+            auto *dst = slotBase[kind] + static_cast<uint64_t>(slot) * bytes + offset;
+            RecordWeightCopySlice(params, sample, count);
+            zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, info, peer, coreIdx, dst, src, count,
+                                                              kReadChunkBytes, pending);
         }
-        zbal::udma::DrainSerial(params.smemId, info, peer);
+        zbal::udma::Drain(params.shmemId, info, peer, coreIdx);
+        FinishWeightCopy(params, sample);
+        zbal::udma::Release(info, peer, coreIdx);
     }
 #endif
 
     // Prefetch a foreign expert's slabs before publishing the dispatch-ready counter.
     CATLASS_DEVICE bool BalanceLoadSlotForEntry(Params const &params, __gm__ int32_t *ent, uint32_t listIdx,
-                                                [[maybe_unused]] __gm__ SmemShmAivUdmaInfo *udmaInfo)
+                                                [[maybe_unused]] __gm__ SmemShmAivUdmaInfo *udmaInfo,
+                                                WeightCopySample &sample)
     {
-        const int32_t slot = ent[listIdx * DFC_PLAN_ENTRY_WORDS + DFC_PLAN_ENTRY_SLOT];
+        const int32_t slot = ent[listIdx * 4 + 3];
         if (slot < 0) {
             return false;
         }
-        const uint32_t e = static_cast<uint32_t>(ent[listIdx * DFC_PLAN_ENTRY_WORDS]);
+        const uint32_t e = static_cast<uint32_t>(ent[listIdx * 4]);
         const uint32_t home = e / static_cast<uint32_t>(params.expertPerRank);
         const int64_t localIdx = static_cast<int64_t>(e % static_cast<uint32_t>(params.expertPerRank));
         int64_t per[4];
@@ -2777,9 +2813,11 @@ private:
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         if (udmaInfo != nullptr) {
             const uint32_t peer = epZbalContext_.comm->peerGroupRank2WorldRank[home];
-            if (zbal::udma::SerialPeerReady(params.smemId, udmaInfo, peer)) {
-                if (coreIdx == 0) {
-                    LoadBalanceWeightUdma(params, udmaInfo, peer, homeGva, slotBase, per, localIdx, slot);
+            if (zbal::udma::PeerReady(params.shmemId, udmaInfo, peer, 0U)) {
+                const uint32_t workers = zbal::udma::WorkerCount(udmaInfo, coreNum);
+                if (coreIdx < workers) {
+                    LoadBalanceWeightUdma(params, udmaInfo, peer, homeGva, slotBase, per, localIdx, slot, workers,
+                                          sample);
                 }
                 return true;
             }
@@ -2804,67 +2842,72 @@ private:
             AscendC::GlobalTensor<int8_t> gmDst;
             gmDst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(slotBase[kind]) +
                                   static_cast<int64_t>(slot) * bytes + off);
+            RecordWeightCopySlice(params, sample, static_cast<uint64_t>(n));
             CopyGMToGM(gmDst, gmSrc, static_cast<int32_t>(n), kSlotCopyChunkBytes);
         }
+        FinishWeightCopy(params, sample);
         return false;
     }
 
-    // Fold one foreign token-pull into the launch counters (caller gates on profiling + lane 0).
-    CATLASS_DEVICE void AccountTokenCopy(int32_t rows, int32_t bytesPerRow, int64_t startCycles, uint32_t &cnt,
-                                         uint64_t &cycles, uint64_t &worstCycles, uint32_t &bytes) const
+    CATLASS_DEVICE void UnpackTokenRows(Params const &params, AscendC::GlobalTensor<ElementA> src, uint32_t rowStart,
+                                        uint32_t rows)
     {
-        const uint64_t elapsed = static_cast<uint64_t>(AscendC::GetSystemCycle() - startCycles);
-        cycles += elapsed;
-        worstCycles = elapsed > worstCycles ? elapsed : worstCycles;
-        bytes += static_cast<uint32_t>(rows) * static_cast<uint32_t>(bytesPerRow);
-        cnt++;
-    }
-
-    // One plan segment's pull: gather tokens from source rank r's moe region
-    CATLASS_DEVICE void BalancePullOneSrc(Params const &params, uint32_t rowStart, int32_t cnt, uint32_t r,
-                                          int32_t srcRowOff, int64_t scaleRow)
-    {
-        if (rowStart >= params.maxOutputSize) {
-            return;
-        }
-        uint32_t rows = static_cast<uint32_t>(cnt);
-        if (rowStart + rows > params.maxOutputSize) {
-            rows = params.maxOutputSize - rowStart;
-        }
-        MatrixCoord offsetA{rowStart, 0};
-        const int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
-        const int64_t gmOffsetPeer = static_cast<int64_t>(srcRowOff) * (params.problemShape.k() + ALIGN_512);
-        AscendC::GlobalTensor<ElementA> gmRemoteA;
-        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[r]));
+        const auto hidden = params.problemShape.k();
+        const int64_t offset = params.layoutA.GetOffset(MatrixCoord{rowStart, 0});
         if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow], gmRemoteA[gmOffsetPeer],
-                                 static_cast<int32_t>(rows), params.problemShape.k());
+            const int64_t scaleOffset = static_cast<int64_t>(rowStart) * MxScaleTensorRow(hidden);
+            CopyGMToGMPerTokenMx(gmA[offset], gmXScale8[scaleOffset], src, static_cast<int32_t>(rows), hidden);
         } else {
-            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],
-                               static_cast<int32_t>(rows), params.problemShape.k());
+            CopyGMToGMPerToken(gmA[offset], gmPerTokenScale1[rowStart], src, static_cast<int32_t>(rows), hidden);
         }
     }
 
-    // AIV: pull one (group, source) segment in <=CHUNK-row pieces and publish each piece. A segment can cross chunk
-    // boundaries because the split follows destination rows; the MTE3 drain retires those copies before the add, so a
-    // chunk counter reaching its row count proves the data is in GM.
-    CATLASS_DEVICE void PullDispatchChunks(Params const &params, uint32_t rowStart, uint32_t rowInGroup,
-                                           int32_t srcRowOff, uint32_t srcRank, uint32_t rows, uint32_t group,
-                                           int64_t scaleRow)
+    CATLASS_DEVICE void PullTokenRows(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
+                                      uint32_t rows, [[maybe_unused]] uint32_t group)
     {
-        if (rowStart >= params.maxOutputSize) {
+        const uint64_t rowElements = static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512;
+        auto *src = reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[srcRank]) + srcRow * rowElements;
+        AscendC::GlobalTensor<ElementA> packed;
+        packed.SetGlobalBuffer(src);
+        UnpackTokenRows(params, packed, rowStart, rows);
+    }
+
+    CATLASS_DEVICE void PullTokenSegment(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
+                                         uint32_t rows, uint32_t group)
+    {
+        if (rows == 0 || rowStart >= params.maxOutputSize) {
             return;
         }
-        if (rowStart + rows > params.maxOutputSize) {
-            rows = params.maxOutputSize - rowStart;
+        const uint32_t capacity = params.maxOutputSize - rowStart;
+        const uint32_t pulled = rows < capacity ? rows : capacity;
+        const bool profile = params.profBuf != nullptr && srcRank != static_cast<uint32_t>(params.rank);
+        if (profile) {
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
         }
+        PullTokenRows(params, rowStart, srcRow, srcRank, pulled, group);
+        if (profile) {
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                      ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
+        }
+        // One record per pull segment, plus the stage total per source rank (this rank's own rows included).
+        if (params.profBuf != nullptr) {
+            dispatchRecvTokens_[srcRank] += pulled;
+        }
+        RecordDispatchPull(params, srcRank, pulled);
+    }
+
+    // The lane's slice is already clipped to maxOutputSize. Publish only the rows copied into each chunk.
+    CATLASS_DEVICE void PullDispatchChunks(Params const &params, uint32_t rowBase, uint32_t rowInGroup, uint32_t srcRow,
+                                           uint32_t peer, uint32_t rows, uint32_t group)
+    {
         for (uint32_t done = 0; done < rows;) {
-            const uint32_t pos = rowInGroup + done;
-            const uint32_t chunk = pos / DFC_DISPATCH_CHUNK_ROWS;
-            const uint32_t chunkRoom = DFC_DISPATCH_CHUNK_ROWS - pos % DFC_DISPATCH_CHUNK_ROWS;
-            const uint32_t count = rows - done < chunkRoom ? rows - done : chunkRoom;
-            BalancePullOneSrc(params, rowStart + done, static_cast<int32_t>(count), srcRank,
-                              srcRowOff + static_cast<int32_t>(done), scaleRow);
+            const uint32_t row = rowInGroup + done;
+            const uint32_t chunk = row / DFC_DISPATCH_CHUNK_ROWS;
+            const uint32_t chunkRoom = DFC_DISPATCH_CHUNK_ROWS - row % DFC_DISPATCH_CHUNK_ROWS;
+            const uint32_t count = min(rows - done, chunkRoom);
+            PullTokenSegment(params, rowBase + row, srcRow + done, peer, count, group);
+            // Finish the token/scale stores before reusing their UB scratch for the atomic add.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AddReadyBlock(DispatchChunkAddr(params, group, chunk), static_cast<int32_t>(count));
@@ -2872,35 +2915,187 @@ private:
         }
     }
 
-    // aiv cores for pulling tokens per rank
-    CATLASS_DEVICE uint32_t ResolvePullSlices(Params const &params) const
-    {
-        if constexpr (!ScenarioPolicy::kMultiCorePull) {
-            return 1;
+    struct DispatchPullPartition {
+        uint32_t firstPeer;
+        uint32_t peerStride;
+        uint32_t slice;
+        uint32_t slices;
+        uint32_t peerRotation;
+
+        CATLASS_DEVICE uint32_t PeerAt(uint32_t index, uint32_t ranks) const
+        {
+            const uint32_t rotated = index + peerRotation;
+            return rotated < ranks ? rotated : rotated - ranks;
         }
+
+        CATLASS_DEVICE uint32_t RowsForLane(uint32_t rows, uint32_t &begin) const
+        {
+            const uint32_t per = rows / slices;
+            const uint32_t remainder = rows % slices;
+            begin = slice * per + (slice < remainder ? slice : remainder);
+            return per + (slice < remainder ? 1U : 0U);
+        }
+    };
+
+    CATLASS_DEVICE DispatchPullPartition GetDispatchPullPartition(Params const &params, uint32_t ranks) const
+    {
+        // w2 offload dedicates the tail blocks to the weight copy: stripe the pull over the dense compute-lane id.
+        const uint32_t laneIdx = W2WorkLaneIdx(params);
         const uint32_t laneNum = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
-        const uint32_t maxQ = laneNum / static_cast<uint32_t>(params.EP);
-        return maxQ < 1 ? 1 : maxQ;
+        if constexpr (ScenarioPolicy::kMultiCorePull) {
+            const uint32_t slices = laneNum / ranks;
+            if (slices > 1) {
+                const uint32_t slice = laneIdx / ranks;
+                return {slice < slices ? laneIdx % ranks : ranks, ranks, slice, slices, 0U};
+            }
+        }
+        return {laneIdx, laneNum, 0U, 1U, 0U};
     }
 
-    // single aiv core pull tokens task
-    CATLASS_DEVICE void PullIdentitySegment(Params const &params, uint32_t rowStart, uint32_t rowSrc,
-                                            uint32_t srcRank, uint32_t rows)
+    CATLASS_DEVICE void DispatchPullIdentityGroup(const Params &params, uint32_t group, uint32_t groupStart,
+                                                  const DispatchPullPartition &pull, uint32_t *sourceRows)
     {
-        AscendC::GlobalTensor<ElementA> gmRemoteA;
-        gmRemoteA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[srcRank]));
-        MatrixCoord offsetA{rowStart, 0};
-        int64_t gmOffsetA = params.layoutA.GetOffset(offsetA);
-        int64_t gmOffsetPeer = static_cast<int64_t>(rowSrc) * (params.problemShape.k() + ALIGN_512);
-        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            // MXFP8: payload bytes stay dense in gmA; e8m0 row tail goes to gmXScale8.
-            int64_t scaleBytes = (static_cast<int64_t>(params.problemShape.k()) + 31) / 32;
-            int64_t scaleRow = static_cast<int64_t>(Align32(scaleBytes));
-            CopyGMToGMPerTokenMx(gmA[gmOffsetA], gmXScale8[rowStart * scaleRow], gmRemoteA[gmOffsetPeer],
-                                 static_cast<int32_t>(rows), params.problemShape.k());
-        } else {
-            CopyGMToGMPerToken(gmA[gmOffsetA], gmPerTokenScale1[rowStart], gmRemoteA[gmOffsetPeer],
-                               static_cast<int32_t>(rows), params.problemShape.k());
+        const uint32_t ranks = static_cast<uint32_t>(params.EP);
+        for (uint32_t index = pull.firstPeer; index < ranks; index += pull.peerStride) {
+            const uint32_t peer = pull.PeerAt(index, ranks);
+            const uint32_t prefix = peer == 0 ? 0 : cumsumMM((peer - 1) * params.expertPerRank + group);
+            const uint32_t rowStart = groupStart + prefix;
+            const uint32_t source = sourceRows[peer];
+            const uint32_t rows = tokenPerExpert(tokenPerExpertLayout(peer, params.rank, group));
+            sourceRows[peer] += rows;
+            if (rowStart >= params.maxOutputSize) {
+                continue;
+            }
+            const uint32_t capacity = params.maxOutputSize - rowStart;
+            uint32_t begin = 0;
+            const uint32_t count = pull.RowsForLane(rows < capacity ? rows : capacity, begin);
+            PullTokenSegment(params, rowStart + begin, source + begin, peer, count, group);
+        }
+    }
+
+    CATLASS_DEVICE void DumpDispatchTokenCount(Params const &params, uint32_t group, uint32_t row_base) const
+    {
+        if (params.profBuf == nullptr || coreIdx != 0) {
+            return;
+        }
+        const uint32_t expert_id = PlanExpert(params, group);
+        const uint32_t pulled_tokens = ClippedPlanGroupRows(params, group, row_base);
+        zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                  ZBAL_DFC_PROF_TAG_DISPATCH_TOKEN_COUNT, expert_id, pulled_tokens, UINT64_MAX,
+                                  UINT64_MAX, UINT64_MAX);
+    }
+
+    // One LINE_NO record per pull segment this lane just issued: (source rank, rows pulled). The trace lane
+    // already identifies the core, so its index is not repeated in the record.
+    CATLASS_DEVICE void RecordDispatchPull(Params const &params, uint32_t srcRank, uint32_t rows) const
+    {
+        if (params.profBuf == nullptr || params.profTracePerCore == 0) {
+            return;
+        }
+        zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                  ZBAL_DFC_PROF_TAG_DISPATCH_RECV_BY_RANK, srcRank, rows, UINT64_MAX, UINT64_MAX,
+                                  UINT64_MAX);
+    }
+
+    // Record direct and originally assigned rows per destination after this expert's combine work.
+    CATLASS_DEVICE void RecordCombineExpertSends(Params const &params, uint32_t group)
+    {
+        if (params.profBuf == nullptr || params.profTracePerCore == 0) {
+            return;
+        }
+        const uint32_t expert = PlanExpert(params, group);
+        for (uint32_t peer = 0; peer < static_cast<uint32_t>(params.EP); ++peer) {
+            const uint32_t originalRows = combineGroupSendRows_[peer] + combineGroupRelayRows_[peer];
+            if (originalRows == 0) {
+                continue;
+            }
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                      ZBAL_DFC_PROF_TAG_COMBINE_SEND_BY_EXPERT_RANK, expert, peer,
+                                      combineGroupSendRows_[peer], originalRows, UINT64_MAX);
+        }
+    }
+
+    CATLASS_DEVICE void RecordCombineExpertSendTotals(Params const &params, uint32_t group, uint32_t group_rows,
+                                                      [[maybe_unused]] uint32_t relay_begin,
+                                                      [[maybe_unused]] uint32_t relay_end) const
+    {
+        if (coreIdx != 0 || params.profBuf == nullptr || params.profTracePerCore == 0) {
+            return;
+        }
+
+        // Exclude the local destination from the clipped group, which is ordered by destination rank.
+        const uint32_t local_rank = static_cast<uint32_t>(params.rank);
+        uint32_t remaining = group_rows;
+        for (uint32_t peer = 0; peer < local_rank && remaining != 0; ++peer) {
+            remaining -= min(CombineGroupRowsForRank(params, group, peer), remaining);
+        }
+        const uint32_t local_rows =
+            remaining == 0 ? 0 : min(CombineGroupRowsForRank(params, group, local_rank), remaining);
+        const uint32_t original_rows = group_rows - local_rows;
+        uint32_t direct_rows = original_rows;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        // Outgoing relay tasks cover disjoint intervals of this group's remote rows.
+        for (uint32_t i = relay_begin; i < relay_end; ++i) {
+            direct_rows -= relayTasks_.outgoing[i].rows;
+        }
+#endif
+        zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                  ZBAL_DFC_PROF_TAG_COMBINE_EXPERT_SEND_TOTAL, PlanExpert(params, group), direct_rows,
+                                  original_rows, UINT64_MAX, UINT64_MAX);
+    }
+
+    CATLASS_DEVICE void DumpDispatchRecvTotals(Params const &params) const
+    {
+        if (params.profBuf == nullptr || params.profTracePerCore == 0) {
+            return;
+        }
+        for (uint32_t peer = 0; peer < static_cast<uint32_t>(params.EP); ++peer) {
+            if (dispatchRecvTokens_[peer] == 0) {
+                continue;
+            }
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                      ZBAL_DFC_PROF_TAG_DISPATCH_RECV_TOTAL, peer, dispatchRecvTokens_[peer],
+                                      UINT64_MAX, UINT64_MAX, UINT64_MAX);
+        }
+    }
+
+    CATLASS_DEVICE void CountOriginalCombineRows(Params const &params, uint32_t *original) const
+    {
+        const uint32_t ranks = static_cast<uint32_t>(params.EP);
+        const uint32_t groups = PlanGroupCount(params);
+        uint32_t rowBase = 0;
+        for (uint32_t group = 0; group < groups && rowBase < params.maxOutputSize; ++group) {
+            const uint32_t groupRows = ClippedPlanGroupRows(params, group, rowBase);
+            uint32_t remaining = groupRows;
+            // Combine consumes a group's rows in destination order, including the local destination.
+            for (uint32_t peer = 0; peer < ranks && remaining != 0; ++peer) {
+                const uint32_t rows = CombineGroupRowsForRank(params, group, peer);
+                const uint32_t included = min(rows, remaining);
+                original[peer] += included;
+                remaining -= included;
+            }
+            rowBase += groupRows;
+        }
+    }
+
+    CATLASS_DEVICE void DumpCombineSendTotals(Params const &params) const
+    {
+        const uint32_t ranks = static_cast<uint32_t>(params.EP);
+        uint32_t original[DFC_MAX_EP] = {};
+        CountOriginalCombineRows(params, original);
+        uint64_t sent[DFC_MAX_EP];
+        for (uint32_t peer = 0; peer < ranks; ++peer) {
+            sent[peer] = original[peer];
+        }
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        AddRelaySendTotals(relayTasks_, relayOutgoingCount_, relayIncomingCount_, sent);
+#endif
+        for (uint32_t peer = 0; peer < ranks; ++peer) {
+            if (sent[peer] != 0 || original[peer] != 0) {
+                zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                          ZBAL_DFC_PROF_TAG_COMBINE_SEND_TOTAL, peer, sent[peer], original[peer],
+                                          UINT64_MAX, UINT64_MAX);
+            }
         }
     }
 
@@ -2913,169 +3108,83 @@ private:
         __gm__ int32_t *ent = PlanEntries();
         __gm__ int32_t *srcCnt = reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt);
         __gm__ int32_t *srcOff = reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcOff);
-        int64_t scaleRow = 0;
-        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            scaleRow = static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()));
-        }
-
-        // Same pull partition as the identity path: lane c serves source c % R at slice c / R of pullQ.
-        // The w2 offload keeps the tail blocks for the weight copy, so the burst
-        // is striped over a dense compute-lane id; every compute lane carries
-        // the same share regardless of where the copy blocks sit.
-        const uint32_t laneIdx = W2WorkLaneIdx(params);
-        const uint32_t laneNum = params.epilogueCoreNum;
-        const uint32_t pullSrc = laneIdx % R;
-        const uint32_t pullSlice = laneIdx / R;
-        const uint32_t pullQ = ResolvePullSlices(params);
-        const bool pullSliced = ScenarioPolicy::kMultiCorePull && laneNum >= R && pullQ > 1;
+        const auto pull = GetDispatchPullPartition(params, R);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         [[maybe_unused]] uint32_t prologueStartCore = 0;
 #endif
-        // Foreign-slab copy accounting for the launch, kept on lane 0 only: {count, sum cycles, worst cycles, bytes}
-        // go out on the LINE_NO channel (tag 2) right after the loop, so the per-expert cost and the total are both
-        // readable without dividing by the lane count. Zero cost when profiling is off.
-        const bool accountCopies = params.profBuf != nullptr && coreIdx == 0;
         uint32_t weightCnt = 0;
-        uint32_t weightBytes = 0;
+        uint64_t weightBytes = 0;
         uint64_t weightCycles = 0;
         uint64_t weightWorstCycles = 0;
-        uint32_t pullCnt = 0;
-        uint32_t pullBytes = 0;
-        uint64_t pullCycles = 0;
-        uint64_t pullWorstCycles = 0;
-        int64_t slabBytes[4] = {0, 0, 0, 0};
-        // Row bytes a foreign pull touches: dense payload plus the 512B-aligned e8m0 tail that rides each row.
-        const int32_t pullRowBytes = static_cast<int32_t>(params.problemShape.k() + ALIGN_512);
-        if (accountCopies) {
-            BalanceSlotStrides(params, slabBytes);
-        }
         __gm__ SmemShmAivUdmaInfo *udmaInfo = nullptr;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         if (params.weightUdma && groups > localGroupCount) {
-            udmaInfo = zbal::udma::GetSerialInfo(params.smemId);
+            udmaInfo = zbal::udma::GetInfo(params.shmemId);
         }
 #endif
-        // Local entries come first and the migrated ones follow, so the foreign weight prologue starts at the
-        // first foreign entry (the scan also tolerates a plan that interleaves them).
-        uint32_t firstForeignIdx = groups;
-        for (uint32_t g = 0; g < groups; ++g) {
-            if (ent[g * DFC_PLAN_ENTRY_WORDS + DFC_PLAN_ENTRY_SLOT] >= 0) {
-                firstForeignIdx = g;
-                break;
-            }
-        }
         for (uint32_t listIdx = 0; listIdx < groups; listIdx++) {
-            // Finish the local head before AIV 0 starts using the serial weight queues.
-            if (udmaInfo != nullptr && listIdx == firstForeignIdx) {
-                if (!W2OffloadOn(params)) {
-                    AscendC::SyncAll<true>();
-                } else if (listIdx > 0 && laneIdx == 0) {
-                    WaitDispatchReady(params, listIdx - 1);
-                }
-            }
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_WORK);
-            const uint32_t currentM = PlanGroupM(params, listIdx);
-            const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * DFC_PLAN_ENTRY_WORDS + 1]);
-            const bool chunkRelease = UsesDispatchChunks(
-                params, static_cast<int32_t>(ent[listIdx * DFC_PLAN_ENTRY_WORDS + DFC_PLAN_ENTRY_SLOT]));
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_DISPATCH_WORK);
+            const uint32_t rowBase = static_cast<uint32_t>(ent[listIdx * 4 + 1]);
             [[maybe_unused]] bool usedWeightUdma = false;
             if (BalanceEnabled(params)) {
-                // One LOAD_REMOTE_WEIGHT marker per foreign expert, raised on lane 0 only: its sample count is then the
-                // foreign-expert count and each sample is that expert's slab-copy time on this lane. The per-launch
-                // aggregate rides the LINE_NO channel below, so neither number is confounded by the lane count.
-                const bool foreignWeight = ent[listIdx * DFC_PLAN_ENTRY_WORDS + DFC_PLAN_ENTRY_SLOT] >= 0;
-                if (foreignWeight && accountCopies) {
-                    ProfStart(params, ZBAL_PROF_DFC_LOAD_REMOTE_WEIGHT);
-                }
-                const int64_t copyStart = (foreignWeight && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                usedWeightUdma = BalanceLoadSlotForEntry(params, ent, listIdx, udmaInfo);
-                if (foreignWeight && accountCopies) {
-                    ProfStop(params, ZBAL_PROF_DFC_LOAD_REMOTE_WEIGHT);
-                    const uint64_t copyCycles = static_cast<uint64_t>(AscendC::GetSystemCycle() - copyStart);
-                    weightCycles += copyCycles;
-                    weightWorstCycles = copyCycles > weightWorstCycles ? copyCycles : weightWorstCycles;
-                    const int64_t gmm2Bytes = W2OffloadOn(params) ? 0 : slabBytes[2] + slabBytes[3];
-                    weightBytes += static_cast<uint32_t>(slabBytes[0] + slabBytes[1] + gmm2Bytes);
+                WeightCopySample sample{};
+                usedWeightUdma = BalanceLoadSlotForEntry(params, ent, listIdx, udmaInfo, sample);
+                if (sample.bytes != 0) {
+                    weightCycles += sample.cycles;
+                    weightWorstCycles = sample.cycles > weightWorstCycles ? sample.cycles : weightWorstCycles;
+                    weightBytes += sample.bytes;
                     weightCnt++;
                 }
             }
 
-            if (pullSliced) {
-                if (pullSlice < pullQ) {
-                    const int32_t cnt = srcCnt[listIdx * R + pullSrc];
-                    if (cnt > 0) {
-                        uint32_t intra = 0;
-                        for (uint32_t q = 0; q < pullSrc; q++) {
-                            intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
-                        }
-                        const uint32_t per = static_cast<uint32_t>(cnt) / pullQ;
-                        const uint32_t rem = static_cast<uint32_t>(cnt) % pullQ;
-                        const uint32_t begin = pullSlice * per + (pullSlice < rem ? pullSlice : rem);
-                        const uint32_t sliceCnt = per + (pullSlice < rem ? 1U : 0U);
-                        if (sliceCnt > 0) {
-                            const bool foreignToken = pullSrc != static_cast<uint32_t>(params.rank);
-                            if (foreignToken && accountCopies) {
-                                ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                            }
-                            const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                            if (chunkRelease) {
-                                PullDispatchChunks(params, rowBase + intra + begin, intra + begin,
-                                                   srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin),
-                                                   pullSrc, sliceCnt, listIdx, scaleRow);
-                            } else {
-                                BalancePullOneSrc(params, rowBase + intra + begin, static_cast<int32_t>(sliceCnt),
-                                                  pullSrc, srcOff[listIdx * R + pullSrc] + static_cast<int32_t>(begin),
-                                                  scaleRow);
-                            }
-                            if (foreignToken && accountCopies) {
-                                ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                                AccountTokenCopy(static_cast<int32_t>(sliceCnt), pullRowBytes, pullStart, pullCnt,
-                                                 pullCycles, pullWorstCycles, pullBytes);
-                            }
-                        }
-                    }
+            const bool chunkRelease = UsesDispatchChunks(params, PlanSlot(params, listIdx));
+            for (uint32_t index = pull.firstPeer; index < R; index += pull.peerStride) {
+                const uint32_t peer = pull.PeerAt(index, R);
+                const int32_t rows = srcCnt[listIdx * R + peer];
+                if (rows <= 0) {
+                    continue;
                 }
-            } else {
-                for (uint32_t r = laneIdx; r < R; r += laneNum) {
-                    const int32_t cnt = srcCnt[listIdx * R + r];
-                    if (cnt <= 0) {
-                        continue;
-                    }
-                    uint32_t intra = 0;
-                    for (uint32_t q = 0; q < r; q++) {
-                        intra += srcCnt[listIdx * R + q] > 0 ? static_cast<uint32_t>(srcCnt[listIdx * R + q]) : 0;
-                    }
-                    const bool foreignToken = r != static_cast<uint32_t>(params.rank);
-                    if (foreignToken && accountCopies) {
-                        ProfStart(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                    }
-                    const int64_t pullStart = (foreignToken && accountCopies) ? AscendC::GetSystemCycle() : 0;
-                    if (chunkRelease) {
-                        PullDispatchChunks(params, rowBase + intra, intra, srcOff[listIdx * R + r], r,
-                                           static_cast<uint32_t>(cnt), listIdx, scaleRow);
-                    } else {
-                        BalancePullOneSrc(params, rowBase + intra, cnt, r, srcOff[listIdx * R + r], scaleRow);
-                    }
-                    if (foreignToken && accountCopies) {
-                        ProfStop(params, ZBAL_PROF_DFC_PULL_REMOTE_TOKEN);
-                        AccountTokenCopy(cnt, pullRowBytes, pullStart, pullCnt, pullCycles, pullWorstCycles, pullBytes);
-                    }
+                uint32_t intra = 0;
+                for (uint32_t q = 0; q < peer; ++q) {
+                    const int32_t count = srcCnt[listIdx * R + q];
+                    intra += count > 0 ? static_cast<uint32_t>(count) : 0;
+                }
+                const uint32_t rowStart = rowBase + intra;
+                if (rowStart >= params.maxOutputSize) {
+                    continue;
+                }
+                const uint32_t capacity = params.maxOutputSize - rowStart;
+                const uint32_t available = static_cast<uint32_t>(rows);
+                uint32_t begin = 0;
+                const uint32_t count = pull.RowsForLane(available < capacity ? available : capacity, begin);
+                if (count == 0) {
+                    continue;
+                }
+                const uint32_t srcRow = static_cast<uint32_t>(srcOff[listIdx * R + peer]) + begin;
+                if (chunkRelease) {
+                    PullDispatchChunks(params, rowBase, intra + begin, srcRow, peer, count, listIdx);
+                } else {
+                    PullTokenSegment(params, rowStart + begin, srcRow, peer, count, listIdx);
                 }
             }
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_WORK);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_WORK);
             // Settle this lane's MTE3 pulls, then bump the group counter; no grid barrier, so fast lanes move on.
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_DISPATCH_SYNC);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_DISPATCH_DRAIN);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
-            ProfStart(params, ZBAL_PROF_DFC_DISPATCH_ACK);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                      ZBAL_PROF_DFC_DISPATCH_DRAIN);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_ACK);
             AddDispatchReady(listIdx);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_ACK);
-            ProfStop(params, ZBAL_PROF_DFC_DISPATCH_SYNC);
-            // Every work lane doubles as a relay: notify group listIdx - L on its bank stripe.
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_ACK);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_SYNC);
             RelayDispatchNotify(params, listIdx);
+            DumpDispatchTokenCount(params, listIdx, rowBase);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
@@ -3086,15 +3195,12 @@ private:
             }
 #endif
         }
-        // Flush the tail groups the lookahead skipped, so each group gets exactly one relay set per lane.
         RelayDispatchDrain(params, groups);
-        // Tag 2: foreign weight copies this launch = weightCnt, their total/worst cycles on lane 0 and their bytes.
-        if (accountCopies) {
-            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 2, weightCnt,
-                                      weightCycles, weightWorstCycles, weightBytes);
-            // Tag 3: same for the foreign token pulls (segments, cycles, worst, bytes): one row per rank in --values.
-            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 3, pullCnt,
-                                      pullCycles, pullWorstCycles, pullBytes);
+        // Tag 2 reports this AIV's foreign weight slices for the launch.
+        if (weightCnt != 0 || (coreIdx == 0 && params.profBuf != nullptr)) {
+            zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__,
+                                      ZBAL_DFC_PROF_TAG_WEIGHT_COPY, weightCnt, weightCycles, weightWorstCycles,
+                                      weightBytes, UINT64_MAX);
         }
     }
     CATLASS_DEVICE
@@ -3145,37 +3251,42 @@ private:
 
             if (W2OffloadOn(params)) {
                 ClearW2SyncRegions(params, zeroUb);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+                if (workspaceInfo.ptrRelay != nullptr) {
+                    const uint32_t slots = RelayGroupCapacity(params) + 1;
+                    W2ZeroSyncRegion(reinterpret_cast<GM_ADDR>(RelayPlanningFlag(params, 0)),
+                                     slots * zbal::dfc::DFC_RELAY_PLAN_FLAG_BYTES, zeroUb);
+                }
+#endif
             }
             // Dispatch-ready counters: zero every launch so the AIC can wait for a plain aivNum bound.
-            const uint32_t readyInts = (static_cast<uint32_t>(params.expertPerRank) +
-                                        static_cast<uint32_t>(params.balanceSlots)) *
-                                        static_cast<uint32_t>(DFC_READY_FLAG_INTS);
+            const uint32_t listCap =
+                static_cast<uint32_t>(params.expertPerRank) + static_cast<uint32_t>(params.balanceSlots);
+            const uint32_t readyInts = listCap * static_cast<uint32_t>(DFC_READY_FLAG_INTS);
             AscendC::GlobalTensor<int32_t> readyGm;
             readyGm.SetGlobalBuffer(DispatchReadyAddr());
             for (uint32_t off = 0; off < readyInts; off += kZeroChunk) {
                 const uint32_t remain = readyInts - off;
                 AscendC::DataCopy(readyGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
             }
-            // Chunk-ready counters: same one-shot zeroing as the group counters, so the AIC's first chunk wait has a
-            // zero floor. The region only exists when the balance planner runs.
-            if (params.balance != 0U) {
-                const uint32_t chunkListCap = static_cast<uint32_t>(params.expertPerRank) +
-                                              static_cast<uint32_t>(params.balanceSlots);
-                const uint32_t chunkInts = static_cast<uint32_t>(
-                    zbal::dfc::DfcDispatchChunkBytes(params.maxOutputSize, chunkListCap) / sizeof(int32_t));
+
+            // Row-chunk ready counters: zero every launch so the AIC's row-sum wait is fresh.
+            if (params.balance != 0) {
+                const uint64_t chunkInts = DfcDispatchChunkBytes(params.maxOutputSize, listCap) / sizeof(int32_t);
                 AscendC::GlobalTensor<int32_t> chunkGm;
                 chunkGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchChunks));
-                for (uint32_t off = 0; off < chunkInts; off += kZeroChunk) {
-                    const uint32_t remain = chunkInts - off;
-                    AscendC::DataCopy(chunkGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+                for (uint64_t off = 0; off < chunkInts; off += kZeroChunk) {
+                    const uint64_t remain = chunkInts - off;
+                    AscendC::DataCopy(chunkGm[off], zeroUb,
+                                      remain > kZeroChunk ? kZeroChunk : static_cast<uint32_t>(remain));
                 }
             }
 
             // Reset the SwiGLU chunk counters and the per-AIC GMM2 progress slots here: every core's first
             // publication this launch then starts from zero and the combine's wait has a valid floor.
-            const uint64_t progressBytes = DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
-                                           DfcAlign512(static_cast<int64_t>(
-                                               zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
+            const uint64_t progressBytes =
+                DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
+                DfcAlign512(static_cast<int64_t>(zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
             const uint32_t progressInts = static_cast<uint32_t>(progressBytes / sizeof(int32_t));
             AscendC::GlobalTensor<int32_t> progressGm;
             progressGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrSwigluDone));
@@ -3188,7 +3299,7 @@ private:
         }
     }
 
-    // Prefill AcquireTokenCounts: SyncAll, read pub flag, publish moe GVA, aggregate counts, derive combine GVAs.
+    // Acquire the per-rank token counts and buffer addresses for this launch.
     CATLASS_DEVICE
     void AcquireTokenCounts(Params const &params)
     {
@@ -3211,10 +3322,10 @@ private:
         // (queue drain behind this lane's gather writes) versus the peer wait that follows it.
         int64_t publishStart = accountFront ? AscendC::GetSystemCycle() : 0;
 
-        // Publish local moe GVA: one 32B DataCopy carries GVA+flag, so remote CrossRankSync never sees the flag first.
-        ProfStart(params, ZBAL_PROF_DFC_PUBLISH_META);
+        // Publish the buffer addresses and generation flag together in the 64B slot.
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_PUBLISH_META);
         PublishMetaSlice(params);
-        ProfStop(params, ZBAL_PROF_DFC_PUBLISH_META);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_PUBLISH_META);
         const int64_t publishCycles = accountFront ? AscendC::GetSystemCycle() - publishStart : 0;
 
         // Read all ranks' metadata from own state window; no SyncAll, CrossRankSync's per-rank flag spin orders it.
@@ -3223,23 +3334,810 @@ private:
             const uint64_t syncCycles = static_cast<uint64_t>(AscendC::GetSystemCycle() - publishStart - publishCycles);
             zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 4,
                                       static_cast<uint64_t>(publishCycles), syncCycles, frontDrainCycles_,
-                                      frontPeerWaitCycles_);
+                                      frontPeerWaitCycles_, UINT64_MAX);
         }
+    }
 
-        // Combine GVA = cached moe GVA + aligned offsets; this fourth coc-layout copy must stay in lockstep.
-        {
-            uint64_t alignedMoe = Align512(static_cast<uint64_t>(params.maxOutputSize) *
-                                           (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512));
-            uint64_t mxScaleRow = MxScaleTensorRow(params.problemShape.k());
-            uint64_t alignedXScale8 = Align512(static_cast<uint64_t>(params.maxOutputSize) * mxScaleRow);
-            uint64_t alignedScale = Align512(static_cast<uint64_t>(params.maxOutputSize) * sizeof(float));
-            uint64_t combOff = alignedMoe + alignedXScale8 + alignedScale;
-            for (int32_t r = 0; r < params.EP; r++) {
-                remoteCombineGva_[r] = remoteMoeGva_[r] + combOff;
+    CATLASS_DEVICE static uint32_t CombineFirstAivSlices(uint32_t rows)
+    {
+        return CeilDiv(rows, zbal::dfc::DFC_RELAY_ROWS) / 2;
+    }
+
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    static constexpr uint32_t kRelayDraftReady = 1u;
+    static constexpr uint32_t kRelayTasksReady = 2u;
+    static_assert(sizeof(DfcRelaySignal) == DFC_STATE_RELAY_READY_STRIDE);
+    // The count window bounds global expert ids and the number of groups on any rank.
+    static_assert(DFC_STATE_CNT_GEN_OFFSET / sizeof(int32_t) <= UINT16_MAX);
+
+    CATLASS_DEVICE uint32_t RelayLaunchConfig(Params const &params) const
+    {
+        if constexpr (kUseAivGmm2Tiles && std::is_same_v<ElementC2, ElementD2>) {
+            return workspaceInfo.ptrRelay != nullptr && params.combineRelayEnabled;
+        }
+        return 0;
+    }
+
+    CATLASS_DEVICE void ResetRelaySignals(Params const &params)
+    {
+        if (workspaceInfo.ptrRelay == nullptr || coreIdx != 0) {
+            return;
+        }
+        constexpr uint32_t words_per_rank =
+            (DFC_STATE_RELAY_READY_STRIDE + DFC_STATE_RELAY_ACK_STRIDE) / sizeof(int32_t);
+        const uint32_t words = params.EP * words_per_rank;
+        auto zeros = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        AscendC::Duplicate(zeros, int32_t{0}, words);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::GlobalTensor<int32_t> flags;
+        flags.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+            GetZbalStateAddr(&epZbalContext_, params.rank, DFC_STATE_RELAY_READY_OFFSET)));
+        flags.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::DataCopy(flags, zeros, words);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    }
+
+    CATLASS_DEVICE GM_ADDR RelayReadySlot(uint32_t receiver, uint32_t source)
+    {
+        return GetZbalStateAddr(&epZbalContext_, receiver,
+                                DFC_STATE_RELAY_READY_OFFSET + source * DFC_STATE_RELAY_READY_STRIDE);
+    }
+
+    CATLASS_DEVICE GM_ADDR RelayAckSlot(uint32_t ranks, uint32_t source, uint32_t helper)
+    {
+        const uint64_t offset =
+            DFC_STATE_RELAY_READY_OFFSET + ranks * DFC_STATE_RELAY_READY_STRIDE + helper * DFC_STATE_RELAY_ACK_STRIDE;
+        return GetZbalStateAddr(&epZbalContext_, source, offset);
+    }
+
+    CATLASS_DEVICE void WriteRelaySlot(GM_ADDR addr, uint32_t first, uint32_t second)
+    {
+        auto slot = resource.ubBuf.template GetBufferByByte<uint32_t>(zbal::dfc::DFC_RELAY_SIGNAL_UB_OFFSET);
+        constexpr uint32_t words = 32 / sizeof(uint32_t);
+        slot.SetValue(0, first);
+        slot.SetValue(1, second);
+        for (uint32_t i = 2; i < words; ++i) {
+            slot.SetValue(i, 0);
+        }
+        AscendC::GlobalTensor<uint32_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(addr));
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(gm, slot, words);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    }
+
+    CATLASS_DEVICE uint64_t ReadRelaySlot(GM_ADDR addr)
+    {
+        constexpr uint32_t words = 32 / sizeof(uint32_t);
+        AscendC::LocalTensor<uint32_t> slot(AscendC::TPosition::VECIN, zbal::dfc::DFC_RELAY_SIGNAL_UB_OFFSET, words);
+        AscendC::GlobalTensor<uint32_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(addr));
+        gm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        AscendC::DataCopy(slot, gm, words);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
+        return static_cast<uint64_t>(slot.GetValue(0)) | (static_cast<uint64_t>(slot.GetValue(1)) << 32);
+    }
+
+    CATLASS_DEVICE void PublishRelayReady(Params const &params, uint32_t helper, uint32_t completed)
+    {
+        const auto addr = RelayReadySlot(helper, params.rank);
+        if (!relayAddressPublished_[helper]) {
+            const uint64_t c2 = reinterpret_cast<uint64_t>(workspaceInfo.ptrC2);
+            WriteRelaySlot(addr, static_cast<uint32_t>(c2), static_cast<uint32_t>(c2 >> 32));
+            // Confirm the remote address before publishing the ready signal on the next 32B block.
+            while (ReadRelaySlot(addr) != c2) {
+                SPIN_WAIT_CYCLES();
+            }
+            relayAddressPublished_[helper] = true;
+        }
+        WriteRelaySlot(addr + zbal::dfc::DFC_RELAY_READY_SIGNAL_OFFSET, crossRankFlagValue_, completed);
+    }
+
+    CATLASS_DEVICE void RefreshRelaySource(Params const &params, uint32_t source)
+    {
+        const auto addr = RelayReadySlot(params.rank, source);
+        const uint64_t signal = ReadRelaySlot(addr + zbal::dfc::DFC_RELAY_READY_SIGNAL_OFFSET);
+        if (static_cast<uint32_t>(signal) != crossRankFlagValue_) {
+            return;
+        }
+        if (relaySourceGva_[source] == 0) {
+            relaySourceGva_[source] = ReadRelaySlot(addr);
+        }
+        if (relaySourceGva_[source] != 0) {
+            relaySourceReady_[source] = max(relaySourceReady_[source], static_cast<uint32_t>(signal >> 32));
+        }
+    }
+
+    struct RelayInputTables {
+        __gm__ DfcRelayGroup *groups;
+        __gm__ DfcRelayRange *ranges;
+    };
+
+    struct RelayTaskTables {
+        __gm__ DfcRelayTask *outgoing;
+        __gm__ DfcRelayTask *incoming;
+    };
+
+    CATLASS_DEVICE void AddRelaySendTotals(const RelayTaskTables &tasks, uint32_t outgoing, uint32_t incoming,
+                                           uint64_t *sent) const
+    {
+        for (uint32_t i = 0; i < outgoing; ++i) {
+            const auto *task = &tasks.outgoing[i];
+            sent[task->dstRank] -= task->rows;
+        }
+        for (uint32_t i = 0; i < incoming; ++i) {
+            const auto *task = &tasks.incoming[i];
+            sent[task->dstRank] += task->rows;
+        }
+    }
+
+    CATLASS_DEVICE uint32_t RelayGroupCapacity(Params const &params) const
+    {
+        return params.expertPerRank + (BalanceEnabled(params) ? params.balanceSlots : 0);
+    }
+
+    CATLASS_DEVICE __gm__ uint32_t *RelayPlanningFlag(Params const &params, uint32_t slot) const
+    {
+        const DfcRelayLayout layout(params.EP);
+        const auto offset =
+            layout.PlanningFlags(RelayGroupCapacity(params)) + slot * zbal::dfc::DFC_RELAY_PLAN_FLAG_BYTES;
+        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrRelay + offset);
+    }
+
+    CATLASS_DEVICE void WaitRelayPlanningFlag(Params const &params, uint32_t slot, uint32_t ready) const
+    {
+        auto *flag = RelayPlanningFlag(params, slot);
+        while (ZbalStateFlagGet(flag) < ready) {
+            SPIN_WAIT_CYCLES();
+        }
+    }
+
+    CATLASS_DEVICE RelayTaskTables GetRelayTaskTables() const
+    {
+        auto *plan = reinterpret_cast<__gm__ DfcRelayPlan *>(workspaceInfo.ptrRelay);
+        return {plan->outgoing, plan->incoming};
+    }
+
+    CATLASS_DEVICE RelayInputTables GetRelayInputTables(Params const &params) const
+    {
+        const DfcRelayLayout layout(params.EP);
+        const uint32_t capacity = RelayGroupCapacity(params);
+        const auto base = workspaceInfo.ptrRelay;
+        return {reinterpret_cast<__gm__ DfcRelayGroup *>(base + layout.Groups(capacity)),
+                reinterpret_cast<__gm__ DfcRelayRange *>(base + layout.Ranges(capacity))};
+    }
+
+    CATLASS_DEVICE __gm__ uint32_t *RelayGroupCounts(Params const &params) const
+    {
+        const DfcRelayLayout layout(params.EP);
+        const auto offset = layout.GroupCounts(RelayGroupCapacity(params));
+        return reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrRelay + offset);
+    }
+
+    CATLASS_DEVICE uint32_t LoadRelayGroupCount(Params const &params) const
+    {
+        WaitRelayPlanningFlag(params, 0, kRelayDraftReady);
+        const uint32_t ranks = params.EP;
+        auto *counts = RelayGroupCounts(params);
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(counts), (ranks + 1) * sizeof(uint32_t));
+        return counts[ranks];
+    }
+
+    CATLASS_DEVICE void AddRelayGroup(Params const &params, const RelayInputTables &tables, uint32_t source,
+                                      uint32_t group, const DfcRelayGroup &info, const uint32_t *rows,
+                                      const uint32_t *offsets)
+    {
+        const uint32_t ranks = params.EP;
+        const uint32_t group_index = group * ranks + source;
+        tables.groups[group_index].rowBase = info.rowBase;
+        tables.groups[group_index].expertId = info.expertId;
+        uint32_t begin = 0;
+        for (uint32_t dst = 0; dst < ranks; ++dst) {
+            if (dst != source) {
+                auto *range = tables.ranges + group_index * ranks + dst;
+                range->begin = begin;
+                range->rows = rows[dst];
+                range->dstRow = offsets[dst];
+            }
+            begin += rows[dst];
+        }
+    }
+
+    CATLASS_DEVICE uint32_t WriteBalancedRelayInputs(Params const &params, const RelayInputTables &tables,
+                                                     __gm__ uint32_t *group_counts)
+    {
+        const uint32_t ranks = params.EP;
+        const uint32_t epr = params.expertPerRank;
+        const uint32_t slots = params.balanceSlots;
+        const auto layout = BalanceMakePlanLayout(ranks, epr, slots);
+        auto ub = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        // Reuse the Dispatch placement and group ordering with the already all-gathered counts.
+        BalanceLoadCounts(tokenPerExpert, ub, layout, ranks, epr);
+        BalanceSeedAlloc(ub, layout, ranks, epr);
+        bool overflow = false;
+        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceExperts, rankMaxOutputRows_, overflow);
+        uint32_t max_groups = 0;
+        for (uint32_t src = 0; src < ranks; ++src) {
+            BalanceBuildAllocMe(ub, layout, ranks, epr, src);
+            const uint32_t groups = BalanceBuildMyTables(ub, layout, ranks, epr, src, slots);
+            group_counts[src] = groups;
+            max_groups = max(max_groups, groups);
+            uint32_t row_base = 0;
+            for (uint32_t group = 0; group < groups; ++group) {
+                uint32_t remaining = rankMaxOutputRows_[src] - row_base;
+                uint32_t rows[DFC_MAX_EP];
+                uint32_t offsets[DFC_MAX_EP];
+                for (uint32_t dst = 0; dst < ranks; ++dst) {
+                    rows[dst] = min(static_cast<uint32_t>(ub(layout.stagingSrc + group * ranks + dst)), remaining);
+                    offsets[dst] = static_cast<uint32_t>(ub(layout.stagingOff + group * ranks + dst));
+                    remaining -= rows[dst];
+                }
+                const uint32_t expert = static_cast<uint32_t>(ub(layout.expertList + group * 4));
+                AddRelayGroup(params, tables, src, group, {row_base, expert}, rows, offsets);
+                row_base = rankMaxOutputRows_[src] - remaining;
+            }
+        }
+        return max_groups;
+    }
+
+    CATLASS_DEVICE void WriteIdentityRelayInputs(Params const &params, const RelayInputTables &tables,
+                                                 __gm__ uint32_t *group_counts)
+    {
+        const uint32_t ranks = params.EP;
+        const uint32_t epr = params.expertPerRank;
+        uint32_t prefix[DFC_MAX_EP] = {};
+        for (uint32_t src = 0; src < ranks; ++src) {
+            group_counts[src] = epr;
+            uint32_t row_base = 0;
+            for (uint32_t group = 0; group < epr; ++group) {
+                uint32_t remaining = rankMaxOutputRows_[src] - row_base;
+                uint32_t rows[DFC_MAX_EP];
+                uint32_t offsets[DFC_MAX_EP];
+                for (uint32_t dst = 0; dst < ranks; ++dst) {
+                    const uint32_t count = tokenPerExpert(tokenPerExpertLayout(dst, src, group));
+                    rows[dst] = min(count, remaining);
+                    offsets[dst] = prefix[dst];
+                    prefix[dst] += count;
+                    remaining -= rows[dst];
+                }
+                AddRelayGroup(params, tables, src, group, {row_base, src * epr + group}, rows, offsets);
+                row_base = rankMaxOutputRows_[src] - remaining;
             }
         }
     }
 
+    CATLASS_DEVICE void PrepareCombineRelay(Params const &params)
+    {
+        if (RelayLaunchConfig(params) == 0) {
+            return;
+        }
+        for (uint32_t rank = 0; rank < static_cast<uint32_t>(params.EP); ++rank) {
+            if (relayConfig_[rank] == 0) {
+                return;
+            }
+        }
+        relayEnabled_ = true;
+    }
+
+    CATLASS_DEVICE __gm__ DfcRelayAdaptiveDraft *GetAdaptiveRelayDraft(Params const &params, uint32_t group) const
+    {
+        return reinterpret_cast<__gm__ DfcRelayAdaptiveDraft *>(workspaceInfo.ptrRelay + sizeof(DfcRelayPlan)) + group;
+    }
+
+    CATLASS_DEVICE __gm__ DfcRelayTransfer *GetAdaptiveRelayTransfers(Params const &params, uint32_t group) const
+    {
+        const DfcRelayLayout layout(params.EP);
+        const auto offset =
+            layout.AdaptiveTransfers(RelayGroupCapacity(params)) + group * layout.AdaptiveTransferStride();
+        return reinterpret_cast<__gm__ DfcRelayTransfer *>(workspaceInfo.ptrRelay + offset);
+    }
+
+    CATLASS_DEVICE void PublishRelayInputs(Params const &params, const RelayInputTables &tables,
+                                           __gm__ uint32_t *shared_counts)
+    {
+        uint32_t groups = params.expertPerRank;
+        if (BalanceEnabled(params)) {
+            groups = WriteBalancedRelayInputs(params, tables, shared_counts);
+        } else {
+            WriteIdentityRelayInputs(params, tables, shared_counts);
+        }
+        const uint32_t ranks = params.EP;
+        shared_counts[ranks] = groups;
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(tables.groups), groups * ranks * sizeof(DfcRelayGroup));
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(tables.ranges), groups * ranks * ranks * sizeof(DfcRelayRange));
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(shared_counts), (ranks + 1) * sizeof(uint32_t));
+    }
+
+    CATLASS_DEVICE void SyncRelayInputSpan(uint64_t address, uint32_t bytes) const
+    {
+        // A group can start in the middle of a cache line.
+        const uint64_t aligned = address & ~uint64_t{63};
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(aligned), bytes + static_cast<uint32_t>(address - aligned));
+    }
+
+    CATLASS_DEVICE void BuildRelayGroup(Params const &params, const RelayInputTables &tables, uint32_t group,
+                                        const uint32_t *group_counts)
+    {
+        const uint32_t ranks = params.EP;
+        const auto *ranges = tables.ranges + group * ranks * ranks;
+        SyncRelayInputSpan(reinterpret_cast<uint64_t>(ranges), ranks * ranks * sizeof(*ranges));
+        auto *draft = GetAdaptiveRelayDraft(params, group);
+        auto *transfers = GetAdaptiveRelayTransfers(params, group);
+        auto links = resource.ubBuf.template GetBufferByByte<uint32_t>(0);
+        auto direct = resource.ubBuf.template GetBufferByByte<uint32_t>(DfcRelayBalancePlanner::kLinkBytes);
+        DfcRelayBalancePlanner planner(ranges, transfers, ranks, links, direct);
+        planner.Build(group, group_counts, draft);
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(transfers), draft->transferCount * sizeof(*transfers));
+        ZbalStateFlagSet(&draft->progress.ready, 0);
+    }
+
+    CATLASS_DEVICE void PlanCombineRelayGroups(Params const &params)
+    {
+        const uint32_t lane = ProfLane();
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, lane, ZBAL_PROF_DFC_COMBINE_RELAY_PLAN);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        const bool w2_offload = W2OffloadOn(params);
+        const uint32_t worker = w2_offload ? params.w2.CopyLaneIdx(params.aivNum, coreIdx) : coreIdx;
+        const uint32_t workers = w2_offload ? W2CopyAivNum(params) : coreNum;
+        const uint32_t ranks = params.EP;
+        const auto tables = GetRelayInputTables(params);
+        auto *shared_counts = RelayGroupCounts(params);
+        if (worker == 0) {
+            if (w2_offload) {
+                const uint32_t count_bytes = ranks * AlignUp(ranks * params.expertPerRank, 128u) * sizeof(int32_t);
+                DcciPlanTable(workspaceInfo.ptrTokenPerExpert, count_bytes);
+            }
+            PublishRelayInputs(params, tables, shared_counts);
+        }
+        if (w2_offload) {
+            // These workers no longer participate in routed SwiGLU. Let compute lanes run while drafts are built.
+            if (worker == 0) {
+                ZbalStateFlagSet(RelayPlanningFlag(params, 0), kRelayDraftReady);
+            } else {
+                WaitRelayPlanningFlag(params, 0, kRelayDraftReady);
+            }
+        } else {
+            AscendC::SyncAll<true>();
+        }
+
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(shared_counts), (ranks + 1) * sizeof(uint32_t));
+        relayGroupCount_ = shared_counts[ranks];
+        if (worker < relayGroupCount_) {
+            uint32_t group_counts[DFC_MAX_EP];
+            for (uint32_t rank = 0; rank < ranks; ++rank) {
+                group_counts[rank] = shared_counts[rank];
+            }
+            for (uint32_t group = worker; group < relayGroupCount_; group += workers) {
+                BuildRelayGroup(params, tables, group, group_counts);
+                if (w2_offload) {
+                    ZbalStateFlagSet(RelayPlanningFlag(params, group + 1), kRelayDraftReady);
+                }
+            }
+        }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, lane, ZBAL_PROF_DFC_COMBINE_RELAY_PLAN);
+    }
+
+    struct RelayTaskBudget {
+        uint8_t outgoing[DFC_MAX_EP];
+        uint8_t incoming[DFC_MAX_EP];
+        static_assert(DFC_RELAY_MAX_TASKS <= UINT8_MAX);
+
+        CATLASS_DEVICE void Reset(uint32_t ranks)
+        {
+            for (uint32_t rank = 0; rank < ranks; ++rank) {
+                outgoing[rank] = 0;
+                incoming[rank] = 0;
+            }
+        }
+    };
+
+    CATLASS_DEVICE uint32_t ReserveRelayPrefix(__gm__ const DfcRelayTransfer *transfers, uint32_t count,
+                                               RelayTaskBudget &budget) const
+    {
+        constexpr uint32_t kTransfersPerBatch = 16;
+        uint32_t accepted = 0;
+        for (; accepted < count; ++accepted) {
+            if (accepted % kTransfersPerBatch == 0) {
+                const uint32_t records = min(kTransfersPerBatch, count - accepted);
+                SyncRelayInputSpan(reinterpret_cast<uint64_t>(transfers + accepted),
+                                   records * sizeof(DfcRelayTransfer));
+            }
+            const uint32_t source = transfers[accepted].source;
+            const uint32_t helper = transfers[accepted].helper;
+            if (budget.outgoing[source] == DFC_RELAY_MAX_TASKS || budget.incoming[helper] == DFC_RELAY_MAX_TASKS) {
+                break;
+            }
+            ++budget.outgoing[source];
+            ++budget.incoming[helper];
+        }
+        return accepted;
+    }
+
+    CATLASS_DEVICE void AppendAdaptiveRelayTasks(Params const &params, const RelayInputTables &tables, uint32_t group,
+                                                 __gm__ const DfcRelayTransfer *transfers, uint32_t count)
+    {
+        const uint32_t ranks = params.EP;
+        const uint64_t row_bytes = static_cast<uint64_t>(params.problemShape.k()) * sizeof(ElementD2);
+        const bool w2_offload = W2OffloadOn(params);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto *transfer = transfers + i;
+            const uint32_t source = transfer->source;
+            const uint32_t helper = transfer->helper;
+            if (source != params.rank && helper != params.rank) {
+                continue;
+            }
+            const bool outgoing = source == params.rank;
+            auto *task =
+                outgoing ? relayTasks_.outgoing + relayOutgoingCount_++ : relayTasks_.incoming + relayIncomingCount_++;
+            const uint32_t destination = transfer->destination;
+            const uint32_t group_index = group * ranks + source;
+            const auto *info = tables.groups + group_index;
+            const auto *range = tables.ranges + group_index * ranks + destination;
+            if (w2_offload) {
+                SyncRelayInputSpan(reinterpret_cast<uint64_t>(info), sizeof(*info));
+                SyncRelayInputSpan(reinterpret_cast<uint64_t>(range), sizeof(*range));
+            }
+            const uint32_t first = transfer->groupRow;
+            task->srcOffset = (static_cast<uint64_t>(info->rowBase) + first) * row_bytes;
+            task->dstOffset = (static_cast<uint64_t>(range->dstRow) + first - range->begin) * row_bytes;
+            task->group = static_cast<uint16_t>(group);
+            task->expertId = static_cast<uint16_t>(info->expertId);
+            task->groupRow = first;
+            task->rows = transfer->rows;
+            task->peerRank = static_cast<uint16_t>(outgoing ? helper : source);
+            task->dstRank = static_cast<uint16_t>(destination);
+        }
+    }
+
+    CATLASS_DEVICE void PackAdaptiveRelayGroup(Params const &params, uint32_t group,
+                                               __gm__ DfcRelayAdaptiveDraft *draft, RelayTaskBudget &budget)
+    {
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(draft), sizeof(*draft));
+        const auto *transfers = GetAdaptiveRelayTransfers(params, group);
+        const auto tables = GetRelayInputTables(params);
+        const uint32_t accepted_peak = ReserveRelayPrefix(transfers, draft->peakCount, budget);
+        AppendAdaptiveRelayTasks(params, tables, group, transfers, accepted_peak);
+        if (accepted_peak == draft->peakCount) {
+            const auto *refinements = transfers + draft->peakCount;
+            const uint32_t accepted = ReserveRelayPrefix(refinements, draft->transferCount - draft->peakCount, budget);
+            AppendAdaptiveRelayTasks(params, tables, group, refinements, accepted);
+        }
+    }
+
+    CATLASS_DEVICE void SyncRelayTaskSpan(__gm__ DfcRelayTask *tasks, uint32_t begin, uint32_t end) const
+    {
+        if (begin == end) {
+            return;
+        }
+        constexpr uint32_t tasks_per_line = 64 / sizeof(DfcRelayTask);
+        const uint32_t aligned = begin / tasks_per_line * tasks_per_line;
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(tasks + aligned), (end - aligned) * sizeof(DfcRelayTask));
+    }
+
+    CATLASS_DEVICE void PublishAdaptiveRelayGroup(Params const &params, uint32_t group, RelayTaskBudget &budget)
+    {
+        const bool w2_offload = W2OffloadOn(params);
+        if (w2_offload) {
+            WaitRelayPlanningFlag(params, group + 1, kRelayDraftReady);
+        }
+        const uint32_t outgoing_begin = relayOutgoingCount_;
+        const uint32_t incoming_begin = relayIncomingCount_;
+        auto *draft = GetAdaptiveRelayDraft(params, group);
+        // Admitting tasks in group order lets this group's Combine proceed independently of later groups.
+        PackAdaptiveRelayGroup(params, group, draft, budget);
+        SyncRelayTaskSpan(relayTasks_.outgoing, outgoing_begin, relayOutgoingCount_);
+        SyncRelayTaskSpan(relayTasks_.incoming, incoming_begin, relayIncomingCount_);
+        draft->progress.outgoingEnd = relayOutgoingCount_;
+        draft->progress.incomingEnd = relayIncomingCount_;
+        ZbalStateFlagSet(&draft->progress.ready, kRelayTasksReady);
+        if (w2_offload) {
+            ZbalStateFlagSet(RelayPlanningFlag(params, group + 1), kRelayTasksReady);
+        }
+    }
+
+    CATLASS_DEVICE void LoadAdaptiveRelayGroup(Params const &params, uint32_t group)
+    {
+        auto *progress = &GetAdaptiveRelayDraft(params, group)->progress;
+        if (W2OffloadOn(params)) {
+            WaitRelayPlanningFlag(params, group + 1, kRelayTasksReady);
+            zbal::dcciCacheline(&progress->ready);
+        } else {
+            while (ZbalStateFlagGet(&progress->ready) != kRelayTasksReady) {
+                SPIN_WAIT_CYCLES();
+            }
+        }
+        SyncRelayTaskSpan(relayTasks_.outgoing, relayOutgoingCount_, progress->outgoingEnd);
+        relayOutgoingCount_ = progress->outgoingEnd;
+        relayIncomingCount_ = progress->incomingEnd;
+    }
+
+    CATLASS_DEVICE uint32_t PrepareRelayCombineGroup(Params const &params, uint32_t group, RelayTaskBudget &budget)
+    {
+        if (coreIdx == 0) {
+            PublishAdaptiveRelayGroup(params, group, budget);
+        } else {
+            LoadAdaptiveRelayGroup(params, group);
+        }
+        return relayOutgoingCount_;
+    }
+
+    CATLASS_DEVICE void StartRelayWorker(Params const &params)
+    {
+        static_assert(L1TileShape2::M % DFC_RELAY_ROWS == 0);
+        static_assert(sizeof(ElementD2) == sizeof(uint16_t));
+        SyncRelayTaskSpan(relayTasks_.incoming, 0, relayIncomingCount_);
+        const uint32_t hidden = params.problemShape.k();
+        const uint32_t cols = CeilDiv(hidden, zbal::dfc::DFC_RELAY_COLS);
+        const uint32_t lane = W2WorkLaneIdx(params);
+        for (uint32_t i = 0; i < relayIncomingCount_; ++i) {
+            const auto *task = &relayTasks_.incoming[i];
+            const uint64_t tiles = static_cast<uint64_t>(task->rows / DFC_RELAY_ROWS) * cols;
+            relayProgress_[i] = lane;
+            relaySourceGva_[task->peerRank] = 0;
+            relaySourceReady_[task->peerRank] = 0;
+            relayPending_ += lane < tiles;
+        }
+        if (relayPending_ != 0) {
+            relayWorkerStarted_ = true;
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+
+    CATLASS_DEVICE bool HasRelayNotifications() const
+    {
+        return coreIdx == 0 && relayNotifyCursor_ < relayOutgoingCount_;
+    }
+
+    CATLASS_DEVICE void PublishRelayGroups(Params const &params, uint32_t completed)
+    {
+        if (!HasRelayNotifications()) {
+            return;
+        }
+        while (relayNotifyCursor_ < relayOutgoingCount_) {
+            const auto *task = &relayTasks_.outgoing[relayNotifyCursor_];
+            if (task->group >= completed) {
+                break;
+            }
+            PublishRelayReady(params, task->peerRank, completed);
+            ++relayNotifyCursor_;
+        }
+    }
+
+    CATLASS_DEVICE bool TryCombineRelay(Params const &params)
+    {
+        if (relayPending_ == 0) {
+            return false;
+        }
+        const uint32_t hidden = params.problemShape.k();
+        const uint32_t cols = CeilDiv(hidden, zbal::dfc::DFC_RELAY_COLS);
+        const uint32_t tasks = relayIncomingCount_;
+        const uint32_t start = relayTaskCursor_;
+        bool checked = false;
+        for (uint32_t n = 0; n < tasks; ++n) {
+            const uint32_t i = (start + n) % tasks;
+            const auto *task = &relayTasks_.incoming[i];
+            const uint64_t tile = relayProgress_[i];
+            const uint64_t tiles = static_cast<uint64_t>(task->rows / DFC_RELAY_ROWS) * cols;
+            if (tile >= tiles) {
+                continue;
+            }
+            const uint32_t source = task->peerRank;
+            if (relaySourceReady_[source] <= task->group) {
+                if (checked) {
+                    continue;
+                }
+                checked = true;
+                EndRelayCopyTrace(params);
+                RefreshRelaySource(params, source);
+                if (relaySourceReady_[source] <= task->group) {
+                    continue;
+                }
+            }
+            BeginRelayCopyTrace(params, task);
+            CopyRelayTile(task, relaySourceGva_[source], tile, hidden, cols);
+            relayTaskCursor_ = (i + 1) % tasks;
+            relayProgress_[i] += W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
+            relayPending_ -= relayProgress_[i] >= tiles;
+            return true;
+        }
+        relayTaskCursor_ = (start + 1) % tasks;
+        return false;
+    }
+
+    CATLASS_DEVICE void CopyRelayTile(__gm__ const DfcRelayTask *task, uint64_t sourceGva, uint64_t tile,
+                                      uint32_t hidden, uint32_t cols)
+    {
+        constexpr uint32_t tileCols = zbal::dfc::DFC_RELAY_COLS;
+        constexpr uint32_t copyBlockElems = 32 / sizeof(ElementD2);
+        const uint32_t col = static_cast<uint32_t>(tile % cols) * tileCols;
+        const uint32_t width = min(tileCols, hidden - col);
+        const uint64_t offset = ((tile / cols) * DFC_RELAY_ROWS * hidden + col) * sizeof(ElementD2);
+        AscendC::GlobalTensor<ElementD2> src;
+        AscendC::GlobalTensor<ElementD2> dst;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ ElementD2 *>(sourceGva + task->srcOffset + offset));
+        dst.SetGlobalBuffer(
+            reinterpret_cast<__gm__ ElementD2 *>(remoteCombineGva_[task->dstRank] + task->dstOffset + offset));
+        src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+        const auto event = relayPing_ ? EVENT_ID1 : EVENT_ID0;
+        const uint32_t ubOffset = zbal::dfc::DFC_RELAY_UB_OFFSET + relayPing_ * zbal::dfc::DFC_RELAY_TILE_BYTES;
+        auto slot = resource.ubBuf.template GetBufferByByte<ElementD2>(ubOffset);
+        relayPing_ = !relayPing_;
+        const uint32_t stride = (hidden - width) / copyBlockElems;
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+        if (stride <= UINT16_MAX) {
+            const uint16_t blocks = width / copyBlockElems;
+            const uint16_t gap = static_cast<uint16_t>(stride);
+            AscendC::DataCopy(slot, src, AscendC::DataCopyParams{DFC_RELAY_ROWS, blocks, gap, 0});
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+            AscendC::DataCopy(dst, slot, AscendC::DataCopyParams{DFC_RELAY_ROWS, blocks, 0, gap});
+        } else {
+            for (uint32_t row = 0; row < DFC_RELAY_ROWS; ++row) {
+                AscendC::DataCopy(slot[row * width], src[static_cast<uint64_t>(row) * hidden], width);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(event);
+            for (uint32_t row = 0; row < DFC_RELAY_ROWS; ++row) {
+                AscendC::DataCopy(dst[static_cast<uint64_t>(row) * hidden], slot[row * width], width);
+            }
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(event);
+    }
+
+    CATLASS_DEVICE __gm__ const DfcRelayTask *FindRelayTileTask(uint32_t begin, uint32_t end, uint32_t row) const
+    {
+        // Every assigned interval covers complete 16-row epilogue slices inside a single destination's segment.
+        for (uint32_t i = begin; i < end; ++i) {
+            const auto *task = &relayTasks_.outgoing[i];
+            if (row >= task->groupRow && row - task->groupRow < task->rows) {
+                return task;
+            }
+        }
+        return nullptr;
+    }
+
+    CATLASS_DEVICE void BeginRelayCopyTrace(Params const &params, __gm__ const DfcRelayTask *task)
+    {
+        if (params.profBuf == nullptr || params.profTracePerCore <= ZBAL_PROFILING_DEVICE_TRACE_OFF) {
+            return;
+        }
+        const uint32_t identity =
+            (static_cast<uint32_t>(task->peerRank) << ZBAL_DFC_RELAY_PROF_SOURCE_SHIFT) | task->expertId;
+        if (relayTraceIdentity_ == identity) {
+            return;
+        }
+        EndRelayCopyTrace(params);
+        relayTraceIdentity_ = identity;
+        relayTraceStart_ = AscendC::GetSystemCycle();
+    }
+
+    CATLASS_DEVICE void EndRelayCopyTrace(Params const &params)
+    {
+        const uint32_t identity = relayTraceIdentity_;
+        if (identity == UINT32_MAX) {
+            return;
+        }
+        relayTraceIdentity_ = UINT32_MAX;
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        const uint64_t drained = AscendC::GetSystemCycle();
+
+        const uint64_t laneBase = ProfLane() * params.profTracePerCore;
+        auto *index = params.profBuf + laneBase + ZBAL_PROFILING_DEVICE_IDX_OFF;
+        zbal::dcciCacheline(index);
+        const uint64_t lastIndex = *index;
+        const uint64_t first =
+            lastIndex < ZBAL_PROFILING_DEVICE_TRACE_OFF ? ZBAL_PROFILING_DEVICE_TRACE_OFF : lastIndex + 1;
+        constexpr uint32_t words = 3;
+        // Reserve the whole record and leave room for the enclosing phase's end.
+        if (first >= params.profTracePerCore || params.profTracePerCore - first <= words) {
+            return;
+        }
+        constexpr uint64_t frame = static_cast<uint64_t>(ZBAL_PROF_DFC_COMBINE_RELAY_HELPER)
+                                   << ZBAL_PROFILING_FRAME_SHIFT;
+        constexpr uint64_t endBit = uint64_t{1} << ZBAL_PROFILING_BE_SHIFT;
+        auto *buffer = params.profBuf + laneBase + first;
+        buffer[0] = frame | relayTraceStart_;
+        buffer[1] = identity;
+        buffer[2] = frame | endBit | drained;
+
+        constexpr uint64_t wordsPerLine = 64 / sizeof(uint64_t);
+        const uint64_t aligned = (laneBase + first) / wordsPerLine * wordsPerLine;
+        const uint64_t end = laneBase + first + words;
+        AscendC::PipeBarrier<PIPE_ALL>();
+        DcciPlanTable(reinterpret_cast<GM_ADDR>(params.profBuf + aligned), (end - aligned) * sizeof(uint64_t));
+        *index = first + words - 1;
+        zbal::dcciCacheline(index);
+    }
+
+    CATLASS_DEVICE void RunCombineRelay(Params const &params)
+    {
+        if (HasRelayNotifications()) {
+            // GMM2 progress is the floor of the per-AIC retired-round slots, the same channel CombineWaitGmm2Group reads.
+            auto *base = reinterpret_cast<__gm__ uint32_t *>(workspaceInfo.ptrSwigluDone + DFC_GMM2_PROGRESS_OFFSET);
+            const uint32_t aicNum = params.aivNum / 2U;
+            uint32_t completed = 0xFFFFFFFFU;
+            for (uint32_t c = 0; c < aicNum; ++c) {
+                const uint32_t retired = ReadWorkspaceFlag(base + static_cast<int64_t>(c) * DFC_GMM2_PROGRESS_WORDS);
+                completed = retired < completed ? retired : completed;
+            }
+            PublishRelayGroups(params, completed);
+        }
+        StartRelayWorker(params);
+        while (relayPending_ != 0) {
+            if (!TryCombineRelay(params)) {
+                EndRelayCopyTrace(params);
+                SPIN_WAIT_CYCLES();
+            }
+        }
+    }
+
+    CATLASS_DEVICE void DrainCombineRelay(Params const &params)
+    {
+        EndRelayCopyTrace(params);
+        if (relayWorkerStarted_) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+
+    CATLASS_DEVICE void WaitRelayAck(Params const &params, uint32_t helper)
+    {
+        const auto slot = RelayAckSlot(params.EP, params.rank, helper);
+        while (static_cast<uint32_t>(ReadRelaySlot(slot)) != crossRankFlagValue_) {
+            SPIN_WAIT_CYCLES();
+        }
+    }
+
+    CATLASS_DEVICE void WaitRelayAcks(Params const &params)
+    {
+        bool confirmed[DFC_MAX_EP] = {};
+        for (uint32_t i = 0; i < relayOutgoingCount_; ++i) {
+            const uint32_t helper = relayTasks_.outgoing[i].peerRank;
+            if (confirmed[helper]) {
+                continue;
+            }
+            WaitRelayAck(params, helper);
+            confirmed[helper] = true;
+        }
+    }
+
+    CATLASS_DEVICE void PublishRelayTaskAcks(Params const &params, __gm__ const DfcRelayTask *tasks, uint32_t count,
+                                             bool *acknowledged)
+    {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t source = tasks[i].peerRank;
+            if (acknowledged[source]) {
+                continue;
+            }
+            WriteRelaySlot(RelayAckSlot(params.EP, source, params.rank), crossRankFlagValue_, 0);
+            acknowledged[source] = true;
+        }
+    }
+
+    CATLASS_DEVICE void PublishRelayAcks(Params const &params)
+    {
+        if (!W2OffloadOn(params) && relayIncomingCount_ == 0) {
+            return;
+        }
+        // Both subblocks must finish their receiver probes before acknowledging this rank's writes.
+        // W2 copy lanes join this barrier without loading any Combine task lists.
+        AscendC::SyncAll<true>();
+        if (coreIdx != 0 || relayIncomingCount_ == 0) {
+            return;
+        }
+        // The incoming list can interleave tasks from different sources. Acknowledge each source once.
+        bool acknowledged[DFC_MAX_EP] = {};
+        PublishRelayTaskAcks(params, relayTasks_.incoming, relayIncomingCount_, acknowledged);
+    }
+#endif
 
     CATLASS_DEVICE
     void DispatchAndCombine(Params const &params)
@@ -3249,6 +4147,9 @@ private:
 
         // Scenario seams: count-source preamble, dispatch stage, count acquisition; these are the prefill protocol.
         CountSourcePreamble(params);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        ResetRelaySignals(params);
+#endif
 
         // WAW barrier: core 1 zeroes counts while MOE writes them; SyncAll<true> drains all pipes first.
         AscendC::SyncAll<true>();
@@ -3258,9 +4159,9 @@ private:
         uint64_t moeWsOff = params.moeWorkspaceOffset;
 
         //---initRouting------
-        ProfStart(params, ZBAL_PROF_DFC_INIT_ROUTING);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_INIT_ROUTING);
         ScenarioPolicy::DispatchStage::template Run<ElementD2>(params, workspaceInfo, localTokenPerExpert, moeWsOff);
-        ProfStop(params, ZBAL_PROF_DFC_INIT_ROUTING);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_INIT_ROUTING);
 
         // Set the early-release flag after the routed quant mirrors x into shared-A.
         if (params.sharedExpert != 0) {
@@ -3268,7 +4169,7 @@ private:
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_MTE3>(sharedQuantFlag_);
         }
 
-        ProfStart(params, ZBAL_PROF_DFC_CROSS_RANK_SYNC);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_CROSS_RANK_SYNC);
         AcquireTokenCounts(params);
 
         const bool accountFrontTail = params.profBuf != nullptr && coreIdx == 0;
@@ -3290,18 +4191,16 @@ private:
 
         // Prefill expert-balance plan on core 0
         if constexpr (ScenarioPolicy::kExpertBalance) {
-            if (params.balance != 0U && coreIdx == 0) {
+            if (params.balance != 0 && coreIdx == 0) {
                 AscendC::LocalTensor<int32_t> planUb = resource.ubBuf.template GetBufferByByte<int32_t>(0);
                 uint64_t planPhase[11] = {0};
                 BalanceDecideAndWritePlan(
-                    tokenPerExpert, planUb,
-                    workspaceInfo.ptrPlanExpertList, workspaceInfo.ptrPlanListCumsum,
-                    workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff,
-                    workspaceInfo.ptrPlanKeepRows, workspaceInfo.ptrPlanMeta,
-                    static_cast<uint32_t>(params.EP), static_cast<uint32_t>(params.expertPerRank),
-                    params.rank, static_cast<uint32_t>(params.balanceSlots),
-                    params.maxOutputSize, params.profBuf != nullptr ? planPhase : nullptr);
-
+                    tokenPerExpert, planUb, workspaceInfo.ptrPlanExpertList, workspaceInfo.ptrPlanListCumsum,
+                    workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff, workspaceInfo.ptrPlanKeepRows,
+                    workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
+                    static_cast<uint32_t>(params.expertPerRank), params.rank,
+                    static_cast<uint32_t>(params.balanceSlots), static_cast<uint32_t>(params.balanceExperts),
+                    params.balance, rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are
                 // foreign (slot >= 0), i.e. how many experts the planner actually migrated in, not the slot budget.
                 if (params.profBuf != nullptr) {
@@ -3310,18 +4209,18 @@ private:
                     for (uint32_t g = 0; g < listLen; ++g) {
                         foreign += PlanSlot(params, g) >= 0 ? 1U : 0U;
                     }
-                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 1,
-                                              listLen, foreign, params.maxOutputSize);
+                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 1, listLen,
+                                              foreign, params.maxOutputSize, UINT64_MAX, UINT64_MAX);
                     // Tags 6/7: planner sub-stage cycles (counts / L1 / quota / seed / L2 / stats / gate / allocMe /
                     // tables / write-out), so a change can be attributed without another probe build.
                     uint64_t pc[10];
                     for (uint32_t i = 0; i < 10; ++i) {
                         pc[i] = planPhase[i + 1] - planPhase[i];
                     }
-                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 6,
-                                              pc[0], pc[1], pc[2], pc[3], pc[4]);
-                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 7,
-                                              pc[5], pc[6], pc[7], pc[8], pc[9]);
+                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 6, pc[0],
+                                              pc[1], pc[2], pc[3], pc[4]);
+                    zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 7, pc[5],
+                                              pc[6], pc[7], pc[8], pc[9]);
                 }
             }
         }
@@ -3330,38 +4229,19 @@ private:
         if (accountFrontTail) {
             const uint64_t planCycles = static_cast<uint64_t>(AscendC::GetSystemCycle() - frontTailStart);
             zbal::ZBAL_PROF_DUMP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), __LINE__, 5,
-                                      frontBarrierCycles_, cumsumCycles, planCycles);
+                                      frontBarrierCycles_, cumsumCycles, planCycles, UINT64_MAX, UINT64_MAX);
         }
-        ProfStop(params, ZBAL_PROF_DFC_CROSS_RANK_SYNC);
-
-        // Pull partition: lane c serves source c % EP, slice c / EP of pullQ lanes, avoiding per-row serialization.
-        // The dense compute-lane id keeps the partition gap-free when the tail
-        // blocks are dedicated to the w2 copy.
-        const uint32_t R = static_cast<uint32_t>(params.EP);
-        const uint32_t pullLaneIdx = W2WorkLaneIdx(params);
-        const uint32_t pullSrc = pullLaneIdx % R;
-        const uint32_t pullSlice = pullLaneIdx / R;
-        const uint32_t pullLaneNum = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
-        const uint32_t pullQ = ResolvePullSlices(params);
-        const bool pullSliced = ScenarioPolicy::kMultiCorePull && pullLaneNum >= R && pullQ > 1;
-
-        // Per-rank source-offset accumulator: each lane tracks one rank's cumulative offset, avoiding GM table lookups.
-        int32_t prevSum = 0;
-        if (pullLaneIdx < params.EP) {
-            prevSum = eprCumsum(pullLaneIdx * params.expertPerRank);
-        } else if (pullSliced) {
-            prevSum = eprCumsum(static_cast<int32_t>(pullSrc) * params.expertPerRank);
-        }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_CROSS_RANK_SYNC);
 
         // The per-group grid barrier became per-lane ready counters; this is the one dispatch barrier left: every
         // lane's cumsum and plan tables must be in GM before any lane pulls.
-        ProfStart(params, ZBAL_PROF_DFC_DISPATCH_BARRIER);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_BARRIER);
         AscendC::SyncAll<true>();
-        ProfStop(params, ZBAL_PROF_DFC_DISPATCH_BARRIER);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_BARRIER);
 
         // Drop the stale L2 line before this core's first plan read, or the pull gathers another group's rows.
         if constexpr (ScenarioPolicy::kExpertBalance) {
-            if (params.balance != 0U) {
+            if (params.balance != 0) {
                 DcciPlanTables(params);
             }
         }
@@ -3373,62 +4253,32 @@ private:
         [[maybe_unused]] uint32_t prologueStartCore = 0;
 #endif
 
-        ProfStart(params, ZBAL_PROF_DFC_DISPATCH);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
         if (W2IsCopyLane(params)) {
             W2CopyAllGroups(params);
         } else if (BalanceEnabled(params)) {
             DispatchPullBalanced(params);
         } else {
-            for (int32_t groupIdx = 0; groupIdx < params.expertPerRank; ++groupIdx) {
-                uint32_t currentM = cumsumMM((params.EP - 1) * params.expertPerRank + groupIdx);
-                if (pullSliced) {
-                    // Rows split evenly, remainder over the low slices
-                    if (pullSlice < pullQ) {
-                        const int32_t srcBaseRow = static_cast<int32_t>(pullSrc - 1) * params.expertPerRank + groupIdx;
-                        uint32_t rowStart = prevGroupSum1 + (pullSrc == 0 ? 0 : cumsumMM(srcBaseRow));
-                        if (rowStart < params.maxOutputSize) {
-                            uint32_t rows = tokenPerExpert(tokenPerExpertLayout(pullSrc, params.rank, groupIdx));
-                            if (rowStart + rows > params.maxOutputSize) {
-                                rows = params.maxOutputSize - rowStart;
-                            }
-                            uint32_t rowSrc = prevSum;
-                            prevSum += rows;
-                            const uint32_t per = rows / pullQ;
-                            const uint32_t rem = rows % pullQ;
-                            const uint32_t begin = pullSlice * per + (pullSlice < rem ? pullSlice : rem);
-                            const uint32_t cnt = per + (pullSlice < rem ? 1U : 0U);
-                            if (cnt > 0) {
-                                PullIdentitySegment(params, rowStart + begin, rowSrc + begin, pullSrc, cnt);
-                            }
-                        }
-                    }
-                } else {
-                    const uint32_t pullStride = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
-                    for (int32_t dstEpIdx = static_cast<int32_t>(pullLaneIdx); dstEpIdx < params.EP;
-                         dstEpIdx += static_cast<int32_t>(pullStride)) {
-                        // A lane serving several ranks (EP > coreNum) restarts the row accumulator per rank.
-                        prevSum = eprCumsum(dstEpIdx * params.expertPerRank);
-
-                        const int32_t srcBaseRow = (dstEpIdx - 1) * params.expertPerRank + groupIdx;
-                        uint32_t rowStart = prevGroupSum1 + (dstEpIdx == 0 ? 0 : cumsumMM(srcBaseRow));
-                        if (rowStart < params.maxOutputSize) {
-                            uint32_t rows = tokenPerExpert(tokenPerExpertLayout(dstEpIdx, params.rank, groupIdx));
-                            if (rowStart + rows > params.maxOutputSize) {
-                                rows = params.maxOutputSize - rowStart;
-                            }
-                            uint32_t rowSrc = prevSum;
-                            prevSum += rows;
-                            PullIdentitySegment(params, rowStart, rowSrc, static_cast<uint32_t>(dstEpIdx), rows);
-                        }
-                    }
-                }
+            const uint32_t ranks = static_cast<uint32_t>(params.EP);
+            const auto pull = GetDispatchPullPartition(params, ranks);
+            uint32_t sourceRows[DFC_MAX_EP];
+            for (uint32_t peer = pull.firstPeer; peer < ranks; peer += pull.peerStride) {
+                sourceRows[peer] = eprCumsum(peer * params.expertPerRank);
+            }
+            const uint32_t groups = static_cast<uint32_t>(params.expertPerRank);
+            for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
+                const uint32_t currentM = cumsumMM((ranks - 1) * params.expertPerRank + groupIdx);
+                DispatchPullIdentityGroup(params, groupIdx, prevGroupSum1, pull, sourceRows);
                 // Same settle-then-bump as the balanced pull: the drain retires this lane's copies, then the counter.
-                ProfStart(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                           ZBAL_PROF_DFC_DISPATCH_DRAIN);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                ProfStop(params, ZBAL_PROF_DFC_DISPATCH_DRAIN);
+                zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                          ZBAL_PROF_DFC_DISPATCH_DRAIN);
                 AddDispatchReady(groupIdx);
                 RelayDispatchNotify(params, groupIdx);
+                DumpDispatchTokenCount(params, groupIdx, prevGroupSum1);
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {
@@ -3437,9 +4287,11 @@ private:
 #endif
                 prevGroupSum1 += currentM;
             }
-            RelayDispatchDrain(params, static_cast<uint32_t>(params.expertPerRank));
-        }  // identity pull (else of the balanced pull)
-        ProfStop(params, ZBAL_PROF_DFC_DISPATCH);
+            RelayDispatchDrain(params, groups);
+        } // identity pull (else of the balanced pull)
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
+        // Both dispatch paths funnel through PullTokenSegment, so every lane's receive total is complete here.
+        DumpDispatchRecvTotals(params);
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
 
         if constexpr (kIsW4A8) {
@@ -3459,6 +4311,9 @@ private:
             }
         }
 
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        PrepareCombineRelay(params);
+#endif
         uint32_t n2 = params.problemShape.k();
 
         // MX fp8: SwiGLU requant writes per-32 e8m0 rows to gmXScale2 instead of the fp32 perTokenScale2 row.
@@ -3481,6 +4336,8 @@ private:
             BalanceEnabled(params) ? reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt) : nullptr,
             BalanceEnabled(params) ? reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanEntrySrcOff) : nullptr,
             BalanceEnabled(params) ? static_cast<int32_t>(PlanGroupCount(params)) : 0};
+        // Combine send records: the epilogue adds this lane's per-destination rows for each expert it writes.
+        epilogueParams.groupRowsByRank = params.profBuf != nullptr ? combineGroupSendRows_ : nullptr;
 
         uint32_t n = params.problemShape.n();
         BlockEpilogue2 blockEpilogue2(resource, epilogueParams);
@@ -3525,13 +4382,19 @@ private:
             // Signal the shared GMM2.
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(DFC_SHARED_SWIGLU_GMM2_FLAG_ID);
         }
-        const uint32_t balGroups = BalanceEnabled(params) ? PlanGroupCount(params)
-                                                          : static_cast<uint32_t>(params.expertPerRank);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if (relayEnabled_ && (!W2OffloadOn(params) || w2CopyLane)) {
+            // Regular lanes plan while GMM1 runs. With offload, the copy lanes plan after staging their weights.
+            PlanCombineRelayGroups(params);
+        }
+#endif
+        const uint32_t balGroups =
+            BalanceEnabled(params) ? PlanGroupCount(params) : static_cast<uint32_t>(params.expertPerRank);
         const uint32_t nChunks = SwiGLUChunkCount(balGroups);
         const uint32_t half = nChunks / 2;
         uint32_t chunkRow[DFC_SWIGLU_CHUNKS + 1];
         SwiGLUChunkRows(params, balGroups, nChunks, chunkRow);
-        ProfStart(params, ZBAL_PROF_DFC_SWIGLU);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
         for (uint32_t c = 0; !w2CopyLane && c < nChunks; ++c) {
             const uint32_t rowStart = chunkRow[c];
             const uint32_t dequantLen = chunkRow[c + 1] - rowStart;
@@ -3542,7 +4405,7 @@ private:
                 SwigluWaitGmm1(params);
                 AscendC::SyncAll<true>();
             }
-            ProfStart(params, ZBAL_PROF_DFC_SWIGLU_WORK);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WORK);
             if (dequantLen > 0) {
                 MatrixCoord offsetC{rowStart, 0};
                 MatrixCoord shapeC{dequantLen, params.problemShape.n()};
@@ -3551,15 +4414,14 @@ private:
                 int64_t gmOffsetD = PermutedTokenRowOffset(params, rowStart);
                 const uint32_t epiCores = params.epilogueCoreNum;
                 if constexpr (kMxRequant) {
-                    blockEpilogue1(gmC[gmOffsetC], shapeC, gmPerTokenScale1[rowStart],
-                                   gmPermutedToken[gmOffsetD], gmXScale2[rowStart * xScale2Row], epiCores,
-                                   swigluLaneIdx);
+                    blockEpilogue1(gmC[gmOffsetC], shapeC, gmPerTokenScale1[rowStart], gmPermutedToken[gmOffsetD],
+                                   gmXScale2[rowStart * xScale2Row], epiCores, swigluLaneIdx);
                 } else {
                     blockEpilogue1(gmC[gmOffsetC], shapeC, gmPerTokenScale1[rowStart], gmPermutedToken[gmOffsetD],
                                    gmPerTokenScale2[rowStart], epiCores, swigluLaneIdx);
                 }
             }
-            ProfStop(params, ZBAL_PROF_DFC_SWIGLU_WORK);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WORK);
             if (!W2OffloadOn(params) && (c + 1 == half || nChunks < 2)) {
                 AscendC::SyncAll<true>();
                 // Coarse release: GMM2's start gate parks on it; the per-chunk counters carry the real handshake.
@@ -3570,7 +4432,7 @@ private:
         }
 
         blockEpilogue1.Finalize();
-        ProfStop(params, ZBAL_PROF_DFC_SWIGLU);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU);
 
         // W4A8 consumes each GMM2 round inside its slab prologue.
         int32_t gmm2SyncIdx = 0;
@@ -3589,12 +4451,11 @@ private:
         }
 #endif
 
-        // combineGVA_[] was already derived from remoteMoeGva_[] + fixed offset; no publish/load round-trip needed.
         if (!w2CopyLane) {
             CombineSetFlag();
-            ProfStart(params, ZBAL_PROF_DFC_COMBINE);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
             Combine(params, blockEpilogue2, gmm2SyncIdx);
-            ProfStop(params, ZBAL_PROF_DFC_COMBINE);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE);
         }
 
         // Dequantize the shared C2 rows into ptrSharedOut.
@@ -3603,15 +4464,18 @@ private:
         }
 
         // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
-        ProfStart(params, ZBAL_PROF_DFC_COMBINE_DONE_BARRIER);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                   ZBAL_PROF_DFC_COMBINE_DONE_BARRIER);
         AscendC::PipeBarrier<PIPE_ALL>();
         // SyncAll: every local core/subblock must issue its combine writes before any subblock publishes done.
         AscendC::SyncAll<true>();
-        ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_BARRIER);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                  ZBAL_PROF_DFC_COMBINE_DONE_BARRIER);
 
         // Before publishing the flag, one core per subblock reads one line back from every receiver.
         if (get_block_idx() == 0) {
-            ProfStart(params, ZBAL_PROF_DFC_COMBINE_DONE_PROBE);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_COMBINE_DONE_PROBE);
             constexpr uint32_t kProbeSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> probeUb(AscendC::TPosition::VECIN, kProbeSlot, 8);
             for (int32_t r = 0; r < params.EP; ++r) {
@@ -3621,14 +4485,27 @@ private:
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID3);
-            ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_PROBE);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                      ZBAL_PROF_DFC_COMBINE_DONE_PROBE);
         }
 
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if (relayEnabled_) {
+            PublishRelayAcks(params);
+        }
+#endif
         constexpr uint64_t combineDoneFlagOffset = DFC_STATE_COMBINE_DONE_OFFSET;
 
         // Writer (one core/subblock): publish done per (rank, subblock); Combine splits m-tiles across AIV subblocks.
         if (get_block_idx() == 0) {
-            ProfStart(params, ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            // Wait only after local copies drain. Core 0 sends every inbound ACK before it waits for outbound ACKs.
+            if (relayEnabled_ && relayOutgoingCount_ != 0) {
+                WaitRelayAcks(params);
+            }
+#endif
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                       ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH);
             constexpr uint32_t kFlagSlot = 192 * 1024 - 32;
             AscendC::LocalTensor<int32_t> flagUb = resource.ubBuf.template GetBufferByByte<int32_t>(kFlagSlot);
             flagUb.SetValue(0, static_cast<int32_t>(crossRankFlagValue_));
@@ -3637,11 +4514,11 @@ private:
             }
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-            uint64_t flagOffset = combineDoneFlagOffset +
-                                  (params.rank * 2 + get_subblockid()) * DFC_STATE_COMBINE_DONE_STRIDE;
+            uint64_t flagOffset =
+                combineDoneFlagOffset + (params.rank * 2 + get_subblockid()) * DFC_STATE_COMBINE_DONE_STRIDE;
             for (int32_t r = 0; r < params.EP; r++) {
-                __gm__ int32_t *slotAddr = reinterpret_cast<__gm__ int32_t *>(
-                    GetZbalStateAddr(&epZbalContext_, r, flagOffset));
+                __gm__ int32_t *slotAddr =
+                    reinterpret_cast<__gm__ int32_t *>(GetZbalStateAddr(&epZbalContext_, r, flagOffset));
                 AscendC::GlobalTensor<int32_t> flagGm;
                 flagGm.SetGlobalBuffer(slotAddr);
                 AscendC::DataCopy(flagGm, flagUb, 8);
@@ -3649,21 +4526,25 @@ private:
             // Drain the flag copies out of MTE3 before this subblock ends.
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-            ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH);
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                      ZBAL_PROF_DFC_COMBINE_DONE_PUBLISH);
+        }
+        if (coreIdx == 0 && params.profBuf != nullptr && params.profTracePerCore != 0) {
+            DumpCombineSendTotals(params);
         }
 
         // Reader (every lane): wait for all (source rank, source subblock) slots, then unpermute on both subblocks.
-        ProfStart(params, ZBAL_PROF_DFC_COMBINE_DONE_WAIT);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                   ZBAL_PROF_DFC_COMBINE_DONE_WAIT);
         WaitCombineDoneSlots(params, combineDoneFlagOffset, params.EP * 2);
-
         // Drain all pipes before reading combine data.
         AscendC::PipeBarrier<PIPE_ALL>();
-        ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_WAIT);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DONE_WAIT);
 
-        ProfStart(params, ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE);
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                   ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE);
         MoeTokenUnpermuteTilingData tilingData;
         MoeTokenUnpermuteTiling(params.problemShape.m() * params.topK, n2, params.topK, tilingData, coreNum);
-
         KernelMoeTokenUnpermute<ElementD2, int32_t, float, true> kernelMoeTokenUnpermuteOp;
         // laneIdx/laneNum span both AIV subblocks: get_block_idx() repeats 0..23 per subblock, so the two subblocks
         // would otherwise walk the same 24-way split and copy the output twice.
@@ -3671,12 +4552,12 @@ private:
                                        reinterpret_cast<GM_ADDR>(params.ptrOutput), &tilingData,
                                        static_cast<int32_t>(coreIdx), static_cast<int32_t>(coreNum));
         kernelMoeTokenUnpermuteOp.Process();
-
         // Shared-expert output add: out[t] += sharedOut[t] over this lane's unpermute rows.
         if (params.sharedExpert != 0) {
             SharedAccumulateOutput(params, tilingData);
         }
-        ProfStop(params, ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                  ZBAL_PROF_DFC_COMBINE_DONE_UNPERMUTE);
     }
 
     // Shared-expert dequant (AIV): dequantize shared C2 rows into ptrSharedOut, one row stripe per lane.
@@ -3746,8 +4627,8 @@ private:
         const int64_t remain = unpermuteTiling.tokens_core_remain;
         const int64_t lane = static_cast<int64_t>(coreIdx);
         const int64_t rows = baseLen + ((lane < remain) ? 1 : 0);
-        const int64_t rowStart = (lane < remain) ? (baseLen + 1) * lane
-                                                 : (baseLen + 1) * remain + baseLen * (lane - remain);
+        const int64_t rowStart =
+            (lane < remain) ? (baseLen + 1) * lane : (baseLen + 1) * remain + baseLen * (lane - remain);
         if (rows <= 0 || n2 == 0) {
             return;
         }
@@ -3792,8 +4673,8 @@ private:
     {
         constexpr uint32_t kUbTop = 192 * 1024;
         const uint32_t vBuf = kUbTop - 32 - static_cast<uint32_t>(slotCount) * 32;
-        __gm__ int32_t *doneBase = reinterpret_cast<__gm__ int32_t *>(
-            GetZbalStateAddr(&epZbalContext_, params.rank, baseOffset));
+        __gm__ int32_t *doneBase =
+            reinterpret_cast<__gm__ int32_t *>(GetZbalStateAddr(&epZbalContext_, params.rank, baseOffset));
         do {
             AscendC::LocalTensor<int32_t> vecUb(AscendC::TPosition::VECIN, vBuf, slotCount * 8);
             AscendC::GlobalTensor<int32_t> flagGm;
@@ -3815,83 +4696,215 @@ private:
         } while (true);
     }
 
+    CATLASS_DEVICE uint32_t CombineGroupGmm2Tiles(const Params &params, BlockEpilogue2 &block_epilogue, uint32_t group,
+                                                  uint32_t group_rows, uint32_t row_base, uint32_t start_core)
+    {
+        BlockScheduler scheduler;
+        const uint32_t aic_cores = W2OffloadOn(params) ? W2WorkBlockNum(params) : coreNum / 2;
+        const uint32_t aic = get_block_idx();
+        const uint32_t subblock = get_subblockid();
+        const GemmCoord shape{group_rows, params.problemShape.k(), params.problemShape.n() / 2};
+        // Match the per-block GMM2 handshakes on paths that do not publish whole-group readiness.
+        scheduler.Update(shape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
+        const uint32_t loops = scheduler.GetCoreLoops();
+        const uint32_t first_loop = (aic < start_core ? aic + aic_cores : aic) - start_core;
+        constexpr uint32_t kSliceRows = zbal::dfc::DFC_RELAY_ROWS;
+        for (uint32_t loop = first_loop; loop < loops; loop += aic_cores) {
+            const GemmCoord block = scheduler.GetBlockCoord(loop);
+            const GemmCoord block_shape = scheduler.GetActualBlockShape(block);
+            const uint32_t first_aiv_slices = CombineFirstAivSlices(block_shape.m());
+            const uint32_t split_row = first_aiv_slices * kSliceRows;
+            const uint32_t end = subblock == 1 ? block_shape.m() : split_row;
+            for (uint32_t row = subblock == 1 ? split_row : 0; row < end; row += kSliceRows) {
+                GemmCoord tile_coord{block.m() * L1TileShape2::M + row, block.n() * L1TileShape2::N, 1};
+                GemmCoord tile_shape{min(kSliceRows, end - row), block_shape.n(), 1};
+                block_epilogue(gmC2, gmPerTokenScale2, tile_coord, tile_shape, group, row_base, eprCumsum);
+            }
+        }
+        return (start_core + loops) % aic_cores;
+    }
+
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    CATLASS_DEVICE uint32_t CombineGroupAivTiles(const Params &params, BlockEpilogue2 &block_epilogue, uint32_t group,
+                                                 uint32_t group_rows, uint32_t row_base, uint32_t start_core,
+                                                 uint32_t relay_begin, uint32_t relay_end)
+    {
+        constexpr uint32_t kSliceCols = zbal::dfc::DFC_RELAY_COLS;
+        const uint32_t hidden = params.problemShape.k();
+        const uint32_t cols = CeilDiv(hidden, kSliceCols);
+        const uint64_t tiles = static_cast<uint64_t>(CeilDiv(group_rows, DFC_RELAY_ROWS)) * cols;
+        // w2 offload: only compute lanes join the relay tile schedule; stripe over the dense work-lane id.
+        const uint32_t laneNum = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
+        const uint32_t laneIdx = W2WorkLaneIdx(params);
+        const uint32_t next_core = (start_core + tiles) % laneNum;
+        const uint32_t first_tile = (laneIdx < start_core ? laneIdx + laneNum : laneIdx) - start_core;
+        if (first_tile >= tiles) {
+            return next_core;
+        }
+
+        // Relay status depends only on the row block, so resolve it once per row block instead of rescanning the
+        // GM task table for every column tile. UB above the relay tiles is idle during the combine epilogue.
+        constexpr uint32_t kRowMapBase = zbal::dfc::DFC_RELAY_UB_OFFSET + 2 * zbal::dfc::DFC_RELAY_TILE_BYTES;
+        constexpr uint32_t kRowMapCap = (zbal::dfc::DFC_RELAY_SIGNAL_UB_OFFSET - kRowMapBase) / sizeof(int16_t);
+        const uint32_t row_blocks = CeilDiv(group_rows, DFC_RELAY_ROWS);
+        const bool use_row_map = relay_begin != relay_end && row_blocks <= kRowMapCap;
+        AscendC::LocalTensor<int16_t> row_map;
+        if (use_row_map) {
+            row_map = resource.ubBuf.template GetBufferByByte<int16_t>(kRowMapBase);
+            AscendC::Duplicate(row_map, int16_t{0}, static_cast<int32_t>(row_blocks));
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            for (uint32_t i = relay_begin; i < relay_end; ++i) {
+                const auto *task = &relayTasks_.outgoing[i];
+                const uint32_t rb_end = (task->groupRow + task->rows) / DFC_RELAY_ROWS;
+                const int16_t dst = static_cast<int16_t>(task->dstRank + 1);
+                for (uint32_t rb = task->groupRow / DFC_RELAY_ROWS; rb < rb_end; ++rb) {
+                    row_map.SetValue(rb, dst);
+                }
+            }
+        }
+
+        // Each AIV owns a stride of the row-major tiles. Start at different points in that stride so that the
+        // AIVs can issue traffic to different destination ranks in parallel.
+        const uint64_t lane_tiles = CeilDiv(tiles - first_tile, laneNum);
+        uint64_t tile = first_tile + (lane_tiles * laneIdx / laneNum) * laneNum;
+        uint32_t row_slice = tile / cols;
+        uint32_t col_tile = tile % cols;
+        const uint32_t row_step = laneNum / cols;
+        const uint32_t col_step = laneNum % cols;
+        for (uint64_t processed = 1; processed <= lane_tiles; ++processed) {
+            const uint32_t m_offset = row_slice * DFC_RELAY_ROWS;
+            const uint32_t n_offset = col_tile * kSliceCols;
+            const uint32_t rows = min(DFC_RELAY_ROWS, group_rows - m_offset);
+            uint32_t relay_dst = UINT32_MAX;
+            if (use_row_map) {
+                const int16_t mapped = row_map(row_slice);
+                if (mapped != 0) {
+                    relay_dst = static_cast<uint32_t>(mapped - 1);
+                }
+            } else if (relay_begin != relay_end) {
+                const auto *task = FindRelayTileTask(relay_begin, relay_end, m_offset);
+                if (task != nullptr) {
+                    relay_dst = task->dstRank;
+                }
+            }
+            if (relay_dst == UINT32_MAX) {
+                GemmCoord tile_coord{m_offset, n_offset, 1};
+                GemmCoord tile_shape{rows, min(kSliceCols, hidden - n_offset), 1};
+                block_epilogue(gmC2, gmPerTokenScale2, tile_coord, tile_shape, group, row_base, eprCumsum);
+            } else if (params.profBuf != nullptr) {
+                combineGroupRelayRows_[relay_dst] += rows;
+            }
+            tile += laneNum;
+            if (tile >= tiles) {
+                tile = first_tile;
+                row_slice = first_tile / cols;
+                col_tile = first_tile % cols;
+            } else {
+                row_slice += row_step;
+                col_tile += col_step;
+                if (col_tile >= cols) {
+                    col_tile -= cols;
+                    ++row_slice;
+                }
+            }
+        }
+        return next_core;
+    }
+#endif
+
     // `syncLoopIdx` is the launch-wide GMM2->Combine round cursor: w4a8 advances it inside its slab prologue (see
     // DispatchAndCombine) while GMM2 is still retiring rounds, so the waits below are no-ops for that TU.
     CATLASS_DEVICE
     void Combine(Params const &params, BlockEpilogue2 &blockEpilogue, int32_t &syncLoopIdx)
     {
-        BlockScheduler blockScheduler;
         uint32_t startCoreIdx = 0;
-        // Only the compute blocks join the tile schedule. The w2 copy blocks sit
-        // at the tail and spend the whole combine window copying weights, so
-        // counting them here would leave tiles with no AIV owner.
-        const uint32_t blockNum = coreNum / 2;
-        const uint32_t aicCoreNum = W2OffloadOn(params) ? W2WorkBlockNum(params) : blockNum;
-        uint32_t aicCoreIdx = get_block_idx();
-        uint32_t aivSubCoreIdx = get_subblockid();
         uint32_t preSrcExpertSum = 0;
-        uint32_t n2 = params.problemShape.k();
-        uint32_t k2 = params.problemShape.n() / 2;
         const uint32_t groups = PlanGroupCount(params);
+        uint32_t relay_end = 0;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        RelayTaskBudget relay_budget;
+        if (relayEnabled_) {
+            relayTasks_ = GetRelayTaskTables();
+            if (coreIdx == 0) {
+                relay_budget.Reset(params.EP);
+            }
+        }
+#endif
         for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
+            uint32_t relay_begin = relay_end;
             uint32_t currentExpertM = PlanGroupM(params, groupIdx);
             if (preSrcExpertSum >= params.maxOutputSize) {
                 currentExpertM = 0;
             } else if (preSrcExpertSum + currentExpertM > params.maxOutputSize) {
                 currentExpertM = params.maxOutputSize - preSrcExpertSum;
             }
-            GemmCoord inGroupProblemShape{currentExpertM, n2, k2};  // M N K
-            // Wait this group's GMM2 round before touching C2. Every AIC core retires every group, so one wait here
-            // (even when this block owns no tile) covers all C2 writers.
-            ProfStart(params, ZBAL_PROF_DFC_COMBINE_WAIT);
+            // Wait this group's GMM2 round before touching C2. The AIC emits one round per group unconditionally, so
+            // waiting here (once per group, even when this block owns no tile) keeps the flag pair exactly 1:1.
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WAIT);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            if (relayEnabled_ && coreIdx == 0) {
+                relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
+            }
+#endif
             CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
-            ProfStop(params, ZBAL_PROF_DFC_COMBINE_WAIT);
-            ProfStart(params, ZBAL_PROF_DFC_COMBINE_WORK);
-            // Same tile grid as GMM2: the per-lane split below assumes the AIC's L1TileShape2 tiling of this group.
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape2::M, L1TileShape2::N));
-            uint32_t coreLoops = blockScheduler.GetCoreLoops();
-            uint32_t startLoopIdx =
-                ((aicCoreIdx < startCoreIdx) ? (aicCoreIdx + aicCoreNum) : aicCoreIdx) - startCoreIdx;
-
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicCoreNum) {
-                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
-                int32_t m0 = 16;
-                //  Block count, the shape of each block is (m0, actualBlockShape.n())
-                int32_t m_rows = (actualBlockShape.m() + m0 - 1) / m0;
-                // Both subblocks of a compute block split every tile: subblock-0
-                // takes the first half of the rows, subblock-1 the second half
-                // (plus the odd row), so combine stays balanced across all
-                // compute AIV lanes.
-                int32_t start_row = 0;
-                int32_t aiv_m_rows = m_rows / 2;
-                if (aivSubCoreIdx == 1) {
-                    start_row = m_rows / 2;
-                    if (start_row * 2 < m_rows) {
-                        aiv_m_rows += 1;
-                    }
-                }
-                uint32_t m_offset = blockCoord.m() * L1TileShape2::M + static_cast<uint32_t>(start_row) * m0;
-
-                for (int32_t cur_row = 0; cur_row < aiv_m_rows; ++cur_row) {
-                    GemmCoord realTileCoord{m_offset, blockCoord.n() * L1TileShape2::N, 1};
-                    int32_t rowOff = (start_row + cur_row) * m0;
-                    int32_t remainRows = static_cast<int32_t>(actualBlockShape.m()) - rowOff;
-                    uint32_t actualm = (remainRows > m0) ? static_cast<uint32_t>(m0)
-                                                         : static_cast<uint32_t>(remainRows);
-                    GemmCoord realTileShape{actualm, actualBlockShape.n(), 1};
-                    blockEpilogue(gmC2, gmPerTokenScale2, realTileCoord, realTileShape, groupIdx, preSrcExpertSum,
-                                  eprCumsum);
-                    m_offset += m0;
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            if (relayEnabled_ && coreIdx != 0) {
+                relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
+            }
+#endif
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WAIT);
+            zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WORK);
+            // The epilogue adds direct rows and skipped relay tiles add originally assigned rows.
+            if (params.profBuf != nullptr) {
+                for (uint32_t peer = 0; peer < static_cast<uint32_t>(params.EP); ++peer) {
+                    combineGroupSendRows_[peer] = 0;
+                    combineGroupRelayRows_[peer] = 0;
                 }
             }
-            ProfStop(params, ZBAL_PROF_DFC_COMBINE_WORK);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+            if constexpr (kUseAivGmm2Tiles) {
+                startCoreIdx = CombineGroupAivTiles(params, blockEpilogue, groupIdx, currentExpertM, preSrcExpertSum,
+                                                    startCoreIdx, relay_begin, relay_end);
+            } else
+#endif
+            {
+                startCoreIdx = CombineGroupGmm2Tiles(params, blockEpilogue, groupIdx, currentExpertM, preSrcExpertSum,
+                                                     startCoreIdx);
+            }
+            zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WORK);
+            // One record per destination for this expert, right after its combine work span.
+            RecordCombineExpertSends(params, groupIdx);
+            RecordCombineExpertSendTotals(params, groupIdx, currentExpertM, relay_begin, relay_end);
             preSrcExpertSum += currentExpertM;
-            startCoreIdx = (startCoreIdx + coreLoops) % aicCoreNum;
         }
-        ProfStart(params, ZBAL_PROF_DFC_COMBINE_DRAIN);
-        blockEpilogue.Finalize();
-        ProfStop(params, ZBAL_PROF_DFC_COMBINE_DRAIN);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if (relayEnabled_) {
+            // Other ranks can have more migrated groups than this rank. Their remaining tasks are inbound only.
+            if (W2OffloadOn(params)) {
+                relayGroupCount_ = LoadRelayGroupCount(params);
+            }
+            for (uint32_t group = groups; group < relayGroupCount_; ++group) {
+                PrepareRelayCombineGroup(params, group, relay_budget);
+            }
+        }
+        const bool has_relay_tasks = relayOutgoingCount_ != 0 || relayIncomingCount_ != 0;
+        if (has_relay_tasks) {
+            blockEpilogue.Finalize();
+            // Fast AIVs relay right after their own direct drains; the pre-ACK/done SyncAll orders the whole card.
+            RunCombineRelay(params);
+        }
+#endif
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DRAIN);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if (has_relay_tasks) {
+            DrainCombineRelay(params);
+        } else
+#endif
+        {
+            blockEpilogue.Finalize();
+        }
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DRAIN);
     }
 
 private:
@@ -3911,6 +4924,7 @@ private:
         GM_ADDR ptrMoeXScale8;
         GM_ADDR ptrMoePerTokenScale;
         GM_ADDR ptrCombineOutput;
+        GM_ADDR ptrRelay = nullptr;
         __gm__ float *ptrSoftFlagBase;
 
         // Prefill expert-balance plan tables (policy/prefill_planner.hpp).
@@ -3938,20 +4952,20 @@ private:
         // Dispatch-ready handshake (AIV -> AIC): one counter per plan group.
         GM_ADDR ptrDispatchReady;
 
-        // Chunk-level dispatch handshake (AIV -> AIC): one counter per (plan group, DFC_DISPATCH_CHUNK_ROWS rows).
+        // Row-chunk handshake (AIV -> AIC): one 32B ready block per 1024-row chunk of each plan group.
         GM_ADDR ptrDispatchChunks;
 
         // SwiGLU-chunk handshake (AIV -> AIC): one counter per SwiGLU chunk.
         GM_ADDR ptrSwigluDone;
 
         // Shared-expert workspace regions, appended after the routed regions.
-        GM_ADDR ptrAShared;       // [m, K] quantized x
-        GM_ADDR ptrASharedScale;  // [m] per-token scales, or [m, MxScaleTensorRow(K)] e8m0 on MX fp8
-        GM_ADDR ptrCShared;       // [m, N] GMM1 accumulators
-        GM_ADDR ptrPermutedShared;  // [m, Align512(k2)] SwiGLU output
-        GM_ADDR ptrScale2Shared;    // [m] SwiGLU requant scales, or [m, MxScaleTensorRow(k2)] e8m0 on MX fp8
-        GM_ADDR ptrC2Shared;        // [m, n2] GMM2 accumulators
-        GM_ADDR ptrSharedOut;       // [m, n2] shared output
+        GM_ADDR ptrAShared;        // [m, K] quantized x
+        GM_ADDR ptrASharedScale;   // [m] per-token scales, or [m, MxScaleTensorRow(K)] e8m0 on MX fp8
+        GM_ADDR ptrCShared;        // [m, N] GMM1 accumulators
+        GM_ADDR ptrPermutedShared; // [m, Align512(k2)] SwiGLU output
+        GM_ADDR ptrScale2Shared;   // [m] SwiGLU requant scales, or [m, MxScaleTensorRow(k2)] e8m0 on MX fp8
+        GM_ADDR ptrC2Shared;       // [m, n2] GMM2 accumulators
+        GM_ADDR ptrSharedOut;      // [m, n2] shared output
 
         CATLASS_DEVICE
         WorkspaceInfo() {}
@@ -3965,8 +4979,8 @@ private:
             expandedRowIdx = params.ptrWorkspace;
 
             {
-                int64_t sz = static_cast<int64_t>(Align256(params.problemShape.m())) * params.topK
-                           * static_cast<int64_t>(sizeof(int32_t));
+                int64_t sz = static_cast<int64_t>(Align256(params.problemShape.m())) * params.topK *
+                             static_cast<int64_t>(sizeof(int32_t));
                 workspaceOffset += DfcAlign512(sz);
             }
             ptrcumsumMM = params.ptrWorkspace + workspaceOffset;
@@ -4000,7 +5014,8 @@ private:
             ptrC = params.ptrWorkspace + workspaceOffset;
             ptrC2 = ptrC;
             {
-                int64_t cBytes = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
+                int64_t cBytes =
+                    static_cast<int64_t>(params.maxOutputSize) * params.problemShape.n() * sizeof(ElementC);
                 int64_t c2Bytes = static_cast<int64_t>(params.maxOutputSize) * n2 * sizeof(ElementC);
                 int64_t cRegion = cBytes > c2Bytes ? cBytes : c2Bytes;
                 workspaceOffset += DfcAlign512(cRegion);
@@ -4008,7 +5023,8 @@ private:
             // Permuted rows alias A only when Align512(N/2) <= K; host and adaptor apply the same test.
             ptrA = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t aBytes = static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
+                int64_t aBytes =
+                    static_cast<int64_t>(params.maxOutputSize) * params.problemShape.k() * sizeof(ElementA);
                 int64_t permutedStride = DfcAlign512(k2);
                 int64_t permutedBytes = static_cast<int64_t>(params.maxOutputSize) * permutedStride;
                 // Alias A only when Align512(ffn) <= hidden (ffn = n()/2, hidden = k()); else keep two regions.
@@ -4034,8 +5050,8 @@ private:
 
             {
                 // Must mirror host CalcDispatchFFNCombineWorkspaceSize: EP rows of expertPerRank prefix sums.
-                int64_t sz = static_cast<int64_t>(params.EP) * params.expertPerRank *
-                             static_cast<int32_t>(sizeof(int32_t));
+                int64_t sz =
+                    static_cast<int64_t>(params.EP) * params.expertPerRank * static_cast<int32_t>(sizeof(int32_t));
                 int64_t aligned = DfcAlign512(sz);
                 workspaceOffset += aligned;
             }
@@ -4115,13 +5131,13 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            const int64_t slotCnt = params.balance != 0U ? static_cast<int64_t>(slots) : 0;
+            const int64_t slotCnt = params.balance != 0 ? static_cast<int64_t>(slots) : 0;
             const bool w2OffloadOn = W2OffloadOn(params);
             const int64_t w2SlotCnt = w2OffloadOn ? static_cast<int64_t>(listCap) : slotCnt;
             ptrSlotW1 = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = slotCnt * static_cast<int64_t>(W1SlabBytes(params.problemShape.k(),
-                                                                       params.problemShape.n(), kBWeightBits));
+                int64_t sz = slotCnt * static_cast<int64_t>(
+                                           W1SlabBytes(params.problemShape.k(), params.problemShape.n(), kBWeightBits));
                 workspaceOffset += DfcAlign512(sz);
             }
             ptrSlotS1 = params.ptrWorkspace + workspaceOffset;
@@ -4133,7 +5149,7 @@ private:
             ptrSlotW2 = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = w2SlotCnt * static_cast<int64_t>(W2SlabBytes(params.problemShape.k(),
-                                                                       params.problemShape.n(), kBWeightBits));
+                                                                          params.problemShape.n(), kBWeightBits));
                 workspaceOffset += DfcAlign512(sz);
             }
             ptrSlotS2 = params.ptrWorkspace + workspaceOffset;
@@ -4162,7 +5178,7 @@ private:
                 const int64_t epr = params.expertPerRank;
                 const int64_t ep = static_cast<int64_t>(params.EP);
                 const int64_t e = ep * epr;
-                const bool balance = params.balance != 0U;
+                const bool balance = params.balance != 0;
                 ptrPlanGmSrcPrefix = params.ptrWorkspace + workspaceOffset;
                 if (balance) {
                     int64_t sz = ep * BalanceWindowInts(static_cast<uint32_t>(e) + 1) * sizeof(int32_t);
@@ -4180,38 +5196,36 @@ private:
                 }
             }
 
-            // Dispatch-ready counters last: one counter per plan group. Must mirror the host
+            // Dispatch-ready counters: one counter per plan group. Must mirror the host
             // CalcDispatchFFNCombineWorkspaceSize tail and the adaptor size walk.
             ptrDispatchReady = params.ptrWorkspace + workspaceOffset;
             {
-                const int64_t listCap = static_cast<int64_t>(params.expertPerRank) +
-                                        static_cast<int64_t>(params.balanceSlots);
+                const int64_t listCap =
+                    static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
                 workspaceOffset += DfcAlign512(listCap * DFC_READY_FLAG_INTS * static_cast<int64_t>(sizeof(uint32_t)));
             }
 
-            // Chunk-level dispatch-ready counters: one 32B block per (group, chunk). Same host/adaptor tail order.
+            // Row-chunk ready counters follow the dispatch-ready block; allocated only when balancing.
             ptrDispatchChunks = params.ptrWorkspace + workspaceOffset;
-            if (params.balance != 0U) {
-                const uint64_t listCap = static_cast<uint64_t>(params.expertPerRank) +
-                                         static_cast<uint64_t>(params.balanceSlots);
-                workspaceOffset += DfcAlign512(static_cast<int64_t>(
-                    zbal::dfc::DfcDispatchChunkBytes(static_cast<uint64_t>(params.maxOutputSize), listCap)));
+            if (params.balance != 0) {
+                const int64_t listCap =
+                    static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
+                workspaceOffset += DfcAlign512(static_cast<int64_t>(DfcDispatchChunkBytes(
+                    static_cast<uint64_t>(params.maxOutputSize), static_cast<uint64_t>(listCap))));
             }
 
             // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots; same host/adaptor tail order.
             ptrSwigluDone = params.ptrWorkspace + workspaceOffset;
             workspaceOffset += DfcAlign512(static_cast<int64_t>(DFC_SWIGLU_DONE_BYTES)) +
-                               DfcAlign512(static_cast<int64_t>(
-                                   zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
+                               DfcAlign512(static_cast<int64_t>(zbal::dfc::DfcGmm2ProgressBytes(params.aivNum / 2U)));
 
             // Shared-expert regions, appended after the routed regions.
             {
                 const int64_t m64 = static_cast<int64_t>(params.problemShape.m());
                 // MX fp8 mirrors per-32 e8m0 rows; the int8 route keeps one float scale per token row.
                 constexpr bool kSharedMx = Gemm::Tile::IsMxFp8Payload<ElementA>::value;
-                const int64_t aScaleRow = kSharedMx
-                                              ? static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()))
-                                              : static_cast<int64_t>(sizeof(ElementPerTokenScale));
+                const int64_t aScaleRow = kSharedMx ? static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()))
+                                                    : static_cast<int64_t>(sizeof(ElementPerTokenScale));
                 const int64_t s2ScaleRow = kSharedMx ? static_cast<int64_t>(MxScaleTensorRow(k2))
                                                      : static_cast<int64_t>(sizeof(ElementPerTokenScale));
                 ptrAShared = params.ptrWorkspace + workspaceOffset;
@@ -4228,6 +5242,11 @@ private:
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementC));
                 ptrSharedOut = params.ptrWorkspace + workspaceOffset;
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
+            }
+
+            // Relay region sits last, mirroring the host total and the adaptor size walk.
+            if (params.combineRelayEnabled) {
+                ptrRelay = params.ptrWorkspace + workspaceOffset;
             }
         }
     };
@@ -4288,15 +5307,19 @@ private:
     uint64_t frontPeerWaitCycles_{0};
     uint64_t frontBarrierCycles_{0};
 
-    // GMM2->Combine: one reverse pair per bank stripe, so the AIC can retire any group without running a stripe past
-    // the reverse-ack depth. The slot channel (w2 offload) tracks the smallest progress a full scan has proven.
+    // Each stripe has its own reverse-ack counter. The slot channel caches the all-AIC progress floor.
     ReverseFlag combineFlags_[DFC_COMBINE_BANK_PAIRS];
     uint32_t gmm2SlotFloor_{0};
-    // Dispatch->GMM1: one reverse pair per bank stripe, released by the pull-lane relay and consumed by GMM1. Sized for
-    // the larger 9-pair table; the 7-pair shared-expert table fills the leading entries only.
     ReverseFlag dispatchFlags_[DFC_DISPATCH_BANK_PAIRS_OFF];
     // The only other reverse-ack pair: the shared-expert quant release runs ahead of its AIC consumer.
     ReverseFlag sharedQuantFlag_{DFC_SHARED_QUANT_FLAG_ID, DFC_SHARED_QUANT_RV_FLAG_ID};
+
+    // Per-combine-work (one expert) destinations: cleared before the group, added by the epilogue, dumped once
+    // right after the group's DFC_COMBINE_WORK span.
+    uint32_t combineGroupSendRows_[DFC_MAX_EP];
+    uint32_t combineGroupRelayRows_[DFC_MAX_EP];
+    // Per-lane dispatch totals by peer rank (tag 13).
+    uint32_t dispatchRecvTokens_[DFC_MAX_EP];
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
@@ -4328,15 +5351,35 @@ private:
     ZbalCommContext epZbalContext_;
     uint64_t remoteMoeGva_[DFC_MAX_EP];
     uint64_t remoteCombineGva_[DFC_MAX_EP];
+    uint32_t rankMaxOutputRows_[DFC_MAX_EP];
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    RelayTaskTables relayTasks_{};
+    uint32_t relayOutgoingCount_ = 0;
+    uint32_t relayIncomingCount_ = 0;
+    uint32_t relayConfig_[DFC_MAX_EP];
+    uint32_t relayGroupCount_ = 0;
+    uint64_t relaySourceGva_[DFC_MAX_EP];
+    uint32_t relaySourceReady_[DFC_MAX_EP];
+    bool relayAddressPublished_[DFC_MAX_EP] = {};
+    uint64_t relayProgress_[DFC_RELAY_MAX_TASKS];
+    uint64_t relayTraceStart_ = 0;
+    uint32_t relayTraceIdentity_ = UINT32_MAX;
+    uint32_t relayPending_ = 0;
+    uint32_t relayTaskCursor_ = 0;
+    uint32_t relayNotifyCursor_ = 0;
+    bool relayEnabled_ = false;
+    bool relayWorkerStarted_ = false;
+    bool relayPing_ = false;
+#endif
     uint64_t remoteW1Gva_[DFC_MAX_EP];
     uint64_t remoteW2Gva_[DFC_MAX_EP];
     uint64_t remoteS1Gva_[DFC_MAX_EP];
     uint64_t remoteS2Gva_[DFC_MAX_EP];
-    uint32_t metaSlotSize_{0};              // Per-rank metadata slot size (bytes)
+    uint32_t metaSlotSize_{0}; // Per-rank metadata slot size (bytes)
 };
 
-}  // namespace Catlass::Gemm::Kernel
+} // namespace Catlass::Gemm::Kernel
 
 #include "zbal_kernel_dfc_w2_pipeline.hpp"
 
-#endif  // DISPATCH_FFN_COMBINE_KERNEL_HPP
+#endif // DISPATCH_FFN_COMBINE_KERNEL_HPP

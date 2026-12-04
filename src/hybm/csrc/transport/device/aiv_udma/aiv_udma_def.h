@@ -34,6 +34,8 @@ constexpr uint32_t UDMA_SQ_DEPTH_DEFAULT = 8192U;
 constexpr uint32_t UDMA_MAX_SQE_BB_NUM = 4U;
 constexpr uint32_t UDMA_SQ_BASKBLK_CNT = UDMA_SQ_DEPTH_DEFAULT * UDMA_MAX_SQE_BB_NUM;
 constexpr uint32_t URMA_EID_RAW_SIZE = 16U;
+constexpr uint32_t UDMA_CACHE_LINE_BYTES = 64U;
+constexpr uint32_t UDMA_INFO_MAGIC = 0x55444D42U;
 
 // Doorbell mode (token/jetty based URMA uses SW_DB)
 enum class UdmaDbMode : int32_t { INVALID_DB = -1, HW_DB = 0, SW_DB };
@@ -47,12 +49,14 @@ struct UdmaUbmemInfo {
     uint32_t tpn;                // tp_id: transport layer type
     uint32_t tid;                // rmt_jetty_or_seg_id
     uint32_t rmtTokenValue;      // rmt_token_value
-    uint32_t len;
+    uint64_t len;
     uint64_t addr;               // remote address
     uint64_t eidAddr;            // pointer to remote EID (16 bytes) in device memory
+    uint32_t pathWeight;
+    uint32_t peerPathCount;
 };
 
-// Work Queue context (one per peer per QP)
+// Work Queue context for one peer, path and lane.
 struct UdmaWqCtx {
     uint32_t wqn;       // work queue number (jfsID)
     uint64_t bufAddr;   // start address of ring buffer (sqVa)
@@ -67,7 +71,7 @@ struct UdmaWqCtx {
     uint64_t amoAddr;   // amo address to store fetch data
 };
 
-// Completion Queue context (one per peer per QP)
+// Completion Queue context for one peer, path and lane.
 struct UdmaCqCtx {
     uint32_t cqn;       // completion queue number (jfcID)
     uint64_t bufAddr;   // start address of ring buffer (scqVa)
@@ -77,30 +81,38 @@ struct UdmaCqCtx {
     uint32_t tail;      // completion queue tail (Consumer Index)
     UdmaDbMode dbMode;
     uint64_t dbAddr;    // doorbell address (dbVa)
+    uint32_t ownerSlot; // the cursor of a shared physical CQ lives in this slot
+    uint32_t sharedByPeerPaths;
+    uint32_t reserved[2];
 };
 
-// Queue / memory-region base-address table (direct path: slot == pe)
+// Queue and memory tables indexed by [peer][path][lane].
 struct UdmaQpTable {
-    uint64_t sqPtr;  // send queue context array,        [rankCount][qpNum]
-    uint64_t rqPtr;  // receive queue context array,     [rankCount][qpNum]
-    uint64_t scqPtr; // send completion queue ctx array, [rankCount][qpNum]
-    uint64_t rcqPtr; // recv completion queue ctx array, [rankCount][qpNum]
-    uint64_t memPtr; // memory region info array,        [rankCount]
+    uint64_t sqPtr;
+    uint64_t rqPtr;
+    uint64_t scqPtr;
+    uint64_t rcqPtr;
+    uint64_t memPtr;
 };
 
 // Top-level UDMA info (placed at qpInfoAddress in device meta).
-// Direct path only: slot == pe, slot_count == rankCount.
 struct AivUdmaInfo {
-    uint32_t qpNum; // number of QP per connection
+    uint32_t qpNum; // lanes per path
+    uint32_t pathCapacity;
     UdmaQpTable table;
+    uint32_t activeLanes;
+    uint32_t magic;
+    uint64_t laneLocks;
 };
 
 // Compile-time layout checks to catch drift between host and device. The offsets are spelled out because the natural
 // padding (bool byte, the uint32_t bitfield packed into that same storage unit, then 8-byte members) is what both
 // mirrors actually get; a hand-summed field-size total ignores it and can never match.
-static_assert(sizeof(UdmaUbmemInfo) == 40U, "UdmaUbmemInfo size mismatch");
+static_assert(sizeof(UdmaUbmemInfo) == 48U, "UdmaUbmemInfo size mismatch");
 static_assert(offsetof(UdmaUbmemInfo, addr) == 24U && offsetof(UdmaUbmemInfo, eidAddr) == 32U,
               "UdmaUbmemInfo field offset mismatch");
+static_assert(sizeof(UdmaWqCtx) == UDMA_CACHE_LINE_BYTES && sizeof(UdmaCqCtx) == UDMA_CACHE_LINE_BYTES &&
+              sizeof(AivUdmaInfo) == UDMA_CACHE_LINE_BYTES, "UDMA queue records must occupy separate cache lines");
 
 } // namespace device
 } // namespace transport

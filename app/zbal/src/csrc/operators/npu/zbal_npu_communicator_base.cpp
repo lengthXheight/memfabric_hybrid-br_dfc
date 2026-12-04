@@ -167,11 +167,16 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
     /* check and set tracing max count */
     uint64_t traceCap = static_cast<uint64_t>(EnvHelper::PROF_TRACING_MAX_COUNT);
     constexpr uint64_t PROF_TRACING_COUNT_DEFAULT = 20480;
-    if (traceCap < PROF_TRACING_COUNT_DEFAULT || traceCap >= 10 * PROF_TRACING_COUNT_DEFAULT) {
+    constexpr uint64_t PROF_TRACING_COUNT_MAX = 500000;
+    if (traceCap < PROF_TRACING_COUNT_DEFAULT) {
         traceCap = PROF_TRACING_COUNT_DEFAULT;
         EnvHelper::PROF_TRACING_MAX_COUNT = PROF_TRACING_COUNT_DEFAULT;
         ZBAL_LOG_INFO("Perf tracing max count " << EnvHelper::PROF_TRACING_MAX_COUNT << " is not valid, set to "
                                                 << PROF_TRACING_COUNT_DEFAULT);
+    } else if (traceCap > PROF_TRACING_COUNT_MAX) {
+        ZBAL_LOG_INFO("Perf tracing max count " << traceCap << " exceeds the limit, set to " << PROF_TRACING_COUNT_MAX);
+        traceCap = PROF_TRACING_COUNT_MAX;
+        EnvHelper::PROF_TRACING_MAX_COUNT = PROF_TRACING_COUNT_MAX;
     }
 
     /* calculate memory size required: aiv lanes + one paired aic lane per block */
@@ -185,8 +190,8 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
     void *devMemory = nullptr;
     auto result = DlCannApi::AclrtMalloc(&devMemory, traceMemorySize, ACL_MEM_MALLOC_HUGE_FIRST);
     if (result != Z_OK) {
-        ZBAL_LOG_ERROR("Failed to allocate device memory for perf, size " << traceMemorySize << " bytes, ret="
-                                                                         << result);
+        ZBAL_LOG_ERROR("Failed to allocate device memory for perf, size " << traceMemorySize
+                                                                          << " bytes, ret=" << result);
         return result;
     }
 
@@ -198,7 +203,7 @@ ZResult NpuCommunicatorBase::SetupProfMemory()
     }
 
     ZBAL_LOG_DEBUG("Allocate perf device memory successfully, devPtr: " << std::hex << devMemory << ", size "
-                                                                       << std::dec << traceMemorySize);
+                                                                        << std::dec << traceMemorySize);
     perfDevMemory_ = devMemory;
     groupInfo_.hostMemoryForProfiling = reinterpret_cast<uintptr_t>(devMemory);
     groupInfo_.devMemoryForProfiling = reinterpret_cast<uintptr_t>(devMemory);
@@ -251,9 +256,8 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
         ZBAL_LOG_ERROR("rank " << rank << " alloc dump staging buffer failed, size " << traceBytes);
         return;
     }
-    auto copyRet = DlCannApi::AclrtMemcpy(hostCopy, traceBytes,
-                                          reinterpret_cast<void *>(meta.devMemoryForProfiling), traceBytes,
-                                          ACL_MEMCPY_DEVICE_TO_HOST);
+    auto copyRet = DlCannApi::AclrtMemcpy(hostCopy, traceBytes, reinterpret_cast<void *>(meta.devMemoryForProfiling),
+                                          traceBytes, ACL_MEMCPY_DEVICE_TO_HOST);
     if (copyRet != Z_OK) {
         ZBAL_LOG_ERROR("rank " << rank << " copy perf buffer from device failed, ret=" << copyRet);
         DlCannApi::AclrtFreeHost(hostCopy);
@@ -262,9 +266,8 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
     uint64_t *hostPerf = reinterpret_cast<uint64_t *>(hostCopy);
     for (uint64_t i = 0; i < totalLanes; i++) {
         uint64_t *coreBlock = hostPerf + i * meta.tracePointPerCore;
-        std::string tid = ((i % 3) == 0)
-                              ? ("aic " + std::to_string(i / 3))
-                              : ("aiv " + std::to_string(i / 3) + "." + std::to_string(i % 3 - 1));
+        std::string tid = ((i % 3) == 0) ? ("aic " + std::to_string(i / 3))
+                                         : ("aiv " + std::to_string(i / 3) + "." + std::to_string(i % 3 - 1));
 
         for (uint64_t j = ZBAL_PROFILING_DEVICE_TRACE_OFF; j < meta.tracePointPerCore; j++) {
             uint64_t record = coreBlock[j];
@@ -280,18 +283,79 @@ void NpuCommunicatorBase::DumpProfilingTrace() noexcept
             }
 
             std::string name = g_profName[frameId].first;
+            if (frameId == ZBAL_PROF_DFC_COMBINE_RELAY_HELPER) {
+                if (!begin || j + 2 >= meta.tracePointPerCore) {
+                    continue;
+                }
+                const uint64_t identity = coreBlock[j + 1];
+                const uint64_t end = coreBlock[j + 2];
+                if (identity > UINT32_MAX || TRACE_GET_FRAME_ID(end) != frameId || TRACE_GET_BE(end)) {
+                    continue;
+                }
+                j += 2;
+                const uint64_t drained = TRACE_GET_TIMESTAMP(end);
+                if (drained < ts) {
+                    continue;
+                }
+                const auto expert = identity & UINT16_MAX;
+                const auto source = identity >> ZBAL_DFC_RELAY_PROF_SOURCE_SHIFT;
+                const std::string relayName =
+                    name + " expert " + std::to_string(expert) + " src " + std::to_string(source);
+                writer.AppendBegin(relayName.c_str(), tid.c_str(), ts);
+                writer.AppendEnd(relayName.c_str(), tid.c_str(), drained);
+                continue;
+            }
             TraceElement trace(name.c_str(), pid.c_str(), tid.c_str(), begin ? TEP_BEGIN : TEP_END, ts);
 
-            if (frameId == ZBAL_PROF_LINENO && begin) { // read next at most 6 as attr
-                while (true) {
-                    record = coreBlock[++j];
-                    frameId = TRACE_GET_FRAME_ID(record);
-                    if (frameId == ZBAL_PROF_LINENO) {
-                        --j;
-                        break;
-                    } else {
-                        trace.Append(record);
+            if (frameId == ZBAL_PROF_LINENO && begin) {
+                while (j + 1 < meta.tracePointPerCore && TRACE_GET_FRAME_ID(coreBlock[j + 1]) != ZBAL_PROF_LINENO) {
+                    trace.Append(coreBlock[++j]);
+                }
+                if (trace.attrs.size() == 4 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_DISPATCH_TOKEN_COUNT) {
+                    trace.arg_names = {"LineNo", "tag", "expert_id", "pulled_tokens"};
+                } else if (trace.attrs.size() == 4 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_DISPATCH_RECV_BY_RANK) {
+                    trace.arg_names = {"LineNo", "tag", "src_rank", "recv_tokens"};
+                } else if ((trace.attrs.size() == 5 || trace.attrs.size() == 6) &&
+                           trace.attrs[1] == ZBAL_DFC_PROF_TAG_COMBINE_SEND_BY_EXPERT_RANK) {
+                    trace.arg_names = {"LineNo", "tag", "expert_id", "dst_rank", "send_tokens"};
+                    if (trace.attrs.size() == 6) {
+                        trace.arg_names.emplace_back("original_send_tokens");
                     }
+                } else if (trace.attrs.size() == 5 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_COMBINE_EXPERT_SEND_TOTAL) {
+                    trace.arg_names = {"LineNo", "tag", "expert_id", "send_tokens_total", "original_send_tokens_total"};
+                } else if (trace.attrs.size() == 4 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_DISPATCH_RECV_TOTAL) {
+                    trace.arg_names = {"LineNo", "tag", "src_rank", "recv_tokens_total"};
+                } else if ((trace.attrs.size() == 4 || trace.attrs.size() == 5) &&
+                           trace.attrs[1] == ZBAL_DFC_PROF_TAG_COMBINE_SEND_TOTAL) {
+                    trace.arg_names = {"LineNo", "tag", "dst_rank", "send_tokens_total"};
+                    if (trace.attrs.size() == 5) {
+                        trace.arg_names.emplace_back("original_send_tokens_total");
+                    }
+                } else if (trace.attrs.size() == 6 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_COMBINE_RELAY_HELPER) {
+                    trace.arg_names = {"LineNo", "tag", "relay_tiles", "expert_id", "src_rank", "dst_rank"};
+                } else if (trace.attrs.size() == 9 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_RELAY_EXPERT_TOKENS) {
+                    trace.arg_names = {"LineNo",
+                                       "tag",
+                                       "generation",
+                                       "expert_id",
+                                       "dst_rank",
+                                       "original_send_tokens",
+                                       "relay_candidate_tokens",
+                                       "planned_direct_tokens",
+                                       "planned_relay_tokens"};
+                } else if (trace.attrs.size() == 6 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_WEIGHT_COPY) {
+                    trace.arg_names = {"LineNo",
+                                       "tag",
+                                       "weight_copy_count",
+                                       "weight_copy_total_cycles",
+                                       "weight_copy_worst_cycles",
+                                       "weight_copy_bytes"};
+                } else if (trace.attrs.size() == 7 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_GMM1_WORK) {
+                    trace.arg_names = {"LineNo",       "tag",       "group_idx", "token_count",
+                                       "token_offset", "expert_id", "slot"};
+                } else if (trace.attrs.size() == 7 && trace.attrs[1] == ZBAL_DFC_PROF_TAG_GMM2_WORK) {
+                    trace.arg_names = {"LineNo",       "tag",       "group_idx", "token_count",
+                                       "token_offset", "expert_id", "slot"};
                 }
             }
 
@@ -409,13 +473,13 @@ int32_t NpuCommunicatorBase::CombineLowLatency(const zbal_tensor_info_t *expandX
 struct DispatchFFNCombineTilingState : public OpTilingBase {
     // 8192 slots cover every token count a long serving run produces; past that the LRU recycles instead of failing.
     static constexpr uint32_t kMaxSlots = 8192;
-
-    // One key for every route: routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits,
-    // sharedExpert flag, w2 offload ratio; the two GVAs are the offload pool bases this tiling embeds.
+    // One key for every route:
+    // routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits, sharedExpert flag, w2 ratio;
+    // the pair tail carries the offload pool addresses.
     using SlotKey = std::pair<std::array<int64_t, 8>, std::array<uint64_t, 2>>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
-    void *devBuf = nullptr;              
+    void *devBuf = nullptr;
 
     // all slots stores in this map
     std::map<SlotKey, uint32_t> keyToSlot;
@@ -427,7 +491,7 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     std::vector<uint64_t> lastUse = std::vector<uint64_t>(kMaxSlots, 0);
 
     // next free slot index
-    uint32_t nextSlot = 0;               
+    uint32_t nextSlot = 0;
 
     // monotonic use counter behind lastUse
     uint64_t useSeq = 0;
@@ -453,9 +517,12 @@ static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::
     if (route.dedicatedTilingKey) {
         std::memcpy(&limitBits, &swigluLimit, sizeof(limitBits));
     }
-    return {{routeId, tokenCount, balance, maxOutputSize, scenarioMode, limitBits, sharedExpert,
-             offload ? offload->ratio : 0},
-            {offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0}};
+    const int64_t ratio = offload ? offload->ratio : 0;
+    const std::array<uint64_t, 2> pool{offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0};
+    const int64_t tilingScenario = route.dedicatedTilingKey ? scenarioMode : 0;
+    return {{routeId, tokenCount, balance, maxOutputSize, tilingScenario, static_cast<int64_t>(limitBits), sharedExpert,
+             ratio},
+            pool};
 }
 
 static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const zbal::quant::Route &route,
@@ -507,15 +574,15 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     const zbal_tensor_info_t *expertIds, const zbal_tensor_info_t *scale1, const zbal_tensor_info_t *scale2,
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
-    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes,
-    float swigluLimit, int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1,
-    const zbal_tensor_info_t *sharedScale1, const zbal_tensor_info_t *sharedWeight2,
-    const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload) noexcept
+    bool isTransposeB, bool isWeightNz, aclrtStream stream, int64_t flags, int64_t workspaceBytes, float swigluLimit,
+    int64_t scenarioMode, const zbal_tensor_info_t *sharedWeight1, const zbal_tensor_info_t *sharedScale1,
+    const zbal_tensor_info_t *sharedWeight2, const zbal_tensor_info_t *sharedScale2,
+    const DfcW2OffloadConfig *offload) noexcept
 {
     // dfc w2 offload carries a different tiling (pool bases, copy-lane split,
     // ratio), so it owns a separate tiling-cache state.
-    auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>(
-        offload != nullptr ? "dispatch_ffn_combine_w2" : "dispatch_ffn_combine");
+    auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>(offload != nullptr ? "dispatch_ffn_combine_w2"
+                                                                                            : "dispatch_ffn_combine");
     const size_t tilingSize = sizeof(ZbalCam::DispatchFFNCombineTilingData);
 
     // init tiling at first call
@@ -542,11 +609,11 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
 
     // call the kernel with the tiling slot address
     void *slotAddr = static_cast<uint8_t *>(tiling.devBuf) + static_cast<size_t>(slotIdx) * tilingSize;
-    ret = ZBALOpDispatchFFNCombine(
-        x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums, workspace,
-        maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr, options_.name,
-        stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy, scenarioMode, swigluLimit, sharedWeight1,
-        sharedScale1, sharedWeight2, sharedScale2, offload);
+    ret = ZBALOpDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
+                                   workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr,
+                                   options_.name, stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy,
+                                   scenarioMode, swigluLimit, sharedWeight1, sharedScale1, sharedWeight2, sharedScale2,
+                                   offload);
 
     // commit tiling if op succeeds; slotIdx == nextSlot marks a fresh slot, anything lower is an LRU recycle.
     // Shared-expert launches never commit: their tiling embeds the shared weight GVAs, and a committed key would

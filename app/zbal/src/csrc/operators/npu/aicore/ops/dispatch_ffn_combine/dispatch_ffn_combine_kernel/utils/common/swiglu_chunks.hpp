@@ -24,7 +24,7 @@ static_assert(DFC_SWIGLU_CHUNKS == zbal::dfc::DFC_SWIGLU_DONE_CHUNKS,
               "SwiGLU chunk count must match the host tiling copy");
 
 // Even chunk count (rounded down, at least 1) so chunk count/2 ends exactly on the row median.
-CATLASS_DEVICE inline uint32_t SwiGLUChunkCount(uint32_t groups)
+CATLASS_DEVICE uint32_t SwiGLUChunkCount(uint32_t groups)
 {
     if (groups < 2) {
         return 1;
@@ -37,8 +37,8 @@ CATLASS_DEVICE inline uint32_t SwiGLUChunkCount(uint32_t groups)
 }
 
 // True when the group just retired reaches the next unreleased chunk boundary; duplicates release the same group.
-CATLASS_DEVICE inline bool SwiGLURelease(uint32_t (&bounds)[DFC_SWIGLU_CHUNKS], uint32_t n, uint32_t groupDone,
-                                         uint32_t &cursor)
+CATLASS_DEVICE bool SwiGLURelease(uint32_t (&bounds)[DFC_SWIGLU_CHUNKS], uint32_t n, uint32_t groupDone,
+                                 uint32_t &cursor)
 {
     if (cursor + 1 >= n || groupDone < bounds[cursor]) {
         return false;

@@ -26,6 +26,7 @@
 #include "aiv_udma_hcomm_compat.h"
 #include "dl_hcomm_api.h"
 #include "hybm_transport_manager.h"
+#include "urma_topo_def.h"
 
 namespace ock {
 namespace mf {
@@ -37,6 +38,7 @@ namespace device {
 // store-and-forward mechanism can be reused.
 constexpr uint32_t AIV_UDMA_PRIVATE_DATA_MAGIC = 0xA5FAC00DU;
 constexpr uint16_t AIV_UDMA_PRIVATE_DATA_VERSION = 1U;
+constexpr uint32_t AIV_UDMA_PATH_DATA_VERSION = 2U;
 
 struct AivUdmaPrivateDataDesc {
     uint32_t magic{AIV_UDMA_PRIVATE_DATA_MAGIC};
@@ -52,6 +54,15 @@ struct AivUdmaEndpointDesc {
     uint32_t superPodIdx{0};
     uint8_t eid[COMM_ADDR_EID_LEN]{};
 };
+
+struct AivUdmaPathData {
+    uint32_t version{AIV_UDMA_PATH_DATA_VERSION};
+    AivUrmaLinkPolicy policy{AivUrmaLinkPolicy::ALL};
+    uint32_t pathCount{0};
+    uint32_t channelCount{1};
+};
+
+constexpr uint32_t AIV_UDMA_MAX_CHANNELS = 4U;
 
 class AivUdmaTransportManager final : public TransportManager {
 public:
@@ -92,12 +103,23 @@ public:
     Result Synchronize(uint32_t rankId) override;
 
 private:
-    // Per-peer state: HCOMM channel + read-back contexts for UDMA info blob.
+    struct LaneChannel {
+        ChannelHandle handle{0};
+        std::string name;
+    };
+
+    struct PeerPath {
+        uint64_t id{0};
+        AivUrmaPathType type{AivUrmaPathType::LEGACY};
+        uint32_t weight{1};
+        EndpointHandle endpoint{nullptr};
+        std::array<uint8_t, COMM_ADDR_EID_LEN> localEid{};
+        AivUdmaEndpointDesc remote{};
+        std::vector<LaneChannel> channels;
+    };
+
     struct PeerState {
-        ChannelHandle channel{0};
-        AivUdmaEndpointDesc remoteDesc{};
-        bool hasRemoteDesc{false};
-        bool channelCreated{false};
+        std::vector<PeerPath> paths;
     };
 
     // Local memory registration record
@@ -105,12 +127,17 @@ private:
         uint64_t addr{0};
         uint64_t size{0};
         HcommMemHandle handle{nullptr};
+        std::vector<std::pair<EndpointHandle, HcommMemHandle>> pathHandles;
     };
 
     // Build local EID endpoint descriptor and create HCOMM endpoint.
     Result BuildLocalEndpointDesc(AivUdmaEndpointDesc &desc);
-    Result CreateLocalEndpoint(const AivUdmaEndpointDesc &desc);
+    Result CreateLocalEndpoint(const AivUdmaEndpointDesc &desc, EndpointHandle &endpoint);
+    Result OpenLocalEndpoints();
+    Result ReadLinkPolicy();
+    Result ReadChannelCount();
     Result ResolvePhyDeviceId();
+    void UnregisterLocalMr(uint64_t addr, const LocalMr &mr) const;
 
     // Set once the entity has wired every rank; kept for the lifecycle assertions in OpenDevice/CloseDevice.
     bool connected_{false};
@@ -118,10 +145,11 @@ private:
     // Serialize/parse endpoint desc to/from TransportPrivateData.
     void SerializePrivateData(const AivUdmaEndpointDesc &desc, TransportPrivateData &out) const;
     Result ParsePrivateData(const TransportPrivateData &pd, AivUdmaEndpointDesc &out) const;
+    Result SelectPeerPaths(const TransportPrivateData &pd, uint32_t peerRank, std::vector<PeerPath> &paths,
+                           uint32_t &channels) const;
 
-    // Create one HCOMM channel (COMM_ENGINE_AIV) for a peer.
-    Result CreateChannelForPeer(uint32_t peerRank, const AivUdmaEndpointDesc &peerDesc, PeerState &state);
-    Result WaitForChannelReady(ChannelHandle channel, uint32_t peerRank) const;
+    Result CreatePathChannels(uint32_t peerRank, bool named, uint32_t channels, PeerPath &path);
+    Result WaitForChannelsReady(const std::vector<uint32_t> &peers) const;
 
     // Read HCOMM channel contexts from device memory.
     Result ReadChannelContexts(ChannelHandle channel, uint32_t peerRank, SqContext &sqCtx, CqContext &cqCtx,
@@ -133,13 +161,16 @@ private:
     void FillWqCtx(const SqContext &sqCtx, uint32_t dstPe, UdmaWqCtx &dst) const;
     void FillCqCtx(const CqContext &cqCtx, UdmaCqCtx &dst) const;
     void FillMemInfo(const SqContext &sqCtx, const RegedBufferEntity &remoteBuf, UdmaUbmemInfo &dst) const;
-    void SetUdmaInfoSectionPtrs(AivUdmaInfo &info, void *base, uint64_t slotCount, uint32_t qpNum) const;
+    void SetUdmaInfoSectionPtrs(AivUdmaInfo &info, const void *base, uint64_t slots) const;
+    Result PopulateQueueContexts(AivUdmaInfo &info, uint8_t *eids) const;
+    void RestoreQueueCursors(AivUdmaInfo &info, const AivUdmaInfo &previous) const;
 
     // Allocate per-peer AMO scratch buffers.
     Result ReserveScratchBuffers();
 
     // Resource cleanup.
     void DestroyChannels();
+    void DestroyPeerChannels(uint32_t peer, PeerState &state);
     void FreeDeviceInfo();
     void CleanupResources();
     Result RemoveRankLocked(uint32_t rankId);
@@ -157,6 +188,11 @@ private:
 
     EndpointHandle localEndpoint_{nullptr};
     AivUdmaEndpointDesc localEndpointDesc_{};
+    AivUrmaLinkPolicy linkPolicy_{AivUrmaLinkPolicy::ALL};
+    uint32_t channelCount_{1};
+    uint32_t pathCapacity_{1};
+    std::vector<AivUrmaTopoPath> localPaths_{};
+    std::map<std::array<uint8_t, COMM_ADDR_EID_LEN>, EndpointHandle> pathEndpoints_{};
 
     // addr -> local memory registration
     std::map<uint64_t, LocalMr> localRegistrations_{};
@@ -166,8 +202,6 @@ private:
     // Device-side UDMA info blob (AivUdmaInfo + per-slot WQ/CQ/Mem arrays)
     void *udmaInfoDev_{nullptr};
     uint64_t udmaInfoSize_{0};
-    // Device-side remote EID table: uint8_t[rankCount][16]
-    void *eidDev_{nullptr};
     // Per-peer AMO scratch buffers
     std::vector<void *> amoBuffers_{};
 };
