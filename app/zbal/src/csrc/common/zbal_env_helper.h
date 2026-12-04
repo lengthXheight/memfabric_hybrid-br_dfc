@@ -43,6 +43,7 @@ public:
     static void DumpEnv() noexcept;
     /* ZBAL_DFC_BALANCE: prefill-only expert balance switch, on by default; decode never balances. */
     static bool DfcBalanceEnabled(int64_t scenarioMode);
+    static bool DfcWorkspaceBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
     static bool DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks);
     /* Combine tile-walker lane budget: the AIV lanes that issue the combine fabric writes. 0 = every lane (the

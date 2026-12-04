@@ -355,7 +355,8 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     // 3510: the legacy BlockMmad is not instantiable; the kernel only needs these element/tile traits from the aliases.
     struct OffBlockTraits {
         using ArchTag = Arch::AtlasA2;
-        using L1TileShape = GemmShape<128, 256, 256>;
+        using L1TileShape = GemmShape<(QuantMode_ == QUANT_MXFP4_W4A8 && ScenarioPolicy_::kPrefill) ? 256 : 128,
+                                      256, 256>;
         using ElementA = AType;
         using ElementB = BType;
         using ElementC = CType;

@@ -324,7 +324,7 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
 {
     CheckDfcWorkspaceShape(bs, h, ffnDim, numLocalExperts, epRankSize, topk);
     const int64_t cap = bs * topk;
-    const bool balance = EnvHelper::DfcBalanceEnabled(scenarioMode);
+    const bool balance = EnvHelper::DfcWorkspaceBalanceEnabled(scenarioMode);
     const int64_t rows = ResolveDfcWorkspaceRows(cap, maxOutputSize, balance, epRankSize);
 
     const uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);

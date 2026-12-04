@@ -11,11 +11,11 @@
  */
 #include "zbal_env_helper.h"
 #include "zbal_functions.h"
+#include "zbal_init_state.h"
 #include "zbal_logger.h"
 #if defined(ZBAL_ASCEND_NPU_A5)
 #include "zbal_dfc_layout.h"
 #include "zbal_sma_config.h"
-#include "zbal_init_state.h"
 #endif
 
 namespace zbal {
@@ -35,13 +35,18 @@ uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
 std::string EnvHelper::PROF_DIR = "/home/";
 bool EnvHelper::DFC_BALANCE = true;
 
+static bool ReadDfcBalanceEnv()
+{
+    return Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U;
+}
+
 void EnvHelper::Initialize() noexcept
 {
     PROF_ENABLED = (Func::GetEnv<uint32_t>(ENV_NAME_PROF_SWITCH, 0) == 1);
     PROF_TRACING_MAX_COUNT = Func::GetEnv(ENV_NAME_PROF_TRACING_COUNT, 0);
     PROF_DIR = Func::GetEnv<std::string>(ENV_NAME_PROF_DIR, "/home/");
     OP_DEFAULT_STREAM = (Func::GetEnv<uint32_t>(ENV_NAME_OP_DEFUALT_STREAM, 0) == 1);
-    DFC_BALANCE = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U);
+    DFC_BALANCE = ReadDfcBalanceEnv();
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
@@ -66,6 +71,11 @@ void EnvHelper::DumpEnv() noexcept
 bool EnvHelper::DfcBalanceEnabled(int64_t scenarioMode)
 {
     return scenarioMode == 0 && DFC_BALANCE;
+}
+
+bool EnvHelper::DfcWorkspaceBalanceEnabled(int64_t scenarioMode)
+{
+    return scenarioMode == 0 && (ZBALInitState::Instance().Bootstrapped() ? DFC_BALANCE : ReadDfcBalanceEnv());
 }
 
 bool EnvHelper::DfcWeightUdmaEnabled()

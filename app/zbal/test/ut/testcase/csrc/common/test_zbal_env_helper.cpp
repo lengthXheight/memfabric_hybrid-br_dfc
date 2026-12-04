@@ -15,6 +15,7 @@
 #include <string>
 
 #include "zbal_env_helper.h"
+#include "zbal_init_state.h"
 
 using namespace zbal;
 
@@ -140,6 +141,24 @@ TEST_F(TestZBALEnvHelper, DfcBalanceDefaultsOnInPrefillAndOffInDecode)
 {
     EXPECT_TRUE(EnvHelper::DfcBalanceEnabled(kPrefillScenario));
     EXPECT_FALSE(EnvHelper::DfcBalanceEnabled(kDecodeScenario));
+}
+
+TEST_F(TestZBALEnvHelper, DfcWorkspaceBalanceBeforeAndAfterBootstrap)
+{
+    auto &state = ZBALInitState::Instance();
+    const bool saved = state.Bootstrapped();
+    state.Bootstrapped(false);
+    setenv(ENV_NAME_DFC_BALANCE, "0", 1);
+    EXPECT_FALSE(EnvHelper::DfcWorkspaceBalanceEnabled(kPrefillScenario));
+    EnvHelper::Initialize();
+    unsetenv(ENV_NAME_DFC_BALANCE);
+    state.Bootstrapped(true);
+    EXPECT_FALSE(EnvHelper::DfcWorkspaceBalanceEnabled(kPrefillScenario));
+    state.Bootstrapped(false);
+    EXPECT_TRUE(EnvHelper::DfcWorkspaceBalanceEnabled(kPrefillScenario));
+    EXPECT_FALSE(EnvHelper::DfcWorkspaceBalanceEnabled(kDecodeScenario));
+    state.Bootstrapped(saved);
+    EnvHelper::Initialize();
 }
 
 TEST_F(TestZBALEnvHelper, DfcBalanceNonZeroEnablesPrefillOnly)

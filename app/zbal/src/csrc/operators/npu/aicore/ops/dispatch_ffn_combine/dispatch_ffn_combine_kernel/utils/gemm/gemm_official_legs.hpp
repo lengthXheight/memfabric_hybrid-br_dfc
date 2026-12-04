@@ -62,16 +62,17 @@ struct Legs {
             return 0;
         }
         using Config = W4A8Gemm;
+        using L1 = Config::L1<L1Shape>;
         using Scale = float8_e8m0_t;
-        auto scaleA = tla::MakeMxScaleLayout<Scale, layout::RowMajor, false>(128U, 8U);
+        auto scaleA = tla::MakeMxScaleLayout<Scale, layout::RowMajor, false>(L1Shape::M, 8U);
         auto scaleB = tla::MakeMxScaleLayout<Scale, layout::ColumnMajor, true>(8U, 256U);
         using Copy = Config::Copy<decltype(scaleA), decltype(scaleB)>;
         using Prologue = Gemm::Block::BlockPrologue<
             Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, layout::ColumnMajor>,
-            Gemm::GemmType<Config::A, layout::nZ>, Config::L1, Copy>;
+            Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
         auto &offResource = reinterpret_cast<Arch::Resource<Config::Arch> &>(kernel.resource);
         auto layoutB = tla::MakeLayout<Config::B, layout::ColumnMajor>(k, n);
-        typename Prologue::Params prologueParams{Config::L1{}, layoutB, false, offResource};
+        typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
         Prologue prologue(prologueParams);
         AscendC::GlobalTensor<Config::B> gmB;
         gmB.SetGlobalBuffer(reinterpret_cast<__gm__ Config::B *>(ptrB));

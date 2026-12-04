@@ -1,0 +1,59 @@
+--- a/app/zbal/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/utils/gemm/gemm_configs.hpp
++++ b/app/zbal/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/utils/gemm/gemm_configs.hpp
+@@ -58,9 +58,9 @@
+     using L0 = tla::Shape<Int<TileShape::M>, Int<TileShape::N>, Int<128>>;
+     using Dispatch = Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, 1, 2, 2>;
+
+-    template <class ScaleA, class ScaleB>
++    template <class ScaleA, class ScaleB, class PackedLayout = layout::ColumnMajor>
+     using Copy = Gemm::Tile::PackedMxA8W4TileCopyTla<
+-        Arch, A, layout::RowMajor, B, layout::ColumnMajor, A, layout::nZ, float8_e8m0_t, ScaleA,
++        Arch, A, layout::RowMajor, B, PackedLayout, A, layout::nZ, float8_e8m0_t, ScaleA,
+         float8_e8m0_t, ScaleB, half, layout::RowMajor, void, false, Gemm::Tile::ScaleGranularity::PER_TENSOR>;
+
+     template <class TileShape, class ScaleA, class ScaleB>
+--- a/app/zbal/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/utils/gemm/gemm_official_legs.hpp
++++ b/app/zbal/src/csrc/operators/npu/aicore/ops/dispatch_ffn_combine/dispatch_ffn_combine_kernel/utils/gemm/gemm_official_legs.hpp
+@@ -55,23 +55,26 @@
+
+ #if defined(ZBAL_ASCEND_NPU_A5)
+     // A5 MMAD cannot read packed FP4 weights, so the AIV unpacks each slab into E4M3 payload + e8m0 scales first.
++    template <class PackedLayout>
+     static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, GM_ADDR ptrB, uint32_t rows, uint32_t k,
+                                                        uint32_t n, uint32_t startCore)
+     {
+         if (rows == 0) {
+             return 0;
+         }
++        static_assert(!std::is_same_v<PackedLayout, layout::Weight4BitnZ> ||
++                          (L1Shape::N % 16 == 0 && L1Shape::K % 64 == 0), "Invalid FP4 nZ tile alignment");
+         using Config = W4A8Gemm;
+         using L1 = Config::L1<L1Shape>;
+         using Scale = float8_e8m0_t;
+         auto scaleA = tla::MakeMxScaleLayout<Scale, layout::RowMajor, false>(L1Shape::M, 8U);
+         auto scaleB = tla::MakeMxScaleLayout<Scale, layout::ColumnMajor, true>(8U, 256U);
+-        using Copy = Config::Copy<decltype(scaleA), decltype(scaleB)>;
++        using Copy = Config::Copy<decltype(scaleA), decltype(scaleB), PackedLayout>;
+         using Prologue = Gemm::Block::BlockPrologue<
+-            Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, layout::ColumnMajor>,
++            Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, PackedLayout>,
+             Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
+         auto &offResource = reinterpret_cast<Arch::Resource<Config::Arch> &>(kernel.resource);
+-        auto layoutB = tla::MakeLayout<Config::B, layout::ColumnMajor>(k, n);
++        auto layoutB = tla::MakeLayout<Config::B, PackedLayout>(k, n);
+         typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
+         Prologue prologue(prologueParams);
+         AscendC::GlobalTensor<Config::B> gmB;
+@@ -108,7 +111,11 @@
+         const uint32_t n = secondGemm ? params.problemShape.k() : params.problemShape.n();
+         auto base = reinterpret_cast<__gm__ uint8_t *>(kernel.PlanWeightBase(params, slot, secondGemm ? 2 : 0));
+         base += static_cast<uint64_t>(kernel.PlanSlabIdx(params, eid, slot)) * n * (k / 2);
+-        const uint32_t loops = PrologueMxFp4Weight(kernel, base, rows, k, n, startCore);
++        using W13Layout =
++            std::conditional_t<Kernel::ScenarioPolicy::kPrefill, layout::Weight4BitnZ, layout::ColumnMajor>;
++        const uint32_t loops =
++            secondGemm ? PrologueMxFp4Weight<layout::ColumnMajor>(kernel, base, rows, k, n, startCore) :
++                         PrologueMxFp4Weight<W13Layout>(kernel, base, rows, k, n, startCore);
+         startCore = (startCore + loops) % AscendC::GetBlockNum();
+     }
+ #endif // ZBAL_ASCEND_NPU_A5

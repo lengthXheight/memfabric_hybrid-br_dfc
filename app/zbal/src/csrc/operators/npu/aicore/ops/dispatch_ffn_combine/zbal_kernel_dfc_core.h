@@ -1324,7 +1324,7 @@ private:
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
-        using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
+        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
         // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
@@ -1351,10 +1351,8 @@ private:
 
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
-        // 256 rows per tile: L1/L0 traffic per output is (M_tile + N_tile) / (M_tile * N_tile), so a 128-row tile
-        // re-reads every B tile once more per M row and moves 1.5x what the 256-row tile does. Measured -1.5 ms
-        // of wall clock at the real shape. W4A8 keeps its 128-row tile, which its block and prologue are built on.
-        constexpr uint32_t kG1TileM = kIsW4A8 ? 128U : 256U;
+        // W4 producers and consumers must schedule exactly the same number of FP4 slabs.
+        constexpr uint32_t kG1TileM = kIsW4A8 ? L1TileShape::M : 256U;
         static_assert(DFC_DISPATCH_CHUNK_ROWS % kG1TileM == 0, "GMM1 tiles must fit within dispatch chunks");
         constexpr uint32_t kG1TileN = 256U;
         BlockScheduler blockScheduler1;
@@ -1528,7 +1526,7 @@ private:
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
-        using OffW4Block = W4A8Gemm::Block<ScaleLA, ScaleLB>;
+        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
         // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
@@ -3509,6 +3507,10 @@ private:
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         [[maybe_unused]] uint32_t prologueStartCore = 0;
+        // A local entry's unpack is deferred one plan step so the next entry's pull starts first. The plan
+        // rotates the lightest local to the tail, so "local" must be classified by slot, not by list index.
+        [[maybe_unused]] uint32_t pendingLocal = ~0U;
+        [[maybe_unused]] uint32_t pendingLocalRow = 0;
 #endif
         uint32_t weightCnt = 0;
         uint64_t weightBytes = 0;
@@ -3595,10 +3597,29 @@ private:
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
+                // Defer a local entry's unpack by one plan step so the next entry's pull lands first. A foreign
+                // entry must flush the pending local before its slot wait/produce; the rotated tail local is a
+                // normal entry and produces immediately.
+                if (PlanSlot(params, listIdx) < 0) {
+                    if (pendingLocal != ~0U) {
+                        OfficialLegs::ProduceW4A8Weight(*this, params, pendingLocal, false, pendingLocalRow,
+                                                        prologueStartCore);
+                    }
+                    pendingLocal = listIdx;
+                    pendingLocalRow = rowBase;
+                    if (listIdx + 1 < groups) {
+                        continue;
+                    }
+                } else if (pendingLocal != ~0U) {
+                    OfficialLegs::ProduceW4A8Weight(*this, params, pendingLocal, false, pendingLocalRow,
+                                                    prologueStartCore);
+                    pendingLocal = ~0U;
+                }
                 if (usedWeightUdma) {
                     WaitDispatchReady(params, listIdx);
                 }
                 OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                pendingLocal = ~0U;
             }
 #endif
         }
@@ -4666,6 +4687,7 @@ private:
         uint32_t prevGroupSum1 = 0;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         [[maybe_unused]] uint32_t prologueStartCore = 0;
+        [[maybe_unused]] uint32_t pairRowBase = 0;
 #endif
 
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH);
@@ -4697,7 +4719,17 @@ private:
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
                 if constexpr (kIsW4A8) {
-                    OfficialLegs::ProduceW4A8Weight(*this, params, groupIdx, false, prevGroupSum1, prologueStartCore);
+                    // Decode releases both groups' tokens before their W13 prologues. An odd tail runs immediately.
+                    if (!ScenarioPolicy::kPrefill && groupIdx % 2 == 0 && groupIdx + 1 < groups) {
+                        pairRowBase = prevGroupSum1;
+                    } else {
+                        if (!ScenarioPolicy::kPrefill && groupIdx % 2 != 0) {
+                            OfficialLegs::ProduceW4A8Weight(*this, params, groupIdx - 1, false, pairRowBase,
+                                                            prologueStartCore);
+                        }
+                        OfficialLegs::ProduceW4A8Weight(*this, params, groupIdx, false, prevGroupSum1,
+                                                        prologueStartCore);
+                    }
                 }
 #endif
                 prevGroupSum1 += currentM;

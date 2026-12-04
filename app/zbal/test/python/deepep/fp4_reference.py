@@ -184,7 +184,16 @@ def fp4_roundtrip(mat, axis):
     return out
 
 
-def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None):
+def weight4bit_nz_view(packed):
+    """CATLASS K32 x N16 fractals over ColumnMajor FP4 bytes [experts, N, K/2]."""
+    experts, n, k_bytes = packed.shape
+    if not n or n % 16 or not k_bytes or k_bytes % 16:
+        raise ValueError(f"Weight4BitnZ requires N aligned to 16 and K to 32, got N={n}, K={2 * k_bytes}")
+    # The two FP4 values in each byte stay adjacent and in the same nibble order.
+    return packed.reshape(experts, n, k_bytes // 16, 16).permute(0, 2, 1, 3)
+
+
+def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None, *, w13_nz=False):
     """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts.
 
     ``payload``/``scales`` may be preallocated by the caller (e.g. inside the symmetric
@@ -206,7 +215,11 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
         stop = min(start + step, nle)
         values = weights[start:stop].float() * channel_scales[start:stop].unsqueeze(1)
         packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
-        payload[start:stop] = packed
+        if w13_nz:
+            # Write directly into the final slab while keeping the ABI shape and byte count.
+            payload[start:stop].view(stop - start, k // 32, n, 16).copy_(weight4bit_nz_view(packed))
+        else:
+            payload[start:stop] = packed
         scales[start:stop] = scale.reshape(stop - start, n * kb_pad)
         if check_exact and not bool(torch.equal(deq, values)):
             raise AssertionError(f"exact W4A8 table is not E2M1 invariant, experts {start}..{stop - 1}")
@@ -223,7 +236,7 @@ def _torch_oracle_check():
     np.testing.assert_array_equal(_unpack_e2m1_t(torch.from_numpy(pack_e2m1(codes))).numpy().view(np.uint32),
                                   decode_e2m1(codes).view(np.uint32))
     rng = np.random.default_rng(20261114)
-    cases = [((3, 256, 320), 1), ((2, 96, 64), 2)]
+    cases = [((3, 256, 320), 1), ((2, 96, 64), 2), ((2, 320, 384), 1)]
     for shape, axis in cases:
         raw = (rng.standard_normal(shape) * 0.37).astype(np.float32)
         payload_np, scales_np, deq_np = quantize_fp4(raw, axis)
@@ -232,6 +245,13 @@ def _torch_oracle_check():
         np.testing.assert_array_equal(scales_t.numpy(), scales_np)
         np.testing.assert_array_equal(np.ascontiguousarray(deq_t.numpy()).view(np.uint32),
                                       np.ascontiguousarray(deq_np).view(np.uint32))
+        if axis == 1:
+            # Read each packed byte using its CATLASS fractal offset. K320/N384 has both W13 tile tails.
+            experts, k, n = shape
+            nz = weight4bit_nz_view(payload_t).contiguous().view(experts, -1).numpy()
+            k_byte = np.arange(k // 2)
+            byte_offset = (k_byte // 16) * n * 16 + np.arange(n)[:, None] * 16 + k_byte % 16
+            np.testing.assert_array_equal(nz[:, byte_offset], payload_np)
     # Sparse blocks drive the exponent to its clamp and the -127 subnormal scale.
     tiny = np.zeros((2, 64, 64), dtype=np.float32)
     tiny[0, 0, 0] = np.float32(2.0 ** -130)
@@ -269,7 +289,7 @@ def self_check_fp4():
         assert not np.any(scales[..., k // 32:])
     print("FP4_FORMAT PASS codes=16 signed_zero=1 ties=7 saturation=2 layouts=4", flush=True)
     _torch_oracle_check()
-    print("FP4_TORCH PASS edge=13 layouts=2 subnormal_scale=1", flush=True)
+    print("FP4_TORCH PASS edge=13 layouts=3 subnormal_scale=1 nz_layouts=2", flush=True)
 
 
 if __name__ == "__main__":
