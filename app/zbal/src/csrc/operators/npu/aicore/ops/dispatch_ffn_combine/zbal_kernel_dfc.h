@@ -170,6 +170,10 @@ private:
     uint32_t shmemId_ = 0;               // smem shm id backing the AIV-UDMA queue table
     bool weightUdma_ = false;
     bool combineRelayEnabled_ = false;
+    // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, the rest GM.
+    uint32_t laneCountDispatch_ = 0;
+    uint32_t laneCountCombine_ = 0;
+    uint32_t laneGmMask_ = 0;
     // dfc w2 host offload, copied from tiling in Init.
     DfcW2OffloadPolicy w2Offload_;
     uint32_t sharedExpert_ = 0;    // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
@@ -230,6 +234,9 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     balance_ = tiling->dispatchFFNCombineInfo.balance;
     balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
     balanceExperts_ = tiling->dispatchFFNCombineInfo.balanceExperts;
+    laneCountDispatch_ = tiling->dispatchFFNCombineInfo.laneCountDispatch;
+    laneCountCombine_ = tiling->dispatchFFNCombineInfo.laneCountCombine;
+    laneGmMask_ = tiling->dispatchFFNCombineInfo.laneGmMask;
     swigluLimit_ = tiling->dispatchFFNCombineInfo.swigluLimit;
     profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
     profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
@@ -435,6 +442,9 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.balance = balance_;
     params.balanceSlots = balanceSlots_;
     params.balanceExperts = balanceExperts_;
+    params.laneCountDispatch = laneCountDispatch_;
+    params.laneCountCombine = laneCountCombine_;
+    params.laneGmMask = laneGmMask_;
     params.swigluLimit = swigluLimit_;
     params.w2 = w2Offload_;
     params.aivNum = static_cast<uint32_t>(aivNum);

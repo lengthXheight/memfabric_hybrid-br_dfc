@@ -724,6 +724,25 @@ int32_t ZBALOpDispatchFFNCombine(
     info.sharedW2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedWeight2->data) : 0;
     info.sharedS2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedScale2->data) : 0;
 
+    // A5 mode-4 lane budget: rounds inside laneCount*15 use hardware flags, the tail falls back to GM.
+    // The choice is a launch-level constant; the device never reshapes the layout mid-launch.
+    // Size by the planner's heuristic budget (epr + balanceExperts), not the forced-migration worst case
+    // (epr + balanceSlots): a normal launch never holds more foreign experts than balanceExperts, and the rare
+    // Phase-2 forced migration that goes beyond it falls to the device's GM tail. Sizing for the typical bound
+    // keeps the low-count boundaries on hardware flags whenever the plan is not overflowing.
+    const uint32_t typicalForeign =
+        info.balanceExperts < info.balanceSlots ? info.balanceExperts : info.balanceSlots;
+    const uint32_t planRounds = expertPerRank + (info.balance != 0U ? typicalForeign : 0U);
+    // Any MX fp8 TU may distribute Combine output in AIV tiles; over-constraining the combine lanes there is safe.
+    const bool perCoreCombine = !(route.id == zbal::quant::RouteId::Mx8 || info.w2Offload != 0U);
+    const DfcLaneConfig laneConfig = DfcChooseLaneConfig(planRounds, info.sharedExpert != 0U, perCoreCombine);
+    info.laneCountDispatch = laneConfig.dispatchLanes;
+    info.laneCountCombine = laneConfig.combineLanes;
+    info.laneGmMask = laneConfig.gmMask;
+    ZBAL_LOG_DEBUG("DFC lane budget: rounds=" << planRounds << ", dispatchLanes=" << laneConfig.dispatchLanes
+                                              << ", combineLanes=" << laneConfig.combineLanes
+                                              << ", gmMask=" << laneConfig.gmMask);
+
     auto &coc = tilingData.cocTiling;
     coc.m0 = GMM_L1M;                          // unused on device; epilogue uses a local m0=16
     coc.k0 = GMM_L1K;                          // unused on device

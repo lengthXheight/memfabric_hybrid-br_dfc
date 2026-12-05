@@ -35,6 +35,11 @@ struct DispatchFFNCombineInfo {
     uint32_t balance;        // ZBAL_DFC_BALANCE: 0 = identity plan, 1 = expert migration on (prefill only)
     uint32_t balanceSlots;   // foreign-expert prefetch slots (forced-migration worst case), plan table + slabs
     uint32_t balanceExperts; // group-wide migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS)
+    // A5 mode-4 notification lanes: rounds below laneCount*DFC_LANE_DEPTH use hardware flags, the rest fall back
+    // to the GM channels. 0 = whole boundary on GM. Ignored on 2201 (no mode 4).
+    uint32_t laneCountDispatch;
+    uint32_t laneCountCombine;
+    uint32_t laneGmMask; // low-count boundaries routed to GM (DFC_LANE_GM_* bits)
     float swigluLimit;       // W4A8 only; 0 preserves standard SwiGLU
     // offset to moe scratch within workspace - uint64: the coc region alone
     // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)
@@ -131,6 +136,87 @@ constexpr uint64_t DfcStateWindowNeed(uint64_t ep, uint32_t experts)
     const uint64_t countsEnd = static_cast<uint64_t>(experts) * sizeof(int32_t);
     const uint64_t slotsEnd = DFC_STATE_COMBINE_DONE_OFFSET + ep * 2 * DFC_STATE_COMBINE_DONE_STRIDE;
     return countsEnd > slotsEnd ? countsEnd : slotsEnd;
+}
+
+// ===== A5 mode-4 stage-notification lanes =====
+// One flag id is a 15-deep credit counter, so a boundary with R rounds fits in ceil(R/15) ids without any
+// reverse ack. Lanes are per AIV subblock and per direction; the two directions use independent counters, so
+// the same numeric id may serve an AIV->AIC and an AIC->AIV boundary at the same time.
+constexpr uint32_t DFC_LANE_DEPTH = 15;
+constexpr uint32_t DFC_LANE_ID_COUNT = 12;
+constexpr uint32_t DFC_LANE_BASE_DISPATCH = 9; // dispatch -> GMM1 lanes before any low-count boundary is freed
+constexpr uint32_t DFC_LANE_BASE_COMBINE = 9;  // GMM2 -> combine lanes before any low-count boundary is freed
+
+// Freeing a low-count boundary to GM hands its id(s) to the routed boundary of the same direction.
+constexpr uint32_t DFC_LANE_GM_SWIGLU_GMM2 = 1U << 0U; // frees 1 dispatch lane, costs 4 GM waits
+constexpr uint32_t DFC_LANE_GM_SHARED_A = 1U << 1U;    // frees 2 dispatch lanes, costs 2 GM waits
+constexpr uint32_t DFC_LANE_GM_GMM1_SWIGLU = 1U << 2U; // frees 1 combine lane, costs 4 GM waits
+constexpr uint32_t DFC_LANE_GM_SHARED_C = 1U << 3U;    // frees 1 combine lane, costs 1 GM wait
+
+struct DfcLaneConfig {
+    uint32_t dispatchLanes;
+    uint32_t combineLanes;
+    uint32_t gmMask;
+};
+
+constexpr uint32_t DfcDispatchLanes(uint32_t mask)
+{
+    return DFC_LANE_BASE_DISPATCH + ((mask & DFC_LANE_GM_SWIGLU_GMM2) != 0U ? 1U : 0U) +
+           2U * ((mask & DFC_LANE_GM_SHARED_A) != 0U ? 1U : 0U);
+}
+
+constexpr uint32_t DfcCombineLanes(uint32_t mask)
+{
+    return DFC_LANE_BASE_COMBINE + ((mask & DFC_LANE_GM_GMM1_SWIGLU) != 0U ? 1U : 0U) +
+           ((mask & DFC_LANE_GM_SHARED_C) != 0U ? 1U : 0U);
+}
+
+constexpr uint32_t DfcLaneGmCost(uint32_t mask)
+{
+    return 2U * ((mask & DFC_LANE_GM_SHARED_A) != 0U ? 1U : 0U) +
+           4U * ((mask & DFC_LANE_GM_SWIGLU_GMM2) != 0U ? 1U : 0U) +
+           1U * ((mask & DFC_LANE_GM_SHARED_C) != 0U ? 1U : 0U) +
+           4U * ((mask & DFC_LANE_GM_GMM1_SWIGLU) != 0U ? 1U : 0U);
+}
+
+// rounds = worst-case plan groups of one launch (epr + balanceSlots when balance is on). Picks the cheapest mask
+// that covers every round. When even the fully freed layout is short, returns that layout and lets the device send
+// the tail (round >= lanes*DFC_LANE_DEPTH) to GM, so the operator still completes. perCoreCombine=false means the
+// combine side runs on the GM progress slots (AIV-tile / W2 offload), so its lanes are not constrained.
+inline DfcLaneConfig DfcChooseLaneConfig(uint32_t rounds, bool shared, bool perCoreCombine)
+{
+    const uint32_t sharedBits = DFC_LANE_GM_SHARED_A | DFC_LANE_GM_SHARED_C;
+    DfcLaneConfig best{DFC_LANE_BASE_DISPATCH, DFC_LANE_BASE_COMBINE, 0};
+    uint32_t bestCost = 0xFFFFFFFFU;
+    bool found = false;
+    for (uint32_t mask = 0; mask < 16U; ++mask) {
+        if (!shared && (mask & sharedBits) != 0U) {
+            continue;
+        }
+        const uint32_t dispatchLanes = DfcDispatchLanes(mask);
+        const uint32_t combineLanes = DfcCombineLanes(mask);
+        if (dispatchLanes > DFC_LANE_ID_COUNT || combineLanes > DFC_LANE_ID_COUNT) {
+            continue;
+        }
+        if (rounds > dispatchLanes * DFC_LANE_DEPTH ||
+            (perCoreCombine && rounds > combineLanes * DFC_LANE_DEPTH)) {
+            continue;
+        }
+        const uint32_t cost = DfcLaneGmCost(mask);
+        if (!found || cost < bestCost) {
+            found = true;
+            bestCost = cost;
+            best = DfcLaneConfig{dispatchLanes, combineLanes, mask};
+        }
+    }
+    if (found) {
+        return best;
+    }
+    uint32_t allFree = DFC_LANE_GM_SWIGLU_GMM2 | (shared ? DFC_LANE_GM_SHARED_A : 0U);
+    if (perCoreCombine) {
+        allFree |= DFC_LANE_GM_GMM1_SWIGLU | (shared ? DFC_LANE_GM_SHARED_C : 0U);
+    }
+    return DfcLaneConfig{DfcDispatchLanes(allFree), DfcCombineLanes(allFree), allFree};
 }
 
 // EXEC flags for runtime specialization

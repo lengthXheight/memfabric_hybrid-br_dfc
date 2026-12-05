@@ -124,6 +124,12 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_COMBINE_RELAY_HELPER,
     ZBAL_PROF_DFC_W2LOAD,
     ZBAL_PROF_DFC_AIC_GMM2_WAIT,
+    // Shared-expert actual-work spans: the stage waits, SyncAll barriers and releases stay off these lanes.
+    ZBAL_PROF_DFC_SHARED_GMM1,
+    ZBAL_PROF_DFC_SHARED_SWIGLU,
+    ZBAL_PROF_DFC_SHARED_GMM2,
+    ZBAL_PROF_DFC_SHARED_DEQUANT,
+    ZBAL_PROF_DFC_SHARED_ACCUM,
 
     ZBAL_PROF_BUTT,
 };
@@ -211,6 +217,9 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_COMBINE_RELAY_PLAN", false},
     {"DFC_COMBINE_RELAY_HELPER", false},
     {"DFC_W2LOAD", false},   {"DFC_AIC_GMM2_WAIT", false},
+    {"DFC_SHARED_GMM1", false},   {"DFC_SHARED_SWIGLU", false},
+    {"DFC_SHARED_GMM2", false},   {"DFC_SHARED_DEQUANT", false},
+    {"DFC_SHARED_ACCUM", false},
 };
 
 struct RankCoreMapping {
