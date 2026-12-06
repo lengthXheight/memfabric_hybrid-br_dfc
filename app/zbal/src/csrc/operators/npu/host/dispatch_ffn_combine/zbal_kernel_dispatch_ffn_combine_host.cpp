@@ -386,7 +386,15 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
 
     // Balance plan tables + prefetch slots; must mirror the device WorkspaceInfo and the adaptor Compute copy.
     const uint32_t balanceSlots = BalanceSlotCnt(EP, expertPerRank);
-    uint32_t planListCap = expertPerRank + balanceSlots;
+    // dfc w2 offload: one private w2/s2 slot per planned group; the legacy
+    // balanceSlots array still serves w1/s1 and the non-offload path.
+    const bool w2On = w2Offload && info.balance != 0U;
+    // Oversized experts are sliced into plan entries (finer GMM1/SwiGLU granularity) unless the w2 offload keys
+    // its slots by plan group or the w4a8 leg stages weights per group, which keep one entry per expert.
+    const bool w4a8On = quantMode == QUANT_MXFP4_W4A8;
+    const uint32_t planSplitRows = (w2On || w4a8On) ? 0U : zbal::dfc::DFC_PLAN_SPLIT_ROWS;
+    const uint32_t planListCap = static_cast<uint32_t>(
+        zbal::dfc::DfcPlanListCap(expertPerRank, balanceSlots, maxOutputSize, planSplitRows));
     size_t planExpertListSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t));
     size_t planListCumsumSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * sizeof(int32_t));
     size_t planEntrySrcCntSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * EP * sizeof(int32_t));
@@ -396,9 +404,6 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
 
     const uint32_t slotCnt = info.balance != 0 ? balanceSlots : 0;
     const size_t slotsU = slotCnt;
-    // dfc w2 offload: one private w2/s2 slot per planned group; the legacy
-    // balanceSlots array still serves w1/s1 and the non-offload path.
-    const bool w2On = w2Offload && info.balance != 0U;
     const size_t w2SlotsU = w2On ? static_cast<size_t>(planListCap) : slotsU;
     size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N));
@@ -455,7 +460,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
                           dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (info.combineRelayEnabled != 0) {
-        cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + slotCnt);
+        cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(planListCap);
     }
 
     // initRouting workspace: sort + scatter + flags + reserved

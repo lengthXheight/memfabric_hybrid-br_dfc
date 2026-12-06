@@ -152,6 +152,26 @@ ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkBytes(uint64_t maxOutputSize, uint64
     return DfcDispatchChunkCount(maxOutputSize) * listCap * DFC_DISPATCH_CHUNK_FLAG_BYTES;
 }
 
+// Plan-entry row cap: an expert whose row span exceeds this is emitted as several plan entries (slices), so
+// GMM1 retires - and SwiGLU releases - one bounded slice at a time instead of a whole hot expert. The slice
+// entries of one expert share its weight slab and its prefetch slot. 0 keeps one entry per expert (the w2
+// offload path keys one private w2 slot per plan group, so it keeps the unsliced layout).
+constexpr uint32_t DFC_PLAN_SPLIT_ROWS = 4096U;
+
+// Extra plan entries the slice rule can add: one per DFC_PLAN_SPLIT_ROWS rows of the whole plan. Every entry
+// contributes ceil(rows / slice) - 1 extra entries and the sum of those stays within ceil(total / slice).
+ZBAL_DFC_LAYOUT_FN uint32_t DfcPlanSplitAllowance(uint64_t maxOutputRows, uint32_t splitRows)
+{
+    return splitRows == 0 ? 0U : static_cast<uint32_t>((maxOutputRows + splitRows - 1) / splitRows);
+}
+
+// Plan-table capacity: home experts + prefetch slots + the slice allowance.
+ZBAL_DFC_LAYOUT_FN uint64_t DfcPlanListCap(uint64_t expertPerRank, uint64_t slots, uint64_t maxOutputRows,
+                                           uint32_t splitRows)
+{
+    return expertPerRank + slots + DfcPlanSplitAllowance(maxOutputRows, splitRows);
+}
+
 constexpr uint32_t DFC_RELAY_MAX_RANKS = 128;
 constexpr uint32_t DFC_RELAY_MAX_TASKS = 64;
 constexpr uint32_t DFC_RELAY_ROWS = 16;
