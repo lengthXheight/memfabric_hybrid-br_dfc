@@ -391,7 +391,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     const bool w2On = w2Offload && info.balance != 0U;
     // Oversized experts are sliced into plan entries (finer GMM1/SwiGLU granularity) unless the w2 offload keys
     // its slots by plan group or the w4a8 leg stages weights per group, which keep one entry per expert.
-    const bool w4a8On = quantMode == QUANT_MXFP4_W4A8;
+    const bool w4a8On = route.id == zbal::quant::RouteId::Mx4A8;
     const uint32_t planSplitRows = (w2On || w4a8On) ? 0U : zbal::dfc::DFC_PLAN_SPLIT_ROWS;
     const uint32_t planListCap = static_cast<uint32_t>(
         zbal::dfc::DfcPlanListCap(expertPerRank, balanceSlots, maxOutputSize, planSplitRows));
