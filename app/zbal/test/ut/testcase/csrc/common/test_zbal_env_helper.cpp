@@ -242,13 +242,13 @@ TEST_F(TestZBALEnvHelper, ClampDfcBalanceGatePermilleBoundaries)
     EXPECT_EQ(EnvHelper::ClampDfcBalanceGatePermille(5000), 2000);
 }
 
-TEST_F(TestZBALEnvHelper, ResolveDfcCombineLanesAutoByChip)
+TEST_F(TestZBALEnvHelper, ResolveDfcCombineLanesAutoKeepsEveryLane)
 {
-    // 0 = auto: A3-class (<= 48 AIV cores) uses every lane, A5-class backs off to half (72 -> 36 matches the
-    // normal combine kernel's measured optimum).
+    // 0 = every lane on every platform: the normal combine kernel's A5 core backoff does not transfer to the
+    // DFC push path (a50 EP8 measured a 1.5%/8.6% regression on hotskew/random when halved).
     EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 48), 48u);
-    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 64), 32u);
-    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 72), 36u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 64), 64u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 72), 72u);
     EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 2), 2u);
     EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 0), 0u);
 }

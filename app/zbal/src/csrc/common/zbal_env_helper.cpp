@@ -28,9 +28,6 @@ static constexpr uint32_t DFC_BALANCE_SLICE_ALIGN = 256;
 static constexpr int64_t DFC_BALANCE_GATE_PM_DEFAULT = 1100;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MIN = 1050;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MAX = 2000;
-// A3-class SoCs top out at 48 AIV cores; a larger count is A5-like. A5 halves the combine fabric-write lane
-// budget: at full core count the NoC write burst back-pressures and the aggregate bandwidth falls again.
-static constexpr uint32_t DFC_COMBINE_A3_MAX_AIV = 48;
 static constexpr uint32_t DFC_COMBINE_LANES_MIN = 2;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
@@ -108,7 +105,9 @@ uint32_t EnvHelper::ResolveDfcCombineLanes(uint32_t raw, uint32_t aivNum)
     if (aivNum == 0U) {
         return 0U; // no device fact: leave the caller's legacy full-lane behaviour
     }
-    uint32_t lanes = raw == 0U ? (aivNum > DFC_COMBINE_A3_MAX_AIV ? aivNum / 2U : aivNum) : raw;
+    // 0 = every lane: the normal combine kernel's A5 core backoff does not transfer to this push path
+    // (a50 EP8 measured: halving the lanes cost 1.5% on hotskew and 8.6% on random).
+    uint32_t lanes = raw == 0U ? aivNum : raw;
     if (lanes > aivNum) {
         lanes = aivNum;
     }

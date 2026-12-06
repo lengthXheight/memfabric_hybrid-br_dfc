@@ -723,8 +723,9 @@ int32_t ZBALOpDispatchFFNCombine(
     info.combineRelayEnabled =
         zbal::EnvHelper::DfcCombineRelayEnabled(scenarioMode, route.id == zbal::quant::RouteId::Mx8, ranks);
 
-    // Combine fabric-write lane budget: a full-core launch back-pressures the A5 NoC (aggregate bandwidth first
-    // rises then falls with the core count), so auto backs off to half the AIV lanes on A5-class chips.
+    // Combine fabric-write lane budget: 0 keeps every AIV lane, the measured default — the normal combine
+    // kernel's A5 core backoff does not transfer to this push path (a50 EP8: halving the lanes cost 1.5% on
+    // hotskew and 8.6% on random). A smaller budget stays available as an explicit experiment.
     // The budget only reaches the AIV-tile combine walk (MX fp8 prefill); the block walk is tile-aligned with its
     // own AIC, and relay keeps every lane because its helper tasks would otherwise need their own budget.
     const bool combineTileLanes = scenarioMode == 0 && route.id == zbal::quant::RouteId::Mx8;

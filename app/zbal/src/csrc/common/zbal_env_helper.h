@@ -45,8 +45,9 @@ public:
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
     static bool DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks);
-    /* Combine tile-walker lane budget: the AIV lanes that issue the combine fabric writes. 0 = auto (A5-class
-     * chips back off to half the AIV lanes, other platforms use every lane); resolved value is even, [2, aivNum]. */
+    /* Combine tile-walker lane budget: the AIV lanes that issue the combine fabric writes. 0 = every lane (the
+     * default; the normal combine kernel's A5 core backoff does not transfer to this push path); resolved value
+     * is even, [2, aivNum]. */
     static uint32_t DfcCombineLanes();
     static uint32_t ResolveDfcCombineLanes(uint32_t raw, uint32_t aivNum);
     /* Provable worst-case foreign-expert prefetch slots for one receiver under forced migration. */
