@@ -36,7 +36,6 @@ constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
 // Every window offset is rounded up to 32B by BalanceWindowInts; the whole plan working set lives in UB.
 struct BalancePlanLayout {
     uint32_t meta;               // 8 words: [0]=magic [1]=listLen [2]=overflow, 3..7 pad (32B GM copy)
-    uint32_t listCap;            // epr + slots + slice allowance: emitted entries never exceed it
     uint32_t homeLoad;           // R
     uint32_t balance;            // R
     uint32_t maxLoadBeforeSlice; // R    largest load that leaves room for one incoming slice
@@ -69,12 +68,12 @@ CATLASS_DEVICE uint32_t BalanceWindowInts(uint32_t ints)
     return (ints + 7u) & ~7u;
 }
 
-CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr, uint32_t slots, uint32_t listCap)
+CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr, uint32_t slots)
 {
     const uint32_t E = R * epr;
+    const uint32_t listCap = epr + slots;
     BalancePlanLayout L;
     L.meta = 0;
-    L.listCap = listCap;
     L.homeLoad = L.meta + 8;
     L.balance = L.homeLoad + BalanceWindowInts(R);
     L.maxLoadBeforeSlice = L.balance + BalanceWindowInts(R);
@@ -479,11 +478,11 @@ CATLASS_DEVICE void BalanceSortEntries(AscendC::LocalTensor<int32_t> &ub, const 
 
 // build local/foreign experts token/weights/scales details, return listLen
 CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
-                                             uint32_t epr, uint32_t me, uint32_t slots, uint32_t splitRows)
+                                             uint32_t epr, uint32_t me, uint32_t slots)
 {
     const uint32_t E = R * epr;
     const uint32_t homeBase = me * epr;
-    const uint32_t listCap = L.listCap;
+    const uint32_t listCap = epr + slots;
     const uint32_t blockInts = epr * R;
     // One vector clear per table; stale UB contents from earlier stages must not leak into the emitted plan.
     AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
@@ -576,49 +575,15 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
     int32_t rowBase = 0;
     for (uint32_t pos = 0; pos < candCnt; pos++) {
         const uint32_t c = static_cast<uint32_t>(ub(L.entryOrder + pos));
-        const int32_t e = ub(L.entryScratch + c * 4 + 0);
-        const int32_t rows = ub(L.entryScratch + c * 4 + 1);
-        const int32_t g0 = ub(L.entryScratch + c * 4 + 2);
-        const int32_t slot = ub(L.entryScratch + c * 4 + 3);
-        if (listLen >= listCap) {
-            break; // unreachable while DfcPlanListCap's allowance covers the split
-        }
-        // Slice an oversized expert into contiguous row ranges: same expert and slot, g0 advanced by the rows
-        // already emitted, so GMM1 retires (and SwiGLU releases) one bounded slice at a time. splitRows == 0
-        // keeps one entry per expert.
-        uint32_t slice = splitRows;
-        if (slice == 0 || rows <= static_cast<int32_t>(slice)) {
-            slice = static_cast<uint32_t>(rows > 0 ? rows : 1);
-        }
-        // Never overrun the table: enlarge the slice when the remaining entry budget is tight (dead while the
-        // allowance holds; kept so a bad geometry cannot corrupt the plan).
-        const uint32_t room = listCap - listLen;
-        if ((static_cast<uint32_t>(rows) + slice - 1) / slice > room) {
-            slice = (static_cast<uint32_t>(rows) + room - 1) / room;
-            if (slice == 0) {
-                slice = 1;
-            }
-        }
-        int32_t emitted = 0;
-        do {
-            int32_t take = rows - emitted;
-            if (take > static_cast<int32_t>(slice)) {
-                take = static_cast<int32_t>(slice);
-            }
-            const uint32_t ent = L.expertList + listLen * 4;
-            ub.SetValue(ent, e);
-            ub.SetValue(ent + 1, rowBase);
-            ub.SetValue(ent + 2, take);
-            ub.SetValue(ent + 3, slot);
-            ub.SetValue(L.listCumsum + listLen, rowBase);
-            ub.SetValue(L.g0List + listLen, g0 + emitted);
-            rowBase += take;
-            emitted += take;
-            listLen++;
-        } while (emitted < rows && listLen < listCap);
-        if (emitted < rows) {
-            return listLen; // defensive: cannot happen while the allowance holds
-        }
+        const uint32_t ent = L.expertList + listLen * 4;
+        ub.SetValue(ent, ub(L.entryScratch + c * 4 + 0));
+        ub.SetValue(ent + 1, rowBase);
+        ub.SetValue(ent + 2, ub(L.entryScratch + c * 4 + 1));
+        ub.SetValue(ent + 3, ub(L.entryScratch + c * 4 + 3));
+        ub.SetValue(L.listCumsum + listLen, rowBase);
+        ub.SetValue(L.g0List + listLen, ub(L.entryScratch + c * 4 + 2));
+        rowBase += ub(L.entryScratch + c * 4 + 1);
+        listLen++;
     }
 
     // Per entry, walk the ranks and fill its staging from the cross-rank cumsum ∩ [g0,g1); staging pre-zeroed.
@@ -657,10 +622,10 @@ CATLASS_DEVICE void BalanceCopyTableOut(GM_ADDR tableGm, AscendC::LocalTensor<in
 // planMeta fill + UB -> GM write-out of the tables.
 CATLASS_DEVICE void BalanceWritePlanTables(GM_ADDR planExpertList, GM_ADDR planListCumsum, GM_ADDR planEntrySrcCnt,
                                            GM_ADDR planEntrySrcOff, GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R,
-                                           uint32_t epr, AscendC::LocalTensor<int32_t> &ub,
+                                           uint32_t epr, uint32_t slots, AscendC::LocalTensor<int32_t> &ub,
                                            const BalancePlanLayout &L, uint32_t listLen)
 {
-    const uint32_t listCap = L.listCap;
+    const uint32_t listCap = epr + slots;
     ub.SetValue(L.meta + 0, static_cast<int32_t>(BALANCE_PLAN_MAGIC));
     ub.SetValue(L.meta + 1, static_cast<int32_t>(listLen));
     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
@@ -682,13 +647,12 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
                                               AscendC::LocalTensor<int32_t> &ub, GM_ADDR planExpertList,
                                               GM_ADDR planListCumsum, GM_ADDR planEntrySrcCnt, GM_ADDR planEntrySrcOff,
                                               GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R, uint32_t epr,
-                                              uint32_t me, uint32_t slots, uint32_t listCap, uint32_t splitRows,
-                                              uint32_t sliceRows, uint32_t localMin,
+                                              uint32_t me, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
                                               uint32_t gatePermille, uint32_t balance,
                                               const uint32_t *rankMaxOutputRows, uint64_t *phaseCycles)
 {
     (void)balance; // budget rule: fixed-width slices, the old tk slicing is gone
-    const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots, listCap);
+    const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots);
     if (static_cast<uint64_t>(L.totalInts) * sizeof(int32_t) > BALANCE_UB_LIMIT) {
         // No plan written: no fallback once balance != 0; host UB gate rejects these launches, defensive only.
         return;
@@ -722,11 +686,11 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     BalanceBuildAllocMe(ub, L, R, epr, me);
 
     BALANCE_PHASE(4);
-    const uint32_t listLen = BalanceBuildMyTables(ub, L, R, epr, me, slots, splitRows);
+    const uint32_t listLen = BalanceBuildMyTables(ub, L, R, epr, me, slots);
 
     BALANCE_PHASE(5);
     BalanceWritePlanTables(planExpertList, planListCumsum, planEntrySrcCnt, planEntrySrcOff, planKeepRows, planMeta, R,
-                           epr, ub, L, listLen);
+                           epr, slots, ub, L, listLen);
     // Keep the 11-stamp contract the caller's tag 6/7 dump expects; the tail stages are now no-ops.
     BALANCE_PHASE(6);
     BALANCE_PHASE(7);
@@ -736,13 +700,13 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
 #undef BALANCE_PHASE
 }
 
-CATLASS_DEVICE uint32_t BalancePlanLen(__gm__ int32_t *meta, uint32_t epr, uint32_t planListCap)
+CATLASS_DEVICE uint32_t BalancePlanLen(__gm__ int32_t *meta, uint32_t epr, uint32_t slots)
 {
     if (static_cast<uint32_t>(meta[0]) != BALANCE_PLAN_MAGIC) {
         return epr;
     }
     const int32_t len = meta[1];
-    if (len < 1 || len > static_cast<int32_t>(planListCap)) {
+    if (len < 1 || len > static_cast<int32_t>(epr + slots)) {
         return epr;
     }
     return static_cast<uint32_t>(len);

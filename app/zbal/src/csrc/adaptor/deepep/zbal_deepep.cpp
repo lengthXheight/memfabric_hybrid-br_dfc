@@ -153,12 +153,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     /* Prefill expert-balance plan tables + weight prefetch slots */
     // remain infos and migrate In infos of current rank experts
-    const bool w2On = offload && balance;
-    // Oversized experts are sliced into plan entries unless a per-group weight path keys slots by plan group.
-    const bool w4a8 = route.id == zbal::quant::RouteId::Mx4A8;
-    const uint32_t planSplitRows = (w2On || w4a8) ? 0U : zbal::dfc::DFC_PLAN_SPLIT_ROWS;
-    size_t planListCap = static_cast<size_t>(zbal::dfc::DfcPlanListCap(
-        expertPerRank, DfcBalanceSlotCnt(EP, expertPerRank), maxOutputSize, planSplitRows));
+    size_t planListCap = static_cast<size_t>(expertPerRank) + DfcBalanceSlotCnt(EP, expertPerRank);
 
     //// plan table size
     // 4-num tuple. (1)expertId (2)rowBase:expert gmm output write to local offset
@@ -176,6 +171,9 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     // 32B block, and the 512B-rounded slot is unchanged either way
     size_t planMetaSize = Align512(8 * sizeof(int32_t));
     size_t slotsU = balance ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0; // slot count
+    // dfc w2 offload: one private w2/s2 slot per planned group; the legacy
+    // balanceSlots array still serves w1/s1 and the non-offload path.
+    const bool w2On = offload && balance;
     const size_t w2SlotsU = w2On ? static_cast<size_t>(planListCap) : slotsU;
     size_t slotW1Size = zbal::dfc::Align512(slotsU * zbal::dfc::W1SlabBytes(K, N, route.bPayloadBits));
     size_t slotS1Size = zbal::dfc::Align512(slotsU * zbal::dfc::S1SlabBytes(K, N)); // w1 scale slot size
@@ -228,7 +226,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
                           dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (combineRelayEnabled) {
-        cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(static_cast<uint32_t>(planListCap));
+        cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + static_cast<uint32_t>(slotsU));
     }
 
     size_t initRoutingWorkspace = static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 +

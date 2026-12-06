@@ -2932,22 +2932,6 @@ private:
         return params.balance != 0;
     }
 
-    // Plan-entry row cap for this launch: oversized experts are sliced into entries of at most this many rows.
-    // The w2 offload keys one private w2 slot per plan group and the w4a8 leg stages weights per group, so both
-    // keep one entry per expert.
-    CATLASS_DEVICE static uint32_t PlanSplitRows(Params const &params)
-    {
-        return (kIsW4A8 || W2OffloadOn(params)) ? 0U : zbal::dfc::DFC_PLAN_SPLIT_ROWS;
-    }
-
-    // Plan-table capacity: epr + prefetch slots + the slice allowance, mirroring the host sizing.
-    CATLASS_DEVICE static uint32_t PlanListCap(Params const &params)
-    {
-        return static_cast<uint32_t>(zbal::dfc::DfcPlanListCap(
-            static_cast<uint32_t>(params.expertPerRank), static_cast<uint32_t>(params.balanceSlots),
-            static_cast<uint64_t>(params.maxOutputSize), PlanSplitRows(params)));
-    }
-
     CATLASS_DEVICE __gm__ int32_t *PlanEntries() const
     {
         return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanExpertList);
@@ -2973,7 +2957,7 @@ private:
     {
         const uint32_t ep = static_cast<uint32_t>(params.EP);
         const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
-        const uint32_t listCap = PlanListCap(params);
+        const uint32_t listCap = epr + static_cast<uint32_t>(params.balanceSlots);
         DcciPlanTable(workspaceInfo.ptrPlanMeta, 8 * static_cast<uint32_t>(sizeof(int32_t)));
         DcciPlanTable(workspaceInfo.ptrPlanExpertList, listCap * 4 * static_cast<uint32_t>(sizeof(int32_t)));
         DcciPlanTable(workspaceInfo.ptrPlanListCumsum, listCap * static_cast<uint32_t>(sizeof(int32_t)));
@@ -2993,7 +2977,7 @@ private:
         }
         const uint32_t epr = static_cast<uint32_t>(params.expertPerRank);
         return BalancePlanLen(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanMeta), epr,
-                              PlanListCap(params));
+                              static_cast<uint32_t>(params.balanceSlots));
     }
 
     // Rows of compute-list group g (cumsumMM expert total in the identity path).
@@ -3175,11 +3159,6 @@ private:
             return false;
         }
         const uint32_t e = static_cast<uint32_t>(ent[listIdx * 4]);
-        // Slice entries of one expert share its slab and its prefetch slot: copy it once at the first slice.
-        if (listIdx > 0 && ent[(listIdx - 1) * 4 + 3] == slot &&
-            static_cast<uint32_t>(ent[(listIdx - 1) * 4]) == e) {
-            return false;
-        }
         const uint32_t home = e / static_cast<uint32_t>(params.expertPerRank);
         const int64_t localIdx = static_cast<int64_t>(e % static_cast<uint32_t>(params.expertPerRank));
         int64_t per[4];
@@ -3647,7 +3626,8 @@ private:
 #endif
             }
             // Dispatch-ready counters: zero every launch so the AIC can wait for a plain aivNum bound.
-            const uint32_t listCap = PlanListCap(params);
+            const uint32_t listCap =
+                static_cast<uint32_t>(params.expertPerRank) + static_cast<uint32_t>(params.balanceSlots);
             const uint32_t readyInts = listCap * static_cast<uint32_t>(DFC_READY_FLAG_INTS);
             AscendC::GlobalTensor<int32_t> readyGm;
             readyGm.SetGlobalBuffer(DispatchReadyAddr());
@@ -3865,7 +3845,7 @@ private:
 
     CATLASS_DEVICE uint32_t RelayGroupCapacity(Params const &params) const
     {
-        return static_cast<uint32_t>(PlanListCap(params));
+        return params.expertPerRank + (BalanceEnabled(params) ? params.balanceSlots : 0);
     }
 
     CATLASS_DEVICE __gm__ uint32_t *RelayPlanningFlag(Params const &params, uint32_t slot) const
@@ -3941,7 +3921,7 @@ private:
         const uint32_t ranks = params.EP;
         const uint32_t epr = params.expertPerRank;
         const uint32_t slots = params.balanceSlots;
-        const auto layout = BalanceMakePlanLayout(ranks, epr, slots, PlanListCap(params));
+        const auto layout = BalanceMakePlanLayout(ranks, epr, slots);
         auto ub = resource.ubBuf.template GetBufferByByte<int32_t>(0);
         // Reuse the Dispatch placement and group ordering with the already all-gathered counts.
         BalanceLoadCounts(tokenPerExpert, ub, layout, ranks, epr);
@@ -3953,7 +3933,7 @@ private:
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
             BalanceBuildAllocMe(ub, layout, ranks, epr, src);
-            const uint32_t groups = BalanceBuildMyTables(ub, layout, ranks, epr, src, slots, PlanSplitRows(params));
+            const uint32_t groups = BalanceBuildMyTables(ub, layout, ranks, epr, src, slots);
             group_counts[src] = groups;
             max_groups = max(max_groups, groups);
             uint32_t row_base = 0;
@@ -4588,7 +4568,7 @@ private:
                     workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff, workspaceInfo.ptrPlanKeepRows,
                     workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
-                    static_cast<uint32_t>(params.balanceSlots), PlanListCap(params), PlanSplitRows(params),
+                    static_cast<uint32_t>(params.balanceSlots),
                     params.balanceCopyRows, params.balanceLocalMin, params.balanceGatePermille, params.balance,
                     rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are
@@ -5518,9 +5498,9 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // Plan tables use listCap = epr + S + slice allowance; the walk must mirror host Calc/adaptor Compute.
+            // Plan tables use listCap = epr + S, slotCnt = S; the walk must mirror host Calc/adaptor Compute.
             const uint32_t slots = static_cast<uint32_t>(params.balanceSlots);
-            uint32_t listCap = PlanListCap(params);
+            uint32_t listCap = static_cast<uint32_t>(params.expertPerRank) + slots;
             ptrPlanExpertList = params.ptrWorkspace + workspaceOffset;
             {
                 int64_t sz = static_cast<int64_t>(listCap) * 4 * sizeof(int32_t);
@@ -5621,14 +5601,16 @@ private:
             // CalcDispatchFFNCombineWorkspaceSize tail and the adaptor size walk.
             ptrDispatchReady = params.ptrWorkspace + workspaceOffset;
             {
-                const int64_t listCap = static_cast<int64_t>(PlanListCap(params));
+                const int64_t listCap =
+                    static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
                 workspaceOffset += DfcAlign512(listCap * DFC_READY_FLAG_INTS * static_cast<int64_t>(sizeof(uint32_t)));
             }
 
             // Row-chunk ready counters follow the dispatch-ready block; allocated only when balancing.
             ptrDispatchChunks = params.ptrWorkspace + workspaceOffset;
             if (params.balance != 0) {
-                const int64_t listCap = static_cast<int64_t>(PlanListCap(params));
+                const int64_t listCap =
+                    static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
                 workspaceOffset += DfcAlign512(static_cast<int64_t>(DfcDispatchChunkBytes(
                     static_cast<uint64_t>(params.maxOutputSize), static_cast<uint64_t>(listCap))));
             }
