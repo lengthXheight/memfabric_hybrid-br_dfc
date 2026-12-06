@@ -21,7 +21,9 @@
 #include <atomic>
 
 namespace zbal {
-static constexpr uint32_t DFC_BALANCE_EXPERTS_DEFAULT = 4;
+// Auto by default: on the DT EP16 sweep the planner's own count matched the best fixed budget on every measured
+// distribution and beat the old fixed 4 by 9.4% on the heavy tail. A fixed value still overrides it.
+static constexpr uint32_t DFC_BALANCE_EXPERTS_DEFAULT = 0;
 // The plan table is sized epr + slots foreign entries, so the budget only needs to cover the ranks that can
 // actually shed; 64 keeps every EP this operator accepts uncovered (EP <= DFC_MAX_EP = 128).
 static constexpr uint32_t DFC_BALANCE_EXPERTS_MAX = 64;
