@@ -701,7 +701,6 @@ int32_t ZBALOpDispatchFFNCombine(
     // build can be A/B'd from the launcher without a rebuild.
     info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();
     info.balanceLocalMin = zbal::EnvHelper::DfcBalanceLocalMin();
-    info.balanceMultiSlice = zbal::EnvHelper::DfcBalanceMultiSlice() ? 1U : 0U;
     info.balanceConcentrate = zbal::EnvHelper::DfcBalanceConcentrate() ? 1U : 0U;
     // Phase-1 receiver ceiling in permille of the mean: 1000 keeps the old mean cap, the row-capacity permille
     // lets a few receivers absorb the whole overflow and so needs fewer migrated experts.

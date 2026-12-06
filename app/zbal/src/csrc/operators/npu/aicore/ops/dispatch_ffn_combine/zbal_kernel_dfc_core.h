@@ -228,7 +228,6 @@ public:
         uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
         uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
-        uint32_t balanceMultiSlice = 0;  // 1 = one receiver may accumulate several slices of the same expert
         uint32_t balanceConcentrate = 0; // 1 = prefer a receiver that already holds the expert
         uint32_t balanceCapPermille = 1000; // Phase-1 receiver ceiling, permille of the mean (row capacity caps it)
         uint32_t balanceGatePermille = 1100; // Phase-1 hotness gate, permille of the mean
@@ -3891,7 +3890,7 @@ private:
         BalanceSeedAlloc(ub, layout, ranks, epr);
         bool overflow = false;
         BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceCopyRows,
-                             params.balanceLocalMin, params.balanceMultiSlice, params.balanceConcentrate,
+                             params.balanceLocalMin, params.balanceConcentrate,
                              params.balanceCapPermille, params.balanceGatePermille, rankMaxOutputRows_, overflow);
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
@@ -4532,7 +4531,7 @@ private:
                     workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
                     static_cast<uint32_t>(params.balanceSlots),
-                    params.balanceCopyRows, params.balanceLocalMin, params.balanceMultiSlice,
+                    params.balanceCopyRows, params.balanceLocalMin,
                     params.balanceConcentrate, params.balanceCapPermille, params.balanceGatePermille, params.balance,
                     rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are

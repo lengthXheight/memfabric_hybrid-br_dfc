@@ -25,7 +25,6 @@
 #define ENV_NAME_DFC_BALANCE              "ZBAL_DFC_BALANCE"
 #define ENV_NAME_DFC_BALANCE_COPY_ROWS    "ZBAL_DFC_BALANCE_COPY_ROWS"
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
-#define ENV_NAME_DFC_BALANCE_MULTI_SLICE  "ZBAL_DFC_BALANCE_MULTI_SLICE"
 #define ENV_NAME_DFC_BALANCE_CONCENTRATE  "ZBAL_DFC_BALANCE_CONCENTRATE"
 #define ENV_NAME_DFC_BALANCE_CAP_PM       "ZBAL_DFC_BALANCE_CAP_PERMILLE"
 #define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
@@ -56,9 +55,6 @@ public:
     /* Rows a shed expert keeps on its home rank; it bounds the movable part of an expert to expertCnt - this. */
     static uint32_t DfcBalanceLocalMin();
     static uint32_t ClampDfcBalanceLocalMin(uint32_t raw);
-    /* 1 lets one receiver take several slices of the same expert (one plan entry, one prefetch slot); the rows
-     * accumulate into the same (expert, receiver) cell, which is what forced migration already does. */
-    static bool DfcBalanceMultiSlice();
     /* 1 makes the Phase-1 receiver choice prefer a rank that already holds the expert and still has room, so one
      * prefetched weight slab serves as many rows as possible instead of being copied per receiver. */
     static bool DfcBalanceConcentrate();

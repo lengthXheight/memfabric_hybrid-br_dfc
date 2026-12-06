@@ -182,8 +182,9 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 //   * the expert keeps kLocalMin + (N - kLocalMin) % kCopyRows rows (2048..4095 for N > 2048) and hands the rest out
 //     as fixed kCopyRows-row slices;
 //   * a receiver must fit the whole slice within both its Phase-1 ceiling and its own maxOutputSize, including
-//     slices from earlier rounds. It needs a free prefetch slot and may take one slice per expert. The least
-//     loaded eligible rank goes first (ties by rank index). When none is eligible, the remaining rows stay home.
+//     slices from earlier rounds. It needs a free prefetch slot (a receiver that already holds the expert needs
+//     none) and may accumulate several slices of the same expert into one plan entry. The least loaded eligible
+//     rank goes first (ties by rank index). When none is eligible, the remaining rows stay home.
 // Phase 2 then enforces the per-rank workspace ceiling maxOutputSize, which is hard and budget-agnostic: while
 // some rank still exceeds it, its hottest expert keeps being sliced to the least loaded receiver with room, one
 // batch-scaled copyRows = average/epr slice per step. A receiver already holding the expert needs no new prefetch
@@ -191,15 +192,14 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 // group stays non-empty. Rows are moved, never truncated: if the ceiling cannot be met the overflow flag is raised.
 CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
                                          uint32_t epr, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
-                                         uint32_t multiSlice, uint32_t concentrate, uint32_t capPermille,
-                                         uint32_t gatePermille, const uint32_t *rankMaxOutputRows, bool &overflow)
+                                         uint32_t concentrate, uint32_t capPermille, uint32_t gatePermille,
+                                         const uint32_t *rankMaxOutputRows, bool &overflow)
 {
     // Slice width and the home floor come from the launcher (ZBAL_DFC_BALANCE_COPY_ROWS / _LOCAL_MIN); a narrower
     // slice spreads one hot expert over more receivers and quantises the residual load less coarsely. The outlier
     // gate comes from ZBAL_DFC_BALANCE_GATE_PERMILLE (default 110% of the group mean).
     const int32_t kLocalMin = static_cast<int32_t>(localMin);
     const int32_t kCopyRows = static_cast<int32_t>(sliceRows == 0 ? 2048U : sliceRows);
-    const bool multi = multiSlice != 0;
     const bool fillHeld = concentrate != 0;
     // Migration gate in permille of the group average (ZBAL_DFC_BALANCE_GATE_PERMILLE): 1100 = a mover must carry
     // >= 110% of the mean. A stricter gate stops spending weight slabs once the remaining skew is small.
@@ -239,12 +239,11 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
     const uint32_t expertCeiling = R * epr;
     uint32_t migrated = 0;
     while (migrated < expertCeiling && slots > 0 && loadSum > 0) {
-        // Stop if no rank has room for another slice. A receiver at its slot budget can still take a slice of an
-        // expert it already holds, so the pre-filter only looks at the load room under multi-slice.
+        // Stop if no rank has load room for another slice; a layer of slices of an expert a rank already holds needs
+        // no extra prefetch slot, so only the load room matters here.
         bool anyReceiver = false;
         for (uint32_t d = 0; d < R; d++) {
-            const bool slotFree = ub(L.slotQuota + d) < static_cast<int32_t>(slots);
-            if ((multi || slotFree) && ub(L.loadAcc + d) <= ub(L.maxLoadBeforeSlice + d)) {
+            if (ub(L.loadAcc + d) <= ub(L.maxLoadBeforeSlice + d)) {
                 anyReceiver = true;
                 break;
             }
@@ -287,8 +286,8 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
         bool moved = false;
         for (int32_t c = 0; c < slices; c++) {
             // Least loaded receiver that stays within cap and still owns a free prefetch slot or already holds a
-            // slice of this expert; ties by index. Under multi-slice a receiver may accumulate several slices of
-            // the same expert into one plan entry (one prefetch slot), which is how forced migration already moves.
+            // slice of this expert; ties by index. A receiver may accumulate several slices of the same expert into
+            // one plan entry (one prefetch slot), which is how forced migration already moves.
             // With concentration on, a receiver that already holds the expert wins even when a colder rank exists:
             // one prefetched slab then serves every row that expert sends here.
             uint32_t best = R;
@@ -296,8 +295,7 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
             for (uint32_t d = 0; d < R; d++) {
                 const bool holds = ub(win + hotExpert * R + d) != 0;
                 const bool slotOk = holds || ub(L.slotQuota + d) < static_cast<int32_t>(slots);
-                if (d == mover || (!multi && holds) || !slotOk ||
-                    ub(L.loadAcc + d) > ub(L.maxLoadBeforeSlice + d)) {
+                if (d == mover || !slotOk || ub(L.loadAcc + d) > ub(L.maxLoadBeforeSlice + d)) {
                     continue;
                 }
                 if (holds) {
@@ -637,9 +635,9 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
                                               GM_ADDR planListCumsum, GM_ADDR planEntrySrcCnt, GM_ADDR planEntrySrcOff,
                                               GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R, uint32_t epr,
                                               uint32_t me, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
-                                              uint32_t multiSlice, uint32_t concentrate, uint32_t capPermille,
-                                              uint32_t gatePermille, uint32_t balance,
-                                              const uint32_t *rankMaxOutputRows, uint64_t *phaseCycles)
+                                              uint32_t concentrate, uint32_t capPermille, uint32_t gatePermille,
+                                              uint32_t balance, const uint32_t *rankMaxOutputRows,
+                                              uint64_t *phaseCycles)
 {
     (void)balance; // budget rule: fixed-width slices, the old tk slicing is gone
     const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots);
@@ -669,7 +667,7 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     // moved, never dropped, and the overflow flag reports a ceiling that could not be met.
     BALANCE_PHASE(2);
     bool planOverflows = false;
-    BalanceCopyPlacement(ub, L, R, epr, slots, sliceRows, localMin, multiSlice, concentrate, capPermille, gatePermille,
+    BalanceCopyPlacement(ub, L, R, epr, slots, sliceRows, localMin, concentrate, capPermille, gatePermille,
                          rankMaxOutputRows, planOverflows);
     ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
 

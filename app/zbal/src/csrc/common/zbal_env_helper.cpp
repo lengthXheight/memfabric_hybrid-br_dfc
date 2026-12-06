@@ -47,7 +47,6 @@ void EnvHelper::Initialize() noexcept
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
-    (void)DfcBalanceMultiSlice();
     (void)DfcBalanceConcentrate();
     (void)DfcBalanceCapPermille();
     (void)DfcBalanceGatePermille();
@@ -62,8 +61,6 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_COPY_ROWS << " = " << DfcBalanceCopyRows() << " (balance slice rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
-    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_MULTI_SLICE << " = " << (DfcBalanceMultiSlice() ? 1 : 0)
-                                                        << " (multi-slice per receiver)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CONCENTRATE << " = " << (DfcBalanceConcentrate() ? 1 : 0)
                                                          << " (prefer receivers that already hold the expert)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CAP_PM << " = " << DfcBalanceCapPermille()
@@ -155,12 +152,6 @@ uint32_t EnvHelper::DfcBalanceLocalMin()
     static const uint32_t rows =
         ClampDfcBalanceLocalMin(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_LOCAL_MIN, DFC_BALANCE_LOCAL_MIN_DEFAULT));
     return rows;
-}
-
-bool EnvHelper::DfcBalanceMultiSlice()
-{
-    static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_MULTI_SLICE, 0U) != 0U;
-    return enabled;
 }
 
 bool EnvHelper::DfcBalanceConcentrate()

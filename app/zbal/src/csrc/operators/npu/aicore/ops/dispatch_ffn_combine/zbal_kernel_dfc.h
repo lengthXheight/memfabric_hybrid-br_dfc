@@ -164,7 +164,6 @@ private:
     uint32_t balanceSlots_ = 0;   // foreign-expert prefetch slots, forced-migration worst case via tiling
     uint32_t balanceCopyRows_ = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
     uint32_t balanceLocalMin_ = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
-    uint32_t balanceMultiSlice_ = 0;  // 1 = accumulate several slices of one expert on one receiver
     uint32_t balanceConcentrate_ = 0; // 1 = prefer receivers that already hold the expert
     uint32_t balanceCapPermille_ = 1000; // Phase-1 receiver ceiling, permille of the mean (W by default caps it)
     uint32_t balanceGatePermille_ = 1100; // Phase-1 hotness gate, permille of the mean
@@ -240,7 +239,6 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
     balanceCopyRows_ = tiling->dispatchFFNCombineInfo.balanceCopyRows;
     balanceLocalMin_ = tiling->dispatchFFNCombineInfo.balanceLocalMin;
-    balanceMultiSlice_ = tiling->dispatchFFNCombineInfo.balanceMultiSlice;
     balanceConcentrate_ = tiling->dispatchFFNCombineInfo.balanceConcentrate;
     balanceCapPermille_ = tiling->dispatchFFNCombineInfo.balanceCapPermille;
     balanceGatePermille_ = tiling->dispatchFFNCombineInfo.balanceGatePermille;
@@ -453,7 +451,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.balanceSlots = balanceSlots_;
     params.balanceCopyRows = balanceCopyRows_;
     params.balanceLocalMin = balanceLocalMin_;
-    params.balanceMultiSlice = balanceMultiSlice_;
     params.balanceConcentrate = balanceConcentrate_;
     params.balanceCapPermille = balanceCapPermille_;
     params.balanceGatePermille = balanceGatePermille_;
