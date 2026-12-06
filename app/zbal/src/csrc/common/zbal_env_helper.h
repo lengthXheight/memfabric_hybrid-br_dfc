@@ -28,7 +28,6 @@
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
 #define ENV_NAME_DFC_BALANCE_MULTI_SLICE  "ZBAL_DFC_BALANCE_MULTI_SLICE"
 #define ENV_NAME_DFC_BALANCE_CONCENTRATE  "ZBAL_DFC_BALANCE_CONCENTRATE"
-#define ENV_NAME_DFC_BALANCE_ROWS_PM      "ZBAL_DFC_BALANCE_ROWS_PERMILLE"
 #define ENV_NAME_DFC_BALANCE_CAP_PM       "ZBAL_DFC_BALANCE_CAP_PERMILLE"
 #define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
@@ -71,12 +70,10 @@ public:
     /* 1 makes the Phase-1 receiver choice prefer a rank that already holds the expert and still has room, so one
      * prefetched weight slab serves as many rows as possible instead of being copied per receiver. */
     static bool DfcBalanceConcentrate();
-    /* Balance-path row capacity as a permille of the per-rank mean row budget (the plan's hard ceiling). */
-    static int64_t DfcBalanceRowsPermille();
-    static int64_t ClampDfcBalanceRowsPermille(int64_t raw);
     /* Phase-1 receiver ceiling as a permille of the per-rank mean load, default 1000 = no rank may grow past the
-     * mean. Raising it to the row-capacity permille lets a few receivers absorb the whole overflow, so fewer
-     * migrated experts (fewer weight slabs) reach the same balance; each receiver may then end as the slowest. */
+     * mean. Raising it towards the fixed row-capacity factor (1500 = W) lets a few receivers absorb the whole
+     * overflow, so fewer migrated experts (fewer weight slabs) reach the same balance; measured slower, though,
+     * because each receiver may then end as the slowest rank. */
     static int64_t DfcBalanceCapPermille();
     static int64_t ClampDfcBalanceCapPermille(int64_t raw);
     /* Phase-1 hotness gate in permille of the group mean: only a rank at or above it sheds an expert, and the loop

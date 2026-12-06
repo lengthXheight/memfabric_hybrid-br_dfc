@@ -33,12 +33,9 @@ static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MAX = 8192;
 static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_DEFAULT = 2048;
 static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_MAX = 8192;
 static constexpr uint32_t DFC_BALANCE_SLICE_ALIGN = 256;
-static constexpr int64_t DFC_BALANCE_ROWS_PM_DEFAULT = 1500;
-static constexpr int64_t DFC_BALANCE_ROWS_PM_MIN = 1000;
-static constexpr int64_t DFC_BALANCE_ROWS_PM_MAX = 3000;
 static constexpr int64_t DFC_BALANCE_CAP_PM_DEFAULT = 1000;
 static constexpr int64_t DFC_BALANCE_CAP_PM_MIN = 1000;
-static constexpr int64_t DFC_BALANCE_CAP_PM_MAX = DFC_BALANCE_ROWS_PM_MAX;
+static constexpr int64_t DFC_BALANCE_CAP_PM_MAX = 3000;
 static constexpr int64_t DFC_BALANCE_GATE_PM_DEFAULT = 1100;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MIN = 1050;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MAX = 2000;
@@ -61,7 +58,6 @@ void EnvHelper::Initialize() noexcept
     (void)DfcBalanceLocalMin();
     (void)DfcBalanceMultiSlice();
     (void)DfcBalanceConcentrate();
-    (void)DfcBalanceRowsPermille();
     (void)DfcBalanceCapPermille();
     (void)DfcBalanceGatePermille();
 }
@@ -83,7 +79,6 @@ void EnvHelper::DumpEnv() noexcept
                                                         << " (multi-slice per receiver)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CONCENTRATE << " = " << (DfcBalanceConcentrate() ? 1 : 0)
                                                          << " (prefer receivers that already hold the expert)");
-    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_ROWS_PM << " = " << DfcBalanceRowsPermille() << " (row capacity permille)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CAP_PM << " = " << DfcBalanceCapPermille()
                                                << " (receiver load ceiling permille of the mean)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_GATE_PM << " = " << DfcBalanceGatePermille()
@@ -208,27 +203,6 @@ bool EnvHelper::DfcBalanceConcentrate()
 {
     static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_CONCENTRATE, 0U) != 0U;
     return enabled;
-}
-
-int64_t EnvHelper::ClampDfcBalanceRowsPermille(int64_t raw)
-{
-    if (raw <= 0) {
-        return DFC_BALANCE_ROWS_PM_DEFAULT;
-    }
-    if (raw < DFC_BALANCE_ROWS_PM_MIN) {
-        return DFC_BALANCE_ROWS_PM_MIN;
-    }
-    if (raw > DFC_BALANCE_ROWS_PM_MAX) {
-        return DFC_BALANCE_ROWS_PM_MAX;
-    }
-    return raw;
-}
-
-int64_t EnvHelper::DfcBalanceRowsPermille()
-{
-    static const int64_t permille =
-        ClampDfcBalanceRowsPermille(Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_ROWS_PM, DFC_BALANCE_ROWS_PM_DEFAULT));
-    return permille;
 }
 
 int64_t EnvHelper::ClampDfcBalanceCapPermille(int64_t raw)
