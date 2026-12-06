@@ -27,6 +27,8 @@
 #define ENV_NAME_DFC_BALANCE_COPY_ROWS    "ZBAL_DFC_BALANCE_COPY_ROWS"
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
 #define ENV_NAME_DFC_BALANCE_MULTI_SLICE  "ZBAL_DFC_BALANCE_MULTI_SLICE"
+#define ENV_NAME_DFC_BALANCE_CONCENTRATE  "ZBAL_DFC_BALANCE_CONCENTRATE"
+#define ENV_NAME_DFC_BALANCE_FOREIGN_CHUNK "ZBAL_DFC_BALANCE_FOREIGN_CHUNK"
 #define ENV_NAME_DFC_BALANCE_ROWS_PM      "ZBAL_DFC_BALANCE_ROWS_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
 
@@ -63,6 +65,12 @@ public:
     /* 1 lets one receiver take several slices of the same expert (one plan entry, one prefetch slot); the rows
      * accumulate into the same (expert, receiver) cell, which is what forced migration already does. */
     static bool DfcBalanceMultiSlice();
+    /* 1 makes the Phase-1 receiver choice prefer a rank that already holds the expert and still has room, so one
+     * prefetched weight slab serves as many rows as possible instead of being copied per receiver. */
+    static bool DfcBalanceConcentrate();
+    /* 1 routes migrated (foreign) entries through the same 1024-row dispatch chunk release as local entries, so a
+     * receiver's GMM1 starts on the first chunk while the rest of the group is still being pulled. */
+    static bool DfcBalanceForeignChunk();
     /* Balance-path row capacity as a permille of the per-rank mean row budget (the plan's hard ceiling). */
     static int64_t DfcBalanceRowsPermille();
     static int64_t ClampDfcBalanceRowsPermille(int64_t raw);

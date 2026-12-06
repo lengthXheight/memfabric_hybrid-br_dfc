@@ -52,6 +52,8 @@ void EnvHelper::Initialize() noexcept
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
     (void)DfcBalanceMultiSlice();
+    (void)DfcBalanceConcentrate();
+    (void)DfcBalanceForeignChunk();
     (void)DfcBalanceRowsPermille();
 }
 
@@ -67,6 +69,10 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_MULTI_SLICE << " = " << (DfcBalanceMultiSlice() ? 1 : 0)
                                                         << " (multi-slice per receiver)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CONCENTRATE << " = " << (DfcBalanceConcentrate() ? 1 : 0)
+                                                         << " (prefer receivers that already hold the expert)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_FOREIGN_CHUNK << " = " << (DfcBalanceForeignChunk() ? 1 : 0)
+                                                           << " (chunked release for migrated entries)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_ROWS_PM << " = " << DfcBalanceRowsPermille() << " (row capacity permille)");
 }
 
@@ -179,6 +185,18 @@ uint32_t EnvHelper::DfcBalanceLocalMin()
 bool EnvHelper::DfcBalanceMultiSlice()
 {
     static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_MULTI_SLICE, 0U) != 0U;
+    return enabled;
+}
+
+bool EnvHelper::DfcBalanceConcentrate()
+{
+    static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_CONCENTRATE, 0U) != 0U;
+    return enabled;
+}
+
+bool EnvHelper::DfcBalanceForeignChunk()
+{
+    static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_FOREIGN_CHUNK, 0U) != 0U;
     return enabled;
 }
 
