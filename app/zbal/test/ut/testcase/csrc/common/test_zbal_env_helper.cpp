@@ -212,7 +212,8 @@ TEST_F(TestZBALEnvHelper, DfcBalanceSlotCntDegenerateGroups)
 
 TEST_F(TestZBALEnvHelper, ClampDfcBalanceExpertsBoundaries)
 {
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(0), 1u);
+    // 0 is the auto sentinel (no group budget); any other value is a fixed budget clamped into [1, 64].
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(0), 0u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(1), 1u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(4), 4u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(8), 8u);

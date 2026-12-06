@@ -697,7 +697,10 @@ int32_t ZBALOpDispatchFFNCombine(
     info.balance = dims.balance ? 1U : 0U;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, expertPerRank);
-    info.balanceExperts = zbal::EnvHelper::DfcBalanceExperts();
+    const uint32_t expertBudget = zbal::EnvHelper::DfcBalanceExperts();
+    // 0 = auto: hand the planner its own ceiling (every (rank, expert) pair migrates at most once), so the 110%
+    // hotness gate and the receiver room decide the count instead of a fixed group budget.
+    info.balanceExperts = expertBudget == 0U ? ranks * expertPerRank : expertBudget;
     // Phase-1 slice geometry and the multi-slice switch; all three reach the device planner through tiling, so one
     // build can be A/B'd from the launcher without a rebuild.
     info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();

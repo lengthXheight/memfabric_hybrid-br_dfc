@@ -67,7 +67,10 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_PROF_DIR << " = " << PROF_DIR);
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
-    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_EXPERTS << " = " << DfcBalanceExperts() << " (group budget per launch)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_EXPERTS
+                   << " = " << DfcBalanceExperts()
+                   << (DfcBalanceExperts() == 0U ? " (auto: no group budget, the planner stops on its own)"
+                                                 : " (group budget per launch)"));
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_COPY_ROWS << " = " << DfcBalanceCopyRows() << " (balance slice rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_MULTI_SLICE << " = " << (DfcBalanceMultiSlice() ? 1 : 0)
@@ -126,9 +129,11 @@ uint32_t EnvHelper::DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRan
 
 uint32_t EnvHelper::ClampDfcBalanceExperts(uint32_t raw)
 {
-    const uint32_t want = raw == 0 ? 1 : raw;
-    if (want <= DFC_BALANCE_EXPERTS_MAX) {
-        return want;
+    if (raw == 0) {
+        return 0; // auto: the host resolves the budget to the planner's own upper bound (EP * expertPerRank)
+    }
+    if (raw <= DFC_BALANCE_EXPERTS_MAX) {
+        return raw;
     }
     static std::atomic<bool> clampWarned{false};
     if (!clampWarned.exchange(true, std::memory_order_relaxed)) {

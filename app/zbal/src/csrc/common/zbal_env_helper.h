@@ -51,9 +51,11 @@ public:
     /* Provable worst-case foreign-expert prefetch slots for one receiver under forced migration. */
     static uint32_t DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRank);
     /* ZBAL_DFC_BALANCE_EXPERTS: group-wide heuristic-phase migrated-expert budget per launch, read once per
-     * process; the forced-migration phase ignores it and enforces the workspace ceiling regardless. */
+     * process; 0 = auto, i.e. the host hands the planner its own upper bound (EP * expertPerRank) and the 110%
+     * hotness gate alone decides how many experts migrate. The forced-migration phase ignores it and enforces the
+     * workspace ceiling regardless. */
     static uint32_t DfcBalanceExperts();
-    /* Clamp the raw budget into [1, 64]; 0 maps to 1. Pure, so tests can cover every boundary. */
+    /* Clamp the raw budget into {0} u [1, 64]: 0 keeps the auto sentinel, anything else is a fixed budget. */
     static uint32_t ClampDfcBalanceExperts(uint32_t raw);
     /* Phase-1 slice width in rows: smaller slices spread a hot expert over more receivers and quantise the
      * receivers' residual load less coarsely. 256-row aligned, [256, 8192], default 2048. */

@@ -170,7 +170,7 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 }
 
 // Two-phase placement. Phase 1 is the iterative hottest-first heuristic under a group expert budget
-// (ZBAL_DFC_BALANCE_EXPERTS via tiling):
+// (ZBAL_DFC_BALANCE_EXPERTS via tiling; its auto setting hands over EP*epr, i.e. no truncation):
 //   * each round re-picks the hottest rank by CURRENT load; the loop ends once no rank carries at least 110% of
 //     the group average, so a shedder that cooled down hands the turn to the next hot rank (or keeps it and
 //     sheds its next-hot expert);

@@ -34,7 +34,7 @@ struct DispatchFFNCombineInfo {
     uint32_t listLen;
     uint32_t balance;        // ZBAL_DFC_BALANCE: 0 = identity plan, 1 = expert migration on (prefill only)
     uint32_t balanceSlots;   // foreign-expert prefetch slots (forced-migration worst case), plan table + slabs
-    uint32_t balanceExperts; // group-wide migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS)
+    uint32_t balanceExperts; // resolved group-wide migrated-expert budget: the env value, or EP*epr when it is auto
     uint32_t balanceCopyRows;   // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS, 256-row aligned)
     uint32_t balanceLocalMin;   // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN)
     uint32_t balanceMultiSlice; // 1 = one receiver may accumulate several slices of the same expert
