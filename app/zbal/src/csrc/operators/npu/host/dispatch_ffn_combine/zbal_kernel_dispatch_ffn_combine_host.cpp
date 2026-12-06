@@ -697,13 +697,10 @@ int32_t ZBALOpDispatchFFNCombine(
     info.balance = dims.balance ? 1U : 0U;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, expertPerRank);
-    // Phase-1 slice geometry and the multi-slice switch; all three reach the device planner through tiling, so one
-    // build can be A/B'd from the launcher without a rebuild.
+    // Phase-1 slice geometry; both values reach the device planner through tiling, so one build can be A/B'd from
+    // the launcher without a rebuild.
     info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();
     info.balanceLocalMin = zbal::EnvHelper::DfcBalanceLocalMin();
-    // Phase-1 receiver ceiling in permille of the mean: 1000 keeps the old mean cap, the row-capacity permille
-    // lets a few receivers absorb the whole overflow and so needs fewer migrated experts.
-    info.balanceCapPermille = static_cast<uint32_t>(zbal::EnvHelper::DfcBalanceCapPermille());
     // Hotness gate: a rank sheds only at or above this permille of the group mean, so a stricter gate stops the
     // planner from paying more weight slabs for small residual skew.
     info.balanceGatePermille = static_cast<uint32_t>(zbal::EnvHelper::DfcBalanceGatePermille());

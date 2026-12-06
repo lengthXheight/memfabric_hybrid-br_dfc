@@ -25,9 +25,6 @@ static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MAX = 8192;
 static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_DEFAULT = 2048;
 static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_MAX = 8192;
 static constexpr uint32_t DFC_BALANCE_SLICE_ALIGN = 256;
-static constexpr int64_t DFC_BALANCE_CAP_PM_DEFAULT = 1000;
-static constexpr int64_t DFC_BALANCE_CAP_PM_MIN = 1000;
-static constexpr int64_t DFC_BALANCE_CAP_PM_MAX = 3000;
 static constexpr int64_t DFC_BALANCE_GATE_PM_DEFAULT = 1100;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MIN = 1050;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MAX = 2000;
@@ -47,7 +44,6 @@ void EnvHelper::Initialize() noexcept
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
-    (void)DfcBalanceCapPermille();
     (void)DfcBalanceGatePermille();
 }
 
@@ -60,8 +56,6 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_COPY_ROWS << " = " << DfcBalanceCopyRows() << " (balance slice rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
-    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CAP_PM << " = " << DfcBalanceCapPermille()
-                                               << " (receiver load ceiling permille of the mean)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_GATE_PM << " = " << DfcBalanceGatePermille()
                                                 << " (hotness gate permille of the mean)");
 }
@@ -149,27 +143,6 @@ uint32_t EnvHelper::DfcBalanceLocalMin()
     static const uint32_t rows =
         ClampDfcBalanceLocalMin(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_LOCAL_MIN, DFC_BALANCE_LOCAL_MIN_DEFAULT));
     return rows;
-}
-
-int64_t EnvHelper::ClampDfcBalanceCapPermille(int64_t raw)
-{
-    if (raw <= 0) {
-        return DFC_BALANCE_CAP_PM_DEFAULT;
-    }
-    if (raw < DFC_BALANCE_CAP_PM_MIN) {
-        return DFC_BALANCE_CAP_PM_MIN;
-    }
-    if (raw > DFC_BALANCE_CAP_PM_MAX) {
-        return DFC_BALANCE_CAP_PM_MAX;
-    }
-    return raw;
-}
-
-int64_t EnvHelper::DfcBalanceCapPermille()
-{
-    static const int64_t permille =
-        ClampDfcBalanceCapPermille(Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_CAP_PM, DFC_BALANCE_CAP_PM_DEFAULT));
-    return permille;
 }
 
 int64_t EnvHelper::ClampDfcBalanceGatePermille(int64_t raw)

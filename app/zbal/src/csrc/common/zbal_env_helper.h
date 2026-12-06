@@ -25,7 +25,6 @@
 #define ENV_NAME_DFC_BALANCE              "ZBAL_DFC_BALANCE"
 #define ENV_NAME_DFC_BALANCE_COPY_ROWS    "ZBAL_DFC_BALANCE_COPY_ROWS"
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
-#define ENV_NAME_DFC_BALANCE_CAP_PM       "ZBAL_DFC_BALANCE_CAP_PERMILLE"
 #define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
 
@@ -54,12 +53,6 @@ public:
     /* Rows a shed expert keeps on its home rank; it bounds the movable part of an expert to expertCnt - this. */
     static uint32_t DfcBalanceLocalMin();
     static uint32_t ClampDfcBalanceLocalMin(uint32_t raw);
-    /* Phase-1 receiver ceiling as a permille of the per-rank mean load, default 1000 = no rank may grow past the
-     * mean. Raising it towards the fixed row-capacity factor (1500 = W) lets a few receivers absorb the whole
-     * overflow, so fewer migrated experts (fewer weight slabs) reach the same balance; measured slower, though,
-     * because each receiver may then end as the slowest rank. */
-    static int64_t DfcBalanceCapPermille();
-    static int64_t ClampDfcBalanceCapPermille(int64_t raw);
     /* Phase-1 hotness gate in permille of the group mean: only a rank at or above it sheds an expert, and the loop
      * ends once no rank is. Default 1100; a stricter gate stops paying weight slabs for small residual skew. */
     static int64_t DfcBalanceGatePermille();

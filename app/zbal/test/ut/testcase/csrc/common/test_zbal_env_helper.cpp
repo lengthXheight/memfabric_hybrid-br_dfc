@@ -232,15 +232,6 @@ TEST_F(TestZBALEnvHelper, ClampDfcBalanceLocalMinBoundaries)
     EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(16384), 8192u);
 }
 
-TEST_F(TestZBALEnvHelper, ClampDfcBalanceCapPermilleBoundaries){
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(0), 1000);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(500), 1000);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(1000), 1000);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(1250), 1250);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(1500), 1500);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCapPermille(5000), 3000);
-}
-
 TEST_F(TestZBALEnvHelper, ClampDfcBalanceGatePermilleBoundaries)
 {
     EXPECT_EQ(EnvHelper::ClampDfcBalanceGatePermille(0), 1100);
