@@ -62,7 +62,9 @@ struct AivUdmaPathData {
     uint32_t channelCount{1};
 };
 
-constexpr uint32_t AIV_UDMA_MAX_CHANNELS = 4U;
+// Validation cap for lanes per path; the default stays lower until larger counts are validated on hardware.
+constexpr uint32_t AIV_UDMA_MAX_CHANNELS = 16U;
+constexpr uint32_t AIV_UDMA_DEFAULT_CHANNELS = 4U;
 
 class AivUdmaTransportManager final : public TransportManager {
 public:

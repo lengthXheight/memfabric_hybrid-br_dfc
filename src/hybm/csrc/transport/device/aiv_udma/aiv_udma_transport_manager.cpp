@@ -180,7 +180,7 @@ Result AivUdmaTransportManager::ReadLinkPolicy()
 Result AivUdmaTransportManager::ReadChannelCount()
 {
     const char *value = std::getenv(UDMA_CHANNEL_COUNT_ENV);
-    channelCount_ = AIV_UDMA_MAX_CHANNELS;
+    channelCount_ = AIV_UDMA_DEFAULT_CHANNELS;
     if (value != nullptr && value[0] != 0 &&
         (!MfEnvUtil::GetOptionalUint(value, channelCount_) || channelCount_ == 0 ||
          channelCount_ > AIV_UDMA_MAX_CHANNELS)) {

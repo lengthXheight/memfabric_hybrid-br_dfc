@@ -102,15 +102,19 @@ __aicore__ inline void ReleaseLane(__gm__ SmemShmAivUdmaInfo *info, uint32_t lan
 #endif
 }
 
-__aicore__ inline void Acquire(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
+__aicore__ inline void Acquire(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane, uint32_t pathCount = 1)
 {
     AcquireLane(info, peer, lane);
-    FlushQueues(info, peer, lane);
+    for (uint32_t path = 0; path < pathCount; ++path) {
+        FlushQueues(info, peer, lane, path);
+    }
 }
 
-__aicore__ inline void Release(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane)
+__aicore__ inline void Release(__gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane, uint32_t pathCount = 1)
 {
-    FlushQueues(info, peer, lane);
+    for (uint32_t path = 0; path < pathCount; ++path) {
+        FlushQueues(info, peer, lane, path);
+    }
     ReleaseLane(info, lane);
 }
 
@@ -125,22 +129,24 @@ __aicore__ inline void Drain(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, 
     }
 }
 
-template <SmemShmUdmaOpcode Op>
+// pending may be shared across paths of one lane: the threshold only forces an early drain of the current path,
+// and each SQ reclaims its own CQ on overflow inside post_send.
+template<SmemShmUdmaOpcode Op>
 __aicore__ inline void Post(uint32_t shmemId, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer, uint32_t lane,
-                            __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t bytes,
-                            uint32_t chunkBytes, uint32_t &pending)
+                            __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t bytes, uint32_t chunkBytes,
+                            uint32_t &pending, uint32_t path = 0)
 {
     constexpr uint32_t kBatchWqes = SMEM_SHM_UDMA_SQ_BASKBLK_CNT - SMEM_SHM_UDMA_POLL_CQ_THRESHOLD;
     static_assert(kBatchWqes < SMEM_SHM_UDMA_CQ_DEPTH_DEFAULT, "A UDMA batch must fit in the CQ");
     for (uint64_t off = 0; off < bytes; off += chunkBytes) {
         const uint64_t slice = bytes - off < chunkBytes ? bytes - off : chunkBytes;
         if constexpr (Op == SmemShmUdmaOpcode::UDMA_OP_READ) {
-            smem_shm_udma_read<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice);
+            smem_shm_udma_read<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice, path);
         } else {
-            smem_shm_udma_write<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice);
+            smem_shm_udma_write<uint8_t>(shmemId, dst + off, src + off, peer, lane, slice, path);
         }
         if (++pending == kBatchWqes) {
-            Drain(shmemId, info, peer, lane);
+            Drain(shmemId, info, peer, lane, path);
             pending = 0;
         }
     }

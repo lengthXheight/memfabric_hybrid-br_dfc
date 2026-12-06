@@ -3119,13 +3119,52 @@ private:
     }
 
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    // Split one worker slice across every usable path, weighted by pathWeight; shares are cache-line aligned and
+    // the last usable path takes the remainder. Falls back to path 0 when no path covers the slice.
+    CATLASS_DEVICE void PostWeightSliceUdma(Params const &params, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer,
+                                            __gm__ uint8_t *dst, __gm__ uint8_t *src, uint64_t count,
+                                            uint32_t pathCount, uint32_t &pending)
+    {
+        constexpr uint32_t kReadChunkBytes = 2U * 1024U * 1024U;
+        const uint64_t srcAddr = reinterpret_cast<uint64_t>(src);
+        uint32_t totalWeight = 0;
+        for (uint32_t path = 0; path < pathCount; ++path) {
+            totalWeight += zbal::udma::RemotePathWeight(info, peer, coreIdx, path, srcAddr, count);
+        }
+        if (totalWeight == 0) {
+            zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, info, peer, coreIdx, dst, src, count,
+                                                              kReadChunkBytes, pending);
+            return;
+        }
+        uint64_t assigned = 0;
+        uint32_t cumWeight = 0;
+        for (uint32_t path = 0; path < pathCount; ++path) {
+            const uint32_t weight = zbal::udma::RemotePathWeight(info, peer, coreIdx, path, srcAddr, count);
+            if (weight == 0) {
+                continue;
+            }
+            cumWeight += weight;
+            uint64_t end = count * cumWeight / totalWeight / SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE *
+                           SMEM_SHM_UDMA_DATA_CACHE_LINE_SIZE;
+            if (cumWeight == totalWeight) {
+                end = count;
+            }
+            if (end > assigned) {
+                zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, info, peer, coreIdx, dst + assigned,
+                                                                  src + assigned, end - assigned, kReadChunkBytes,
+                                                                  pending, path);
+            }
+            assigned = end;
+        }
+    }
+
     CATLASS_DEVICE void LoadBalanceWeightUdma(Params const &params, __gm__ SmemShmAivUdmaInfo *info, uint32_t peer,
                                               const uint64_t (&homeGva)[4], GM_ADDR (&slotBase)[4],
                                               const int64_t (&per)[4], int64_t localIdx, int32_t slot, uint32_t workers,
                                               WeightCopySample &sample)
     {
-        constexpr uint32_t kReadChunkBytes = 2U * 1024U * 1024U;
-        zbal::udma::Acquire(info, peer, coreIdx);
+        const uint32_t pathCount = zbal::udma::PathCount(params.shmemId, info, peer);
+        zbal::udma::Acquire(info, peer, coreIdx, pathCount);
         uint32_t pending = 0;
         const uint32_t kindEnd = W2OffloadOn(params) ? 2u : 4u;
         for (uint32_t kind = 0; kind < kindEnd; ++kind) {
@@ -3140,12 +3179,14 @@ private:
             auto *src = reinterpret_cast<__gm__ uint8_t *>(homeGva[kind]) + localIdx * bytes + offset;
             auto *dst = slotBase[kind] + static_cast<uint64_t>(slot) * bytes + offset;
             RecordWeightCopySlice(params, sample, count);
-            zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, info, peer, coreIdx, dst, src, count,
-                                                              kReadChunkBytes, pending);
+            PostWeightSliceUdma(params, info, peer, dst, src, count, pathCount, pending);
         }
-        zbal::udma::Drain(params.shmemId, info, peer, coreIdx);
+        // All paths were posted before any drain, so their traffic runs concurrently.
+        for (uint32_t path = 0; path < pathCount; ++path) {
+            zbal::udma::Drain(params.shmemId, info, peer, coreIdx, path);
+        }
         FinishWeightCopy(params, sample);
-        zbal::udma::Release(info, peer, coreIdx);
+        zbal::udma::Release(info, peer, coreIdx, pathCount);
     }
 #endif
 
