@@ -226,7 +226,7 @@ public:
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
         uint32_t balance = 0;            // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = expert migration on
         uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
-        uint32_t balanceCopyRows = 1024; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
+        uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceGatePermille = 1100; // Phase-1 hotness gate, permille of the mean
         // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, else GM.
