@@ -697,10 +697,6 @@ int32_t ZBALOpDispatchFFNCombine(
     info.balance = dims.balance ? 1U : 0U;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, expertPerRank);
-    const uint32_t expertBudget = zbal::EnvHelper::DfcBalanceExperts();
-    // 0 = auto: hand the planner its own ceiling (every (rank, expert) pair migrates at most once), so the 110%
-    // hotness gate and the receiver room decide the count instead of a fixed group budget.
-    info.balanceExperts = expertBudget == 0U ? ranks * expertPerRank : expertBudget;
     // Phase-1 slice geometry and the multi-slice switch; all three reach the device planner through tiling, so one
     // build can be A/B'd from the launcher without a rebuild.
     info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();
@@ -741,13 +737,9 @@ int32_t ZBALOpDispatchFFNCombine(
 
     // A5 mode-4 lane budget: rounds inside laneCount*15 use hardware flags, the tail falls back to GM.
     // The choice is a launch-level constant; the device never reshapes the layout mid-launch.
-    // Size by the planner's heuristic budget (epr + balanceExperts), not the forced-migration worst case
-    // (epr + balanceSlots): a normal launch never holds more foreign experts than balanceExperts, and the rare
-    // Phase-2 forced migration that goes beyond it falls to the device's GM tail. Sizing for the typical bound
-    // keeps the low-count boundaries on hardware flags whenever the plan is not overflowing.
-    const uint32_t typicalForeign =
-        info.balanceExperts < info.balanceSlots ? info.balanceExperts : info.balanceSlots;
-    const uint32_t planRounds = expertPerRank + (info.balance != 0U ? typicalForeign : 0U);
+    // Size by the forced-migration worst case (epr + balanceSlots): the planner may migrate up to its own ceiling,
+    // so one rank can hold every slot its prefetch budget allows.
+    const uint32_t planRounds = expertPerRank + (info.balance != 0U ? info.balanceSlots : 0U);
     // Any MX fp8 TU may distribute Combine output in AIV tiles; over-constraining the combine lanes there is safe.
     const bool perCoreCombine = !(route.id == zbal::quant::RouteId::Mx8 || info.w2Offload != 0U);
     const DfcLaneConfig laneConfig = DfcChooseLaneConfig(planRounds, info.sharedExpert != 0U, perCoreCombine);

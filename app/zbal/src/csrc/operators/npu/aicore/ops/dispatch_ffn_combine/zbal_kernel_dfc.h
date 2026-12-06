@@ -162,7 +162,6 @@ private:
     uint64_t moeWorkspaceOffset_ = 0;
     uint32_t balance_ = 0;        // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = migration on
     uint32_t balanceSlots_ = 0;   // foreign-expert prefetch slots, forced-migration worst case via tiling
-    uint32_t balanceExperts_ = 1; // group migrated-expert budget, from ZBAL_DFC_BALANCE_EXPERTS via tiling
     uint32_t balanceCopyRows_ = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
     uint32_t balanceLocalMin_ = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
     uint32_t balanceMultiSlice_ = 0;  // 1 = accumulate several slices of one expert on one receiver
@@ -239,7 +238,6 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     moeWorkspaceOffset_ = tiling->dispatchFFNCombineInfo.moeWorkspaceOffset;
     balance_ = tiling->dispatchFFNCombineInfo.balance;
     balanceSlots_ = tiling->dispatchFFNCombineInfo.balanceSlots;
-    balanceExperts_ = tiling->dispatchFFNCombineInfo.balanceExperts;
     balanceCopyRows_ = tiling->dispatchFFNCombineInfo.balanceCopyRows;
     balanceLocalMin_ = tiling->dispatchFFNCombineInfo.balanceLocalMin;
     balanceMultiSlice_ = tiling->dispatchFFNCombineInfo.balanceMultiSlice;
@@ -453,7 +451,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.moeWorkspaceOffset = moeWorkspaceOffset_;
     params.balance = balance_;
     params.balanceSlots = balanceSlots_;
-    params.balanceExperts = balanceExperts_;
     params.balanceCopyRows = balanceCopyRows_;
     params.balanceLocalMin = balanceLocalMin_;
     params.balanceMultiSlice = balanceMultiSlice_;

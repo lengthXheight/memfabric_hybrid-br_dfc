@@ -210,19 +210,6 @@ TEST_F(TestZBALEnvHelper, DfcBalanceSlotCntDegenerateGroups)
     EXPECT_EQ(EnvHelper::DfcBalanceSlotCnt(2, 1), 1u);
 }
 
-TEST_F(TestZBALEnvHelper, ClampDfcBalanceExpertsBoundaries)
-{
-    // 0 is the auto sentinel (no group budget); any other value is a fixed budget clamped into [1, 64].
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(0), 0u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(1), 1u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(4), 4u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(8), 8u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(16), 16u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(64), 64u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(65), 64u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(100), 64u);
-}
-
 TEST_F(TestZBALEnvHelper, ClampDfcBalanceCopyRowsBoundaries)
 {
     // 0 keeps the legacy 2048 default; the value is 256-row aligned and clamped into [256, 8192].

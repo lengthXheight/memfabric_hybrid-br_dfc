@@ -33,7 +33,6 @@
 | `DEEP_NORMAL_MODE_USE_INT8_QUANT` | MoE dispatch是否使用INT8量化     | `"1"` 启用，其他值不启用，默认关闭                |
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
 | `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关   | 整数；未设或非 0 = 开启（默认），`0` 关闭；decode 恒关；进程启动读一次。行数上界为组行预算的 1.5× 每 rank 均值 |
-| `ZBAL_DFC_BALANCE_EXPERTS`        | prefill 均衡启发式相位全组外发专家总数上限 | 整数 `1..8`，默认 `4`；`0` 按 `1`，大于 `8` 收敛到 `8`；强制迁移相位不受此限制；进程启动读一次 |
 
 ## Memory / Allocator
 

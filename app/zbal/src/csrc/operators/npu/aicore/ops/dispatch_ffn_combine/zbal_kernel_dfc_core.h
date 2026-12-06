@@ -226,7 +226,6 @@ public:
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
         uint32_t balance = 0;            // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = expert migration on
         uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
-        uint32_t balanceExperts = 1; // group migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS via tiling)
         uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceMultiSlice = 0;  // 1 = one receiver may accumulate several slices of the same expert
@@ -3891,7 +3890,7 @@ private:
         BalanceLoadCounts(tokenPerExpert, ub, layout, ranks, epr);
         BalanceSeedAlloc(ub, layout, ranks, epr);
         bool overflow = false;
-        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceExperts, params.balanceCopyRows,
+        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceCopyRows,
                              params.balanceLocalMin, params.balanceMultiSlice, params.balanceConcentrate,
                              params.balanceCapPermille, params.balanceGatePermille, rankMaxOutputRows_, overflow);
         uint32_t max_groups = 0;
@@ -4532,7 +4531,7 @@ private:
                     workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff, workspaceInfo.ptrPlanKeepRows,
                     workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
-                    static_cast<uint32_t>(params.balanceSlots), static_cast<uint32_t>(params.balanceExperts),
+                    static_cast<uint32_t>(params.balanceSlots),
                     params.balanceCopyRows, params.balanceLocalMin, params.balanceMultiSlice,
                     params.balanceConcentrate, params.balanceCapPermille, params.balanceGatePermille, params.balance,
                     rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);

@@ -18,15 +18,8 @@
 #include "zbal_init_state.h"
 #endif
 
-#include <atomic>
 
 namespace zbal {
-// Auto by default: on the DT EP16 sweep the planner's own count matched the best fixed budget on every measured
-// distribution and beat the old fixed 4 by 9.4% on the heavy tail. A fixed value still overrides it.
-static constexpr uint32_t DFC_BALANCE_EXPERTS_DEFAULT = 0;
-// The plan table is sized epr + slots foreign entries, so the budget only needs to cover the ranks that can
-// actually shed; 64 keeps every EP this operator accepts uncovered (EP <= DFC_MAX_EP = 128).
-static constexpr uint32_t DFC_BALANCE_EXPERTS_MAX = 64;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_DEFAULT = 2048;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MIN = 256;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MAX = 8192;
@@ -53,7 +46,6 @@ void EnvHelper::Initialize() noexcept
     OP_DEFAULT_STREAM = (Func::GetEnv<uint32_t>(ENV_NAME_OP_DEFUALT_STREAM, 0) == 1);
     DFC_BALANCE = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U);
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
-    (void)DfcBalanceExperts();
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
     (void)DfcBalanceMultiSlice();
@@ -69,10 +61,6 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_PROF_DIR << " = " << PROF_DIR);
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
-    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_EXPERTS
-                   << " = " << DfcBalanceExperts()
-                   << (DfcBalanceExperts() == 0U ? " (auto: no group budget, the planner stops on its own)"
-                                                 : " (group budget per launch)"));
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_COPY_ROWS << " = " << DfcBalanceCopyRows() << " (balance slice rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_MULTI_SLICE << " = " << (DfcBalanceMultiSlice() ? 1 : 0)
@@ -130,30 +118,7 @@ uint32_t EnvHelper::DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRan
     return best > 0 ? best : 1U;
 }
 
-uint32_t EnvHelper::ClampDfcBalanceExperts(uint32_t raw)
-{
-    if (raw == 0) {
-        return 0; // auto: the host resolves the budget to the planner's own upper bound (EP * expertPerRank)
-    }
-    if (raw <= DFC_BALANCE_EXPERTS_MAX) {
-        return raw;
-    }
-    static std::atomic<bool> clampWarned{false};
-    if (!clampWarned.exchange(true, std::memory_order_relaxed)) {
-        ZBAL_LOG_WARN(ENV_NAME_DFC_BALANCE_EXPERTS << "=" << raw << " exceeds the per-launch budget cap, clamped to "
-                                                   << DFC_BALANCE_EXPERTS_MAX);
-    }
-    return DFC_BALANCE_EXPERTS_MAX;
-}
 
-uint32_t EnvHelper::DfcBalanceExperts()
-{
-    // Once per process: every rank of the EP group derives the same plan from its tiling, so the budget must stay
-    // fixed for the whole run.
-    static const uint32_t experts =
-        ClampDfcBalanceExperts(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_EXPERTS, DFC_BALANCE_EXPERTS_DEFAULT));
-    return experts;
-}
 
 uint32_t EnvHelper::ClampDfcBalanceCopyRows(uint32_t raw)
 {
