@@ -10,13 +10,13 @@ from .zbal_dfc_w2_pool import HostW2Pool
 from .zbal_utils import EventOverlap, _pack_scale
 
 
-def _world_comm_name() -> str:
+def _world_comm_name(world_size: int, world_rank: int) -> str:
     """World comm name: created with the torch zbal group, rebuilt if missing; deepep looks it up by name."""
     import zbal as _zbal
 
     comm = _zbal.backend.zbal_comm_get_global()
     if not comm:
-        _zbal.create_world_comm(dist.get_world_size(), dist.get_rank())
+        _zbal.create_world_comm(world_size, world_rank)
         comm = _zbal.backend.zbal_comm_get_global()
     if not comm:
         return ""
@@ -49,6 +49,8 @@ class Buffer:
         num_qps_per_rank: int = 12,
         allow_nvlink_for_low_latency_mode: bool = True,
         allow_mnnvl: bool = False,
+        *,
+        world_group: Optional[dist.ProcessGroup] = None,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -65,35 +67,39 @@ class Buffer:
             allow_nvlink_for_low_latency_mode:
             This parameter is deprecated and retained to ensure compatibility with DeepEP.
             allow_mnnvl: This parameter is deprecated and retained to ensure compatibility with DeepEP.
+            world_group: Torch group covering the ZBAL bootstrap ranks, defaults to WORLD.
         """
 
-        # add clone group for deepep to keep meta isolated
         all_ranks = dist.get_process_group_ranks(group)
+        use_local_synchronization = world_group is not None
+        if world_group is None:
+            world_group = dist.group.WORLD
+        world_ranks = dist.get_process_group_ranks(world_group)
+        if not set(all_ranks).issubset(world_ranks):
+            raise ValueError(f"ZBAL group ranks {all_ranks} must belong to bootstrap ranks {world_ranks}")
 
         self.num_nvl_bytes = num_nvl_bytes
         self.num_rdma_bytes = num_rdma_bytes
         self.low_latency_mode = low_latency_mode
-        if len(all_ranks) == dist.get_world_size():
-            # World-sized group reuses the world comm created with the pool: a new world group
-            # would get a different comm name, which the adaptor cannot look up.
-            self.rank = dist.get_rank()
-            self.group_size = dist.get_world_size()
-            moe_all_to_all_group_name = _world_comm_name()
+        if all_ranks == world_ranks:
+            self.rank = dist.get_rank(world_group)
+            self.group_size = len(world_ranks)
+            moe_all_to_all_group_name = _world_comm_name(self.group_size, self.rank)
         else:
-            # Subgroup: request the zbal backend explicitly (new_group clones the host HCCL
-            # backend by default, which exposes no comm name).
-            cloned_group = dist.new_group(all_ranks, backend="zbal")
+            # Isolate DeepEP metadata and let each stage create its own EP groups.
+            cloned_group = dist.new_group(
+                all_ranks, backend="zbal", use_local_synchronization=use_local_synchronization
+            )
             self.rank = cloned_group.rank()
             self.group_size = cloned_group.size()
-            try:
-                backend = cloned_group._get_backend(torch.device("npu", self.rank))
-                moe_all_to_all_group_name = backend.get_zbal_comm_name()
-                # warm up comm group since its lazy init
-                backend.init_zbal_comm_meta()
-                # dist.barrier(group=cloned_group)
-            except Exception as e:
-                print("get_hccl_comm_name failed", e)
-                moe_all_to_all_group_name = ""
+            backend = cloned_group._get_backend(torch.device("npu", torch.npu.current_device()))
+            moe_all_to_all_group_name = backend.get_zbal_comm_name()
+            ret = backend.init_zbal_comm_meta()
+            if ret != 0:
+                raise RuntimeError(
+                    f"ZBAL subgroup {moe_all_to_all_group_name} init failed, ret={ret}, "
+                    f"rank={self.rank}, size={self.group_size}"
+                )
         self._host_w2 = None
         self.runtime = deepep_adaptor.Buffer(
             self.rank,

@@ -2,6 +2,7 @@ import ctypes
 import logging
 from pathlib import Path
 import os
+from typing import Optional
 import torch
 import torch_npu
 import torch.distributed as dist
@@ -59,11 +60,10 @@ def _zbal_init_common(
     comm_group_cap: int,
     flags: int,
     ip_port: str,
+    sync_group: Optional[dist.ProcessGroup] = None,
 ) -> bool:
     '''
-    Shared body of zbal_init / zbal_init_static_pool. The only behavioral switch is the
-    allocator take-over; everything else (memfabric lib discovery, ip_port
-    derivation, bootstrap options, world barrier) must stay identical.
+    Shared bootstrap for allocator take-over and static-pool mode.
     '''
 
     if device_id == 0:
@@ -117,9 +117,11 @@ def _zbal_init_common(
     opt.commMetaSpaceSize = comm_meta_space_size
     opt.commGroupCap = comm_group_cap
     ret = zbal_bootstrap(opt)
-    # init world group meta (the world group does not support lazy init)
-    if dist.group.WORLD is not None:
-        dist.barrier(group=dist.group.WORLD)
+    if sync_group is None:
+        # The default ZBAL process group initializes its world metadata at the barrier.
+        sync_group = dist.group.WORLD
+    if sync_group is not None:
+        dist.barrier(group=sync_group)
 
     return ret == 0
 
@@ -192,6 +194,8 @@ def zbal_init_static_pool(
     comm_group_cap: int = 64,
     flags: int = 0,
     ip_port: str = "",
+    *,
+    sync_group: Optional[dist.ProcessGroup] = None,
 ) -> bool:
     '''
     Initialize zbal in pool-only mode: create the symmetric HBM pool WITHOUT
@@ -219,6 +223,7 @@ def zbal_init_static_pool(
     :param comm_group_cap: number of collective communication
     :param flags: reserve flag
     :param ip_port: bootstrap used ip port
+    :param sync_group: torch group for post-bootstrap synchronization, defaults to WORLD
     :return: True if success
     '''
     _reject_mix_alloc_conf()
@@ -239,6 +244,7 @@ def zbal_init_static_pool(
         comm_group_cap=comm_group_cap,
         flags=flags,
         ip_port=ip_port,
+        sync_group=sync_group,
     )
     if not ok:
         # Let a later retry re-enter; bootstrap failed without side effects on torch.
