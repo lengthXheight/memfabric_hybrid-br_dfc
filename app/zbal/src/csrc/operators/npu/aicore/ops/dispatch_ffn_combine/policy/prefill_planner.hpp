@@ -192,7 +192,7 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 // group stays non-empty. Rows are moved, never truncated: if the ceiling cannot be met the overflow flag is raised.
 CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
                                          uint32_t epr, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
-                                         uint32_t concentrate, uint32_t capPermille, uint32_t gatePermille,
+                                         uint32_t capPermille, uint32_t gatePermille,
                                          const uint32_t *rankMaxOutputRows, bool &overflow)
 {
     // Slice width and the home floor come from the launcher (ZBAL_DFC_BALANCE_COPY_ROWS / _LOCAL_MIN); a narrower
@@ -200,7 +200,6 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
     // gate comes from ZBAL_DFC_BALANCE_GATE_PERMILLE (default 110% of the group mean).
     const int32_t kLocalMin = static_cast<int32_t>(localMin);
     const int32_t kCopyRows = static_cast<int32_t>(sliceRows == 0 ? 2048U : sliceRows);
-    const bool fillHeld = concentrate != 0;
     // Migration gate in permille of the group average (ZBAL_DFC_BALANCE_GATE_PERMILLE): 1100 = a mover must carry
     // >= 110% of the mean. A stricter gate stops spending weight slabs once the remaining skew is small.
     const int64_t kHotGatePermille = gatePermille == 0 ? 1100 : static_cast<int64_t>(gatePermille);
@@ -288,8 +287,8 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
             // Least loaded receiver that stays within cap and still owns a free prefetch slot or already holds a
             // slice of this expert; ties by index. A receiver may accumulate several slices of the same expert into
             // one plan entry (one prefetch slot), which is how forced migration already moves.
-            // With concentration on, a receiver that already holds the expert wins even when a colder rank exists:
-            // one prefetched slab then serves every row that expert sends here.
+            // A receiver that already holds the expert wins even when a colder rank exists: one prefetched slab then
+            // serves every row that expert sends here.
             uint32_t best = R;
             uint32_t bestHeld = R;
             for (uint32_t d = 0; d < R; d++) {
@@ -306,7 +305,7 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
                     best = d;
                 }
             }
-            const uint32_t pick = (fillHeld && bestHeld != R) ? bestHeld : best;
+            const uint32_t pick = bestHeld != R ? bestHeld : best;
             if (pick == R) {
                 break; // no receiver left that may take a slice: stop shedding this expert
             }
@@ -635,9 +634,8 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
                                               GM_ADDR planListCumsum, GM_ADDR planEntrySrcCnt, GM_ADDR planEntrySrcOff,
                                               GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R, uint32_t epr,
                                               uint32_t me, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
-                                              uint32_t concentrate, uint32_t capPermille, uint32_t gatePermille,
-                                              uint32_t balance, const uint32_t *rankMaxOutputRows,
-                                              uint64_t *phaseCycles)
+                                              uint32_t capPermille, uint32_t gatePermille, uint32_t balance,
+                                              const uint32_t *rankMaxOutputRows, uint64_t *phaseCycles)
 {
     (void)balance; // budget rule: fixed-width slices, the old tk slicing is gone
     const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots);
@@ -667,8 +665,8 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     // moved, never dropped, and the overflow flag reports a ceiling that could not be met.
     BALANCE_PHASE(2);
     bool planOverflows = false;
-    BalanceCopyPlacement(ub, L, R, epr, slots, sliceRows, localMin, concentrate, capPermille, gatePermille,
-                         rankMaxOutputRows, planOverflows);
+    BalanceCopyPlacement(ub, L, R, epr, slots, sliceRows, localMin, capPermille, gatePermille, rankMaxOutputRows,
+                         planOverflows);
     ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
 
     BALANCE_PHASE(3);

@@ -36,7 +36,6 @@ struct DispatchFFNCombineInfo {
     uint32_t balanceSlots;   // foreign-expert prefetch slots (forced-migration worst case), plan table + slabs
     uint32_t balanceCopyRows;   // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS, 256-row aligned)
     uint32_t balanceLocalMin;   // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN)
-    uint32_t balanceConcentrate; // 1 = prefer a receiver that already holds the expert (fewer weight slabs)
     uint32_t balanceCapPermille; // Phase-1 receiver load ceiling permille of the mean (1000 = the mean, 1500 = W)
     uint32_t balanceGatePermille; // Phase-1 hotness gate permille of the mean (default 1100)
     // A5 mode-4 notification lanes: rounds below laneCount*DFC_LANE_DEPTH use hardware flags, the rest fall back
