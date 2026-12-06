@@ -47,7 +47,7 @@ public:
     /* Provable worst-case foreign-expert prefetch slots for one receiver under forced migration. */
     static uint32_t DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRank);
     /* Phase-1 slice width in rows: smaller slices spread a hot expert over more receivers and quantise the
-     * receivers' residual load less coarsely. 256-row aligned, [256, 8192], default 2048. */
+     * receivers' residual load less coarsely. 256-row aligned, [256, 8192], default 1024. */
     static uint32_t DfcBalanceCopyRows();
     static uint32_t ClampDfcBalanceCopyRows(uint32_t raw);
     /* Rows a shed expert keeps on its home rank; it bounds the movable part of an expert to expertCnt - this. */

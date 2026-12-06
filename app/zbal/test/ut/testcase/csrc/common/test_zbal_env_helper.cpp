@@ -212,8 +212,8 @@ TEST_F(TestZBALEnvHelper, DfcBalanceSlotCntDegenerateGroups)
 
 TEST_F(TestZBALEnvHelper, ClampDfcBalanceCopyRowsBoundaries)
 {
-    // 0 keeps the legacy 2048 default; the value is 256-row aligned and clamped into [256, 8192].
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(0), 2048u);
+    // 0 keeps the 1024 default; the value is 256-row aligned and clamped into [256, 8192].
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(0), 1024u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(100), 256u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(256), 256u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(1000), 768u);

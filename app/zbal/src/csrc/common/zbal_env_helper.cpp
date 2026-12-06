@@ -19,7 +19,7 @@
 #endif
 
 namespace zbal {
-static constexpr uint32_t DFC_BALANCE_COPY_ROWS_DEFAULT = 2048;
+static constexpr uint32_t DFC_BALANCE_COPY_ROWS_DEFAULT = 1024;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MIN = 256;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MAX = 8192;
 static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_DEFAULT = 2048;
