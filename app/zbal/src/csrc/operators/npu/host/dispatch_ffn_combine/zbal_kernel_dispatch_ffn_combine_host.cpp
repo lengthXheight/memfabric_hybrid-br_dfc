@@ -723,6 +723,24 @@ int32_t ZBALOpDispatchFFNCombine(
     info.combineRelayEnabled =
         zbal::EnvHelper::DfcCombineRelayEnabled(scenarioMode, route.id == zbal::quant::RouteId::Mx8, ranks);
 
+    // Combine fabric-write lane budget: a full-core launch back-pressures the A5 NoC (aggregate bandwidth first
+    // rises then falls with the core count), so auto backs off to half the AIV lanes on A5-class chips.
+    // The budget only reaches the AIV-tile combine walk (MX fp8 prefill); the block walk is tile-aligned with its
+    // own AIC, and relay keeps every lane because its helper tasks would otherwise need their own budget.
+    const bool combineTileLanes = scenarioMode == 0 && route.id == zbal::quant::RouteId::Mx8;
+    const bool applyCombineLanes = combineTileLanes && info.combineRelayEnabled == 0U;
+    const uint32_t rawCombineLanes = zbal::EnvHelper::DfcCombineLanes();
+    if (applyCombineLanes && rawCombineLanes > aivNum) {
+        ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: invalid " << ENV_NAME_DFC_COMBINE_LANES << "=" << rawCombineLanes
+                                                            << ", aivNum=" << aivNum << ", epRankId=" << epRankId);
+        return -1;
+    }
+    info.combineLanes =
+        applyCombineLanes ? zbal::EnvHelper::ResolveDfcCombineLanes(rawCombineLanes, aivNum) : aivNum;
+    ZBAL_LOG_DEBUG("DFC combine lanes: " << info.combineLanes << " of aivNum=" << aivNum
+                                         << ", aivTile=" << combineTileLanes
+                                         << ", relay=" << info.combineRelayEnabled);
+
     // Shared expert (validated above): weights come via tiling.
     info.sharedExpert = sharedOn ? 1U : 0U;
     info.sharedW1Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedWeight1->data) : 0;

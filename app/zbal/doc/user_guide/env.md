@@ -32,6 +32,7 @@
 | `MOE_ENABLE_TOPK_NEG_ONE`         | 是否启用topk=-1（丢弃token功能） | `0`（关闭）/ `1`（开启），默认 `0`                |
 | `DEEP_NORMAL_MODE_USE_INT8_QUANT` | MoE dispatch是否使用INT8量化     | `"1"` 启用，其他值不启用，默认关闭                |
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
+| `ZBAL_DFC_COMBINE_LANES`          | DFC combine 参与 fabric 写的 AIV lane 数（仅 MX fp8 prefill 的 AIV-tile combine 路径生效） | 整数，`0`=自动（A5类芯片退避到一半 AIV lane，其他平台取满核）；解析为偶数、`[2, aivNum]`；生效路径上超过 aivNum 报错；combine relay 开启或其他路径恒取满 lane |
 | `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关   | 整数；未设或非 0 = 开启（默认），`0` 关闭；decode 恒关；进程启动读一次。行数上界为组行预算的 1.5× 每 rank 均值 |
 
 ## Memory / Allocator

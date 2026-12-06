@@ -28,6 +28,10 @@ static constexpr uint32_t DFC_BALANCE_SLICE_ALIGN = 256;
 static constexpr int64_t DFC_BALANCE_GATE_PM_DEFAULT = 1100;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MIN = 1050;
 static constexpr int64_t DFC_BALANCE_GATE_PM_MAX = 2000;
+// A3-class SoCs top out at 48 AIV cores; a larger count is A5-like. A5 halves the combine fabric-write lane
+// budget: at full core count the NoC write burst back-pressures and the aggregate bandwidth falls again.
+static constexpr uint32_t DFC_COMBINE_A3_MAX_AIV = 48;
+static constexpr uint32_t DFC_COMBINE_LANES_MIN = 2;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
 uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
@@ -58,6 +62,7 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_GATE_PM << " = " << DfcBalanceGatePermille()
                                                 << " (hotness gate permille of the mean)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_COMBINE_LANES << " = " << DfcCombineLanes() << " (0 = auto by chip)");
 }
 
 // Prefill-only switch, on by default; decode never balances. Read once in Initialize(); any non-zero value is on.
@@ -89,6 +94,30 @@ bool EnvHelper::DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t 
     (void)ranks;
 #endif
     return false;
+}
+
+// Raw env value; 0 means "auto by chip" and is resolved against the device AIV count in ResolveDfcCombineLanes.
+uint32_t EnvHelper::DfcCombineLanes()
+{
+    static const uint32_t lanes = Func::GetEnv<uint32_t>(ENV_NAME_DFC_COMBINE_LANES, 0U);
+    return lanes;
+}
+
+uint32_t EnvHelper::ResolveDfcCombineLanes(uint32_t raw, uint32_t aivNum)
+{
+    if (aivNum == 0U) {
+        return 0U; // no device fact: leave the caller's legacy full-lane behaviour
+    }
+    uint32_t lanes = raw == 0U ? (aivNum > DFC_COMBINE_A3_MAX_AIV ? aivNum / 2U : aivNum) : raw;
+    if (lanes > aivNum) {
+        lanes = aivNum;
+    }
+    // The block tile walker takes whole blocks (two AIV lanes each), so an odd budget would strand one lane.
+    lanes &= ~1U;
+    if (lanes < DFC_COMBINE_LANES_MIN) {
+        lanes = DFC_COMBINE_LANES_MIN < aivNum ? DFC_COMBINE_LANES_MIN : aivNum;
+    }
+    return lanes;
 }
 
 uint32_t EnvHelper::DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRank)

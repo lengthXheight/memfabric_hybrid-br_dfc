@@ -176,6 +176,7 @@ private:
     uint32_t laneCountDispatch_ = 0;
     uint32_t laneCountCombine_ = 0;
     uint32_t laneGmMask_ = 0;
+    uint32_t combineLanes_ = 0; // combine fabric-write lane budget (0 = every AIV lane)
     // dfc w2 host offload, copied from tiling in Init.
     DfcW2OffloadPolicy w2Offload_;
     uint32_t sharedExpert_ = 0;    // shared-expert fusion flag (approach B, int8 on A3/A5 / MX fp8 on A5)
@@ -241,6 +242,7 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     laneCountDispatch_ = tiling->dispatchFFNCombineInfo.laneCountDispatch;
     laneCountCombine_ = tiling->dispatchFFNCombineInfo.laneCountCombine;
     laneGmMask_ = tiling->dispatchFFNCombineInfo.laneGmMask;
+    combineLanes_ = tiling->dispatchFFNCombineInfo.combineLanes;
     swigluLimit_ = tiling->dispatchFFNCombineInfo.swigluLimit;
     profBuf_ = reinterpret_cast<__gm__ uint64_t *>(tiling->dispatchFFNCombineInfo.profBufAddr);
     profTracePerCore_ = tiling->dispatchFFNCombineInfo.tracePointPerCore;
@@ -451,6 +453,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.laneCountDispatch = laneCountDispatch_;
     params.laneCountCombine = laneCountCombine_;
     params.laneGmMask = laneGmMask_;
+    params.combineLanes = combineLanes_;
     params.swigluLimit = swigluLimit_;
     params.w2 = w2Offload_;
     params.aivNum = static_cast<uint32_t>(aivNum);

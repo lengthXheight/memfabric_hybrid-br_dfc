@@ -27,6 +27,7 @@
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
 #define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
+#define ENV_NAME_DFC_COMBINE_LANES        "ZBAL_DFC_COMBINE_LANES"
 
 namespace zbal {
 
@@ -44,6 +45,10 @@ public:
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
     static bool DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks);
+    /* Combine tile-walker lane budget: the AIV lanes that issue the combine fabric writes. 0 = auto (A5-class
+     * chips back off to half the AIV lanes, other platforms use every lane); resolved value is even, [2, aivNum]. */
+    static uint32_t DfcCombineLanes();
+    static uint32_t ResolveDfcCombineLanes(uint32_t raw, uint32_t aivNum);
     /* Provable worst-case foreign-expert prefetch slots for one receiver under forced migration. */
     static uint32_t DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRank);
     /* Phase-1 slice width in rows: smaller slices spread a hot expert over more receivers and quantise the

@@ -241,3 +241,24 @@ TEST_F(TestZBALEnvHelper, ClampDfcBalanceGatePermilleBoundaries)
     EXPECT_EQ(EnvHelper::ClampDfcBalanceGatePermille(2000), 2000);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceGatePermille(5000), 2000);
 }
+
+TEST_F(TestZBALEnvHelper, ResolveDfcCombineLanesAutoByChip)
+{
+    // 0 = auto: A3-class (<= 48 AIV cores) uses every lane, A5-class backs off to half (72 -> 36 matches the
+    // normal combine kernel's measured optimum).
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 48), 48u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 64), 32u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 72), 36u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 2), 2u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(0, 0), 0u);
+}
+
+TEST_F(TestZBALEnvHelper, ResolveDfcCombineLanesExplicitBoundaries)
+{
+    // Explicit budgets pass through, clamped to aivNum and rounded down to the even count the block walker takes.
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(40, 64), 40u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(64, 64), 64u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(65, 64), 64u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(3, 64), 2u);
+    EXPECT_EQ(EnvHelper::ResolveDfcCombineLanes(1, 64), 2u);
+}

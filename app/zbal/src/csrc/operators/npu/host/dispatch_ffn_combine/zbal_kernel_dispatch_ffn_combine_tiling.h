@@ -42,6 +42,9 @@ struct DispatchFFNCombineInfo {
     uint32_t laneCountDispatch;
     uint32_t laneCountCombine;
     uint32_t laneGmMask; // low-count boundaries routed to GM (DFC_LANE_GM_* bits)
+    // Combine fabric-write lane budget: AIV lanes that run the combine tile walker (even, [2, aivNum]; aivNum =
+    // every lane). A5-class chips hand down half because a full-core NoC write burst back-pressures the fabric.
+    uint32_t combineLanes;
     float swigluLimit;       // W4A8 only; 0 preserves standard SwiGLU
     // offset to moe scratch within workspace - uint64: the coc region alone
     // crosses 4 GiB at large token counts (t=8192/k8/8ranks -> ~8.9 GiB)

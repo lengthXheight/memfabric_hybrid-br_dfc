@@ -233,6 +233,7 @@ public:
         uint32_t laneCountDispatch = 0;
         uint32_t laneCountCombine = 0;
         uint32_t laneGmMask = 0;
+        uint32_t combineLanes = 0; // combine fabric-write lane budget (0 = every AIV lane)
         float swigluLimit = 0.0f;
         GM_ADDR epMetaGM;                   // raw pointer, dereferenced only by AIV cores
         __gm__ uint64_t *profBuf = nullptr; // ZBAL_PROF ring base (AIC-safe, injected via tiling)
@@ -1067,6 +1068,29 @@ private:
     CATLASS_DEVICE static bool UseGmm2ProgressSlots(Params const &params)
     {
         return kUseAivGmm2Tiles || W2OffloadOn(params);
+    }
+
+    // Combine issues its remote rows through the fabric: on A5-class chips a full-core launch back-pressures the
+    // NoC (aggregate bandwidth first rises then falls with the core count), so tiling may hand down a smaller lane
+    // budget. Only the AIV-tile walk (MX prefill) can take it: it waits on the global GMM2 progress slots and may
+    // read C2 written by any AIC. The block walk is tile-aligned with its own AIC and keeps every block.
+    CATLASS_DEVICE static bool CombineLaneLimited(Params const &params)
+    {
+        if constexpr (!kUseAivGmm2Tiles) {
+            (void)params;
+            return false;
+        } else {
+            return params.combineLanes != 0U && params.combineLanes < params.aivNum && !W2OffloadOn(params);
+        }
+    }
+
+    // True when this lane may run the combine epilogue under the lane budget; only the AIV-tile walk is limited.
+    CATLASS_DEVICE bool CombineLaneInBudget(Params const &params) const
+    {
+        if (!CombineLaneLimited(params)) {
+            return true;
+        }
+        return W2WorkLaneIdx(params) < params.combineLanes;
     }
 
     // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
@@ -5048,6 +5072,8 @@ private:
                                                   uint32_t group_rows, uint32_t row_base, uint32_t start_core)
     {
         BlockScheduler scheduler;
+        // This walk is tile-aligned with the block's own AIC: it waits the per-block GMM2 handshake, so the lane
+        // budget does not apply here (fewer blocks would read tiles another AIC has not published yet).
         const uint32_t aic_cores = W2OffloadOn(params) ? W2WorkBlockNum(params) : coreNum / 2;
         const uint32_t aic = get_block_idx();
         const uint32_t subblock = get_subblockid();
@@ -5083,9 +5109,14 @@ private:
         const uint64_t tiles = static_cast<uint64_t>(CeilDiv(group_rows, DFC_RELAY_ROWS)) * cols;
         // w2 offload: only compute lanes join the relay tile schedule; stripe over the dense work-lane id.
         const uint32_t laneNum = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
+        // Combine fabric-write lane budget: lanes beyond it issue no combine output and keep the rotation cursor.
+        const uint32_t lanes = CombineLaneLimited(params) ? min(laneNum, params.combineLanes) : laneNum;
         const uint32_t laneIdx = W2WorkLaneIdx(params);
-        const uint32_t next_core = (start_core + tiles) % laneNum;
-        const uint32_t first_tile = (laneIdx < start_core ? laneIdx + laneNum : laneIdx) - start_core;
+        if (laneIdx >= lanes) {
+            return start_core; // outside the fabric-write budget
+        }
+        const uint32_t next_core = (start_core + tiles) % lanes;
+        const uint32_t first_tile = (laneIdx < start_core ? laneIdx + lanes : laneIdx) - start_core;
         if (first_tile >= tiles) {
             return next_core;
         }
@@ -5114,12 +5145,12 @@ private:
 
         // Each AIV owns a stride of the row-major tiles. Start at different points in that stride so that the
         // AIVs can issue traffic to different destination ranks in parallel.
-        const uint64_t lane_tiles = CeilDiv(tiles - first_tile, laneNum);
-        uint64_t tile = first_tile + (lane_tiles * laneIdx / laneNum) * laneNum;
+        const uint64_t lane_tiles = CeilDiv(tiles - first_tile, lanes);
+        uint64_t tile = first_tile + (lane_tiles * laneIdx / lanes) * lanes;
         uint32_t row_slice = tile / cols;
         uint32_t col_tile = tile % cols;
-        const uint32_t row_step = laneNum / cols;
-        const uint32_t col_step = laneNum % cols;
+        const uint32_t row_step = lanes / cols;
+        const uint32_t col_step = lanes % cols;
         for (uint64_t processed = 1; processed <= lane_tiles; ++processed) {
             const uint32_t m_offset = row_slice * DFC_RELAY_ROWS;
             const uint32_t n_offset = col_tile * kSliceCols;
@@ -5143,7 +5174,7 @@ private:
             } else if (params.profBuf != nullptr) {
                 combineGroupRelayRows_[relay_dst] += rows;
             }
-            tile += laneNum;
+            tile += lanes;
             if (tile >= tiles) {
                 tile = first_tile;
                 row_slice = first_tile / cols;
@@ -5226,6 +5257,8 @@ private:
             RecordCombineExpertSendTotals(params, groupIdx, currentExpertM, relay_begin, relay_end);
             preSrcExpertSum += currentExpertM;
         }
+        // Lanes outside the fabric-write budget never enqueued an epilogue copy, so they skip its drain as well.
+        const bool combineLane = CombineLaneInBudget(params);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
         if (relayEnabled_) {
             // Other ranks can have more migrated groups than this rank. Their remaining tasks are inbound only.
@@ -5238,7 +5271,9 @@ private:
         }
         const bool has_relay_tasks = relayOutgoingCount_ != 0 || relayIncomingCount_ != 0;
         if (has_relay_tasks) {
-            blockEpilogue.Finalize();
+            if (combineLane) {
+                blockEpilogue.Finalize();
+            }
             // Fast AIVs relay right after their own direct drains; the pre-ACK/done SyncAll orders the whole card.
             RunCombineRelay(params);
         }
@@ -5250,7 +5285,9 @@ private:
         } else
 #endif
         {
-            blockEpilogue.Finalize();
+            if (combineLane) {
+                blockEpilogue.Finalize();
+            }
         }
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_DRAIN);
     }
