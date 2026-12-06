@@ -704,7 +704,6 @@ int32_t ZBALOpDispatchFFNCombine(
     info.balanceLocalMin = zbal::EnvHelper::DfcBalanceLocalMin();
     info.balanceMultiSlice = zbal::EnvHelper::DfcBalanceMultiSlice() ? 1U : 0U;
     info.balanceConcentrate = zbal::EnvHelper::DfcBalanceConcentrate() ? 1U : 0U;
-    info.balanceForeignChunk = zbal::EnvHelper::DfcBalanceForeignChunk() ? 1U : 0U;
     info.swigluLimit = swigluLimit;
     // dfc w2 host offload: the tiling carries the pool bases, the copy-lane
     // split and the group ratio; all zero/disabled on the legacy entry.

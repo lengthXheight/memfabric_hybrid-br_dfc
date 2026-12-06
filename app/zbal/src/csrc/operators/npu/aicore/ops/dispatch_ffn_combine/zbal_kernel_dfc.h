@@ -167,7 +167,6 @@ private:
     uint32_t balanceLocalMin_ = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
     uint32_t balanceMultiSlice_ = 0;  // 1 = accumulate several slices of one expert on one receiver
     uint32_t balanceConcentrate_ = 0; // 1 = prefer receivers that already hold the expert
-    uint32_t balanceForeignChunk_ = 0; // 1 = migrated entries use the 1024-row chunk release
     float swigluLimit_ = 0.0f;
     __gm__ uint64_t *profBuf_ = nullptr; // ZBAL_PROF ring base (AIC-safe, injected via tiling)
     uint64_t profTracePerCore_ = 0;      // ZBAL_PROF ring capacity per core
@@ -243,7 +242,6 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     balanceLocalMin_ = tiling->dispatchFFNCombineInfo.balanceLocalMin;
     balanceMultiSlice_ = tiling->dispatchFFNCombineInfo.balanceMultiSlice;
     balanceConcentrate_ = tiling->dispatchFFNCombineInfo.balanceConcentrate;
-    balanceForeignChunk_ = tiling->dispatchFFNCombineInfo.balanceForeignChunk;
     laneCountDispatch_ = tiling->dispatchFFNCombineInfo.laneCountDispatch;
     laneCountCombine_ = tiling->dispatchFFNCombineInfo.laneCountCombine;
     laneGmMask_ = tiling->dispatchFFNCombineInfo.laneGmMask;
@@ -456,7 +454,6 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.balanceLocalMin = balanceLocalMin_;
     params.balanceMultiSlice = balanceMultiSlice_;
     params.balanceConcentrate = balanceConcentrate_;
-    params.balanceForeignChunk = balanceForeignChunk_;
     params.laneCountDispatch = laneCountDispatch_;
     params.laneCountCombine = laneCountCombine_;
     params.laneGmMask = laneGmMask_;

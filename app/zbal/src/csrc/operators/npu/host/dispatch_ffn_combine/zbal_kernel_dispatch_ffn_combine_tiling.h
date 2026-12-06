@@ -39,7 +39,6 @@ struct DispatchFFNCombineInfo {
     uint32_t balanceLocalMin;   // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN)
     uint32_t balanceMultiSlice; // 1 = one receiver may accumulate several slices of the same expert
     uint32_t balanceConcentrate; // 1 = prefer a receiver that already holds the expert (fewer weight slabs)
-    uint32_t balanceForeignChunk; // 1 = migrated entries use the 1024-row chunk release too
     // A5 mode-4 notification lanes: rounds below laneCount*DFC_LANE_DEPTH use hardware flags, the rest fall back
     // to the GM channels. 0 = whole boundary on GM. Ignored on 2201 (no mode 4).
     uint32_t laneCountDispatch;

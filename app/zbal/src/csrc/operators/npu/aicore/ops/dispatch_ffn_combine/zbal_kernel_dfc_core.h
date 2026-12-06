@@ -231,7 +231,6 @@ public:
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceMultiSlice = 0;  // 1 = one receiver may accumulate several slices of the same expert
         uint32_t balanceConcentrate = 0; // 1 = prefer a receiver that already holds the expert
-        uint32_t balanceForeignChunk = 0; // 1 = migrated entries use the 1024-row chunk release too
         // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, else GM.
         uint32_t laneCountDispatch = 0;
         uint32_t laneCountCombine = 0;
@@ -861,15 +860,15 @@ private:
                    DFC_READY_FLAG_INTS;
     }
 
-    // Official MXFP8 GMM1 consumes the row-chunk counters. Local entries always use them under balance; migrated
-    // (foreign) entries join once the launcher enables the chunked release for them, which is what lets a receiver
-    // start GMM1 on the first 1024 rows while the rest of the group is still being pulled. W4A8 keeps the group
-    // handshake.
+    // Official MXFP8 GMM1 consumes the row-chunk counters. Every balance entry uses them, local and migrated alike:
+    // a receiver starts GMM1 on a 1024-row chunk while the rest of the group is still being pulled. W4A8 keeps the
+    // group handshake.
     CATLASS_DEVICE bool UsesDispatchChunks([[maybe_unused]] Params const &params, [[maybe_unused]] int32_t slot) const
     {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
         if constexpr (Gemm::Tile::IsMxFp8Payload<ElementA>::value && !kIsW4A8) {
-            return BalanceEnabled(params) && (slot < 0 || params.balanceForeignChunk != 0);
+            (void)slot; // local and migrated entries share the release protocol
+            return BalanceEnabled(params);
         }
 #endif
         return false;
@@ -3462,8 +3461,7 @@ private:
             // A migrated entry releases its row chunks as they land, so its weight slab needs its own early ready
             // signal: after this lane's slab copy drains, bump the group counter (that is what the AIC waits on
             // before touching the slab), and skip the late bump so the counter never passes epilogueCoreNum.
-            const bool weightReadyEarly = chunkRelease && PlanSlot(params, listIdx) >= 0;
-            if (weightReadyEarly) {
+            const bool weightReadyEarly = chunkRelease && PlanSlot(params, listIdx) >= 0;            if (weightReadyEarly) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AddDispatchReady(listIdx);
