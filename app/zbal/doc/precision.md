@@ -1,5 +1,17 @@
 ## Prefill
 
+### 多机性能
+
+|chip|token|experts|EP|hidden|ffn-dim|topk|quant|random   |skew     |precision|
+|----|-----|-------|--|------|-------|----|-----|---------|---------|---------|
+|A5  |8192 |256    |16|7168  |3072   |8   |e4m3 |         |         |         |
+|A5  |8192 |256    |32|7168  |3072   |8   |e4m3 |         |         |         |
+|A5  |8192 |576    |64|7168  |3072   |8   |e4m3 |         |         |         |
+
+- EP16最优性能配置：
+- EP32最优性能配置：
+- EP64最优性能配置：
+
 ### 精度mini
 
 |chip|token|experts|EP|hidden|ffn-dim|topk|quant|precision|

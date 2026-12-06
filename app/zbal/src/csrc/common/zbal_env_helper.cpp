@@ -18,7 +18,6 @@
 #include "zbal_init_state.h"
 #endif
 
-
 namespace zbal {
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_DEFAULT = 2048;
 static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MIN = 256;
