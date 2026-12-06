@@ -428,6 +428,17 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks, *
             flush=True,
         )
     esc = torch.rand((bs, num_topk), dtype=torch.float32, device="npu")
+    routing_file = os.environ.get("ZBAL_ROUTING_FILE", "")
+    if routing_file:
+        # Matched-routing A/B: load the same per-rank expert ids and route weights on both backends.
+        route = torch.load(routing_file, map_location="cpu", weights_only=True)[rank]
+        eid = route["eid"].to(device="npu", dtype=torch.int32).contiguous()
+        esc = route["esc"].to(device="npu", dtype=torch.float32).contiguous()
+        print(
+            f"[routing-file] rank={rank} eid_sum={int(eid.sum())} esc_sum={float(esc.sum()):.2f}",
+            file=sys.stdout,
+            flush=True,
+        )
     # x/eid/esc and the weight sources stay native (local-only); each packer allocates
     # only its final ABI tensors inside the pool scope and keeps every transient O(one expert).
     g2_dim = ffn_dim // 2
