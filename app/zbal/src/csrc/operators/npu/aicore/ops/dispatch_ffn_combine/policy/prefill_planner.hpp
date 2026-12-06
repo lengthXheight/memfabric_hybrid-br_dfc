@@ -558,6 +558,18 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
     // is still being pulled, so its latency hides behind their GEMM.
     BalanceSortEntries(ub, L, 0, epr);
     BalanceSortEntries(ub, L, epr, candCnt);
+    // Light tail: ready-ascending keeps the heavy pulls behind the first light groups, but it also leaves the
+    // heaviest entry as the plan's last group - exactly the group whose GMM1 tail gates SwiGLU's last chunk and
+    // whose rows then gate the GMM2/Combine tail. Rotate the lightest local to the very end: the head keeps a
+    // (now second-lightest) local, and the tail becomes a small local entry with no weight-slab copy. The plan
+    // tables below all key off entryOrder, so the permutation stays consistent.
+    if (epr > 1 && candCnt > 1) {
+        const int32_t lightestLocal = ub(L.entryOrder);
+        for (uint32_t pos = 0; pos + 1 < candCnt; ++pos) {
+            ub.SetValue(L.entryOrder + pos, ub(L.entryOrder + pos + 1));
+        }
+        ub.SetValue(L.entryOrder + candCnt - 1, lightestLocal);
+    }
 
     uint32_t listLen = 0;
     int32_t rowBase = 0;

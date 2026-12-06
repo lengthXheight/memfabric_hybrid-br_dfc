@@ -98,6 +98,11 @@ constexpr int32_t DFC_READY_FLAG_INTS = 8;
 static_assert(static_cast<uint64_t>(DFC_READY_FLAG_INTS) * sizeof(uint32_t) == DFC_DISPATCH_CHUNK_FLAG_BYTES,
               "dispatch chunk ready block must match DFC_READY_FLAG_INTS");
 
+// Tail-weighted SwiGLU chunk boundaries (per-mille of plan rows): the first half stays even so the GMM2 start gate
+// (chunk total/2-1) still lands on the row median; the tail then shrinks 3:1 because only the last chunk is released
+// after GMM1's very last group, so its rows are the ones serialized with the GMM2/Combine tail.
+constexpr uint32_t DFC_SWIGLU_TAIL_MILLE[DFC_SWIGLU_CHUNKS] = {0, 250, 500, 875};
+
 // The host sizes the SwiGLU-chunk counters from its own copy of the chunk count; keep them equal at compile time.
 static_assert(DFC_SWIGLU_CHUNKS == DFC_SWIGLU_DONE_CHUNKS, "SwiGLU chunk count must match the host tiling copy");
 
@@ -1142,9 +1147,20 @@ private:
         return static_cast<uint32_t>(rows);
     }
 
-    // Group boundary whose cumulative rows are closest to idx/total of the plan rows. Balance makes per-group rows
-    // very uneven, so a fixed group index would put almost every row in the first chunk. Returns 0 when there is
-    // nothing to split.
+    // Row share (per-mille) of boundary idx in a total-chunk split. Up to the half it stays the even split, so
+    // chunk total/2-1 still ends on the row median (the GMM2 start gate); the tail then shrinks 3:1 so the last
+    // chunk - the only one GMM1 releases after its very last group - carries the fewest rows.
+    CATLASS_DEVICE static uint32_t SwiGLUSplitMille(uint32_t total, uint32_t idx)
+    {
+        if (total < 4) {
+            return total == 0 ? 0 : 1000U * idx / total;
+        }
+        return DFC_SWIGLU_TAIL_MILLE[idx < DFC_SWIGLU_CHUNKS ? idx : DFC_SWIGLU_CHUNKS - 1];
+    }
+
+    // Group boundary whose cumulative rows are closest to boundary idx's target row share. Balance makes per-group
+    // rows very uneven, so a fixed group index would put almost every row in the first chunk. Returns 0 when there
+    // is nothing to split.
     CATLASS_DEVICE uint32_t EpilogueSplitGroup(Params const &params, uint32_t groups, uint32_t total = 2,
                                                uint32_t idx = 1) const
     {
@@ -1158,8 +1174,8 @@ private:
             done += inGroup;
             rows += inGroup;
         }
-        const int64_t want = rows * static_cast<int64_t>(idx);
-        int64_t best = rows * static_cast<int64_t>(total);
+        const int64_t want = rows * static_cast<int64_t>(SwiGLUSplitMille(total, idx));
+        int64_t best = rows * 1000;
         uint32_t split = groups - 1;
         int64_t acc = 0;
         done = 0;
@@ -1167,7 +1183,7 @@ private:
             const uint32_t inGroup = ClippedPlanGroupRows(params, g, done);
             done += inGroup;
             acc += inGroup;
-            const int64_t diff = acc * static_cast<int64_t>(total) - want;
+            const int64_t diff = acc * 1000 - want;
             const int64_t mag = diff < 0 ? -diff : diff;
             if (mag < best) {
                 best = mag;
