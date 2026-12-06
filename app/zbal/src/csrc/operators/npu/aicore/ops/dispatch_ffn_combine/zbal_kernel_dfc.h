@@ -168,6 +168,7 @@ private:
     uint32_t balanceMultiSlice_ = 0;  // 1 = accumulate several slices of one expert on one receiver
     uint32_t balanceConcentrate_ = 0; // 1 = prefer receivers that already hold the expert
     uint32_t balanceCapPermille_ = 1000; // Phase-1 receiver ceiling, permille of the mean (W by default caps it)
+    uint32_t balanceGatePermille_ = 1100; // Phase-1 hotness gate, permille of the mean
     float swigluLimit_ = 0.0f;
     __gm__ uint64_t *profBuf_ = nullptr; // ZBAL_PROF ring base (AIC-safe, injected via tiling)
     uint64_t profTracePerCore_ = 0;      // ZBAL_PROF ring capacity per core
@@ -244,6 +245,7 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     balanceMultiSlice_ = tiling->dispatchFFNCombineInfo.balanceMultiSlice;
     balanceConcentrate_ = tiling->dispatchFFNCombineInfo.balanceConcentrate;
     balanceCapPermille_ = tiling->dispatchFFNCombineInfo.balanceCapPermille;
+    balanceGatePermille_ = tiling->dispatchFFNCombineInfo.balanceGatePermille;
     laneCountDispatch_ = tiling->dispatchFFNCombineInfo.laneCountDispatch;
     laneCountCombine_ = tiling->dispatchFFNCombineInfo.laneCountCombine;
     laneGmMask_ = tiling->dispatchFFNCombineInfo.laneGmMask;
@@ -457,6 +459,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.balanceMultiSlice = balanceMultiSlice_;
     params.balanceConcentrate = balanceConcentrate_;
     params.balanceCapPermille = balanceCapPermille_;
+    params.balanceGatePermille = balanceGatePermille_;
     params.laneCountDispatch = laneCountDispatch_;
     params.laneCountCombine = laneCountCombine_;
     params.laneGmMask = laneGmMask_;

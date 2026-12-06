@@ -37,6 +37,9 @@ static constexpr int64_t DFC_BALANCE_ROWS_PM_MAX = 3000;
 static constexpr int64_t DFC_BALANCE_CAP_PM_DEFAULT = 1000;
 static constexpr int64_t DFC_BALANCE_CAP_PM_MIN = 1000;
 static constexpr int64_t DFC_BALANCE_CAP_PM_MAX = DFC_BALANCE_ROWS_PM_MAX;
+static constexpr int64_t DFC_BALANCE_GATE_PM_DEFAULT = 1100;
+static constexpr int64_t DFC_BALANCE_GATE_PM_MIN = 1050;
+static constexpr int64_t DFC_BALANCE_GATE_PM_MAX = 2000;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
 uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
@@ -58,6 +61,7 @@ void EnvHelper::Initialize() noexcept
     (void)DfcBalanceConcentrate();
     (void)DfcBalanceRowsPermille();
     (void)DfcBalanceCapPermille();
+    (void)DfcBalanceGatePermille();
 }
 
 void EnvHelper::DumpEnv() noexcept
@@ -80,6 +84,8 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_ROWS_PM << " = " << DfcBalanceRowsPermille() << " (row capacity permille)");
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_CAP_PM << " = " << DfcBalanceCapPermille()
                                                << " (receiver load ceiling permille of the mean)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_GATE_PM << " = " << DfcBalanceGatePermille()
+                                                << " (hotness gate permille of the mean)");
 }
 
 // Prefill-only switch, on by default; decode never balances. Read once in Initialize(); any non-zero value is on.
@@ -241,6 +247,27 @@ int64_t EnvHelper::DfcBalanceCapPermille()
 {
     static const int64_t permille =
         ClampDfcBalanceCapPermille(Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_CAP_PM, DFC_BALANCE_CAP_PM_DEFAULT));
+    return permille;
+}
+
+int64_t EnvHelper::ClampDfcBalanceGatePermille(int64_t raw)
+{
+    if (raw <= 0) {
+        return DFC_BALANCE_GATE_PM_DEFAULT;
+    }
+    if (raw < DFC_BALANCE_GATE_PM_MIN) {
+        return DFC_BALANCE_GATE_PM_MIN;
+    }
+    if (raw > DFC_BALANCE_GATE_PM_MAX) {
+        return DFC_BALANCE_GATE_PM_MAX;
+    }
+    return raw;
+}
+
+int64_t EnvHelper::DfcBalanceGatePermille()
+{
+    static const int64_t permille =
+        ClampDfcBalanceGatePermille(Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_GATE_PM, DFC_BALANCE_GATE_PM_DEFAULT));
     return permille;
 }
 

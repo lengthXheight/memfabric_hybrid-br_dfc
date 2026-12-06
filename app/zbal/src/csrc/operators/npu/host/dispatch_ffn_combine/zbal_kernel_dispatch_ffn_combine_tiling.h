@@ -40,6 +40,7 @@ struct DispatchFFNCombineInfo {
     uint32_t balanceMultiSlice; // 1 = one receiver may accumulate several slices of the same expert
     uint32_t balanceConcentrate; // 1 = prefer a receiver that already holds the expert (fewer weight slabs)
     uint32_t balanceCapPermille; // Phase-1 receiver load ceiling permille of the mean (1000 = the mean, 1500 = W)
+    uint32_t balanceGatePermille; // Phase-1 hotness gate permille of the mean (default 1100)
     // A5 mode-4 notification lanes: rounds below laneCount*DFC_LANE_DEPTH use hardware flags, the rest fall back
     // to the GM channels. 0 = whole boundary on GM. Ignored on 2201 (no mode 4).
     uint32_t laneCountDispatch;

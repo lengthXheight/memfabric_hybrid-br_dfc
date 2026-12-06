@@ -710,6 +710,9 @@ int32_t ZBALOpDispatchFFNCombine(
     // Phase-1 receiver ceiling in permille of the mean: 1000 keeps the old mean cap, the row-capacity permille
     // lets a few receivers absorb the whole overflow and so needs fewer migrated experts.
     info.balanceCapPermille = static_cast<uint32_t>(zbal::EnvHelper::DfcBalanceCapPermille());
+    // Hotness gate: a rank sheds only at or above this permille of the group mean, so a stricter gate stops the
+    // planner from paying more weight slabs for small residual skew.
+    info.balanceGatePermille = static_cast<uint32_t>(zbal::EnvHelper::DfcBalanceGatePermille());
     info.swigluLimit = swigluLimit;
     // dfc w2 host offload: the tiling carries the pool bases, the copy-lane
     // split and the group ratio; all zero/disabled on the legacy entry.

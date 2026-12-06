@@ -30,6 +30,7 @@
 #define ENV_NAME_DFC_BALANCE_CONCENTRATE  "ZBAL_DFC_BALANCE_CONCENTRATE"
 #define ENV_NAME_DFC_BALANCE_ROWS_PM      "ZBAL_DFC_BALANCE_ROWS_PERMILLE"
 #define ENV_NAME_DFC_BALANCE_CAP_PM       "ZBAL_DFC_BALANCE_CAP_PERMILLE"
+#define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
 
 namespace zbal {
@@ -78,6 +79,10 @@ public:
      * migrated experts (fewer weight slabs) reach the same balance; each receiver may then end as the slowest. */
     static int64_t DfcBalanceCapPermille();
     static int64_t ClampDfcBalanceCapPermille(int64_t raw);
+    /* Phase-1 hotness gate in permille of the group mean: only a rank at or above it sheds an expert, and the loop
+     * ends once no rank is. Default 1100; a stricter gate stops paying weight slabs for small residual skew. */
+    static int64_t DfcBalanceGatePermille();
+    static int64_t ClampDfcBalanceGatePermille(int64_t raw);
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     static int64_t DfcW2Ratio();
 #endif

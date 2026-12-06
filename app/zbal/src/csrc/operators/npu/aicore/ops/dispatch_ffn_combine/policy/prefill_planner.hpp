@@ -171,9 +171,9 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 
 // Two-phase placement. Phase 1 is the iterative hottest-first heuristic under a group expert budget
 // (ZBAL_DFC_BALANCE_EXPERTS via tiling; its auto setting hands over EP*epr, i.e. no truncation):
-//   * each round re-picks the hottest rank by CURRENT load; the loop ends once no rank carries at least 110% of
-//     the group average, so a shedder that cooled down hands the turn to the next hot rank (or keeps it and
-//     sheds its next-hot expert);
+//   * each round re-picks the hottest rank by CURRENT load; the loop ends once no rank carries at least the
+//     hotness gate (ZBAL_DFC_BALANCE_GATE_PERMILLE, default 110% of the group average), so a shedder that cooled
+//     down hands the turn to the next hot rank (or keeps it and sheds its next-hot expert);
 //   * a mover sheds from its hottest not-yet-migrated expert that can spare at least one full slice; every
 //     expert migrates at most once, so the loop terminates after at most `maxExperts` successful migrations;
 //   * cap = integer average of the no-migration home load scaled by capPermille (1000 = the mean); a receiver never
@@ -192,17 +192,19 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
                                          uint32_t epr, uint32_t slots, uint32_t maxExperts, uint32_t sliceRows,
                                          uint32_t localMin, uint32_t multiSlice, uint32_t concentrate,
-                                         uint32_t capPermille, const uint32_t *rankMaxOutputRows, bool &overflow)
+                                         uint32_t capPermille, uint32_t gatePermille, const uint32_t *rankMaxOutputRows,
+                                         bool &overflow)
 {
     // Slice width and the home floor come from the launcher (ZBAL_DFC_BALANCE_COPY_ROWS / _LOCAL_MIN); a narrower
     // slice spreads one hot expert over more receivers and quantises the residual load less coarsely. The outlier
-    // gate stays a fixed 110% of the group mean.
+    // gate comes from ZBAL_DFC_BALANCE_GATE_PERMILLE (default 110% of the group mean).
     const int32_t kLocalMin = static_cast<int32_t>(localMin);
     const int32_t kCopyRows = static_cast<int32_t>(sliceRows == 0 ? 2048U : sliceRows);
     const bool multi = multiSlice != 0;
     const bool fillHeld = concentrate != 0;
-    // Migration gate in permille of the group average: 1100 = a mover must carry >= 110% of the mean.
-    constexpr int64_t kHotGatePermille = 1100;
+    // Migration gate in permille of the group average (ZBAL_DFC_BALANCE_GATE_PERMILLE): 1100 = a mover must carry
+    // >= 110% of the mean. A stricter gate stops spending weight slabs once the remaining skew is small.
+    const int64_t kHotGatePermille = gatePermille == 0 ? 1100 : static_cast<int64_t>(gatePermille);
     const uint32_t E = R * epr;
     const uint32_t blockInts = epr * R;
 
@@ -634,8 +636,8 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
                                               GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R, uint32_t epr,
                                               uint32_t me, uint32_t slots, uint32_t maxExperts, uint32_t sliceRows,
                                               uint32_t localMin, uint32_t multiSlice, uint32_t concentrate,
-                                              uint32_t capPermille, uint32_t balance, const uint32_t *rankMaxOutputRows,
-                                              uint64_t *phaseCycles)
+                                              uint32_t capPermille, uint32_t gatePermille, uint32_t balance,
+                                              const uint32_t *rankMaxOutputRows, uint64_t *phaseCycles)
 {
     (void)balance; // budget rule: fixed-width slices, the old tk slicing is gone
     const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots);
@@ -660,7 +662,7 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     BalanceSeedAlloc(ub, L, R, epr);
 
     // Phase 1: iterative hottest-first migration, at most maxExperts experts group-wide, each shed once in
-    // sliceRows-row slices to receivers that stay within the mean; a rank below 110% of the mean never sheds.
+    // sliceRows-row slices to receivers that stay within the mean; a rank below the hotness gate never sheds.
     // Phase 2: forced migration enforces the per-rank workspace ceiling regardless of the budget; rows are
     // moved, never dropped, and the overflow flag reports a ceiling that could not be met.
     BALANCE_PHASE(2);
