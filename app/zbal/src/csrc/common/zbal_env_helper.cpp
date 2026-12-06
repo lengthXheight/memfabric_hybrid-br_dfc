@@ -22,7 +22,18 @@
 
 namespace zbal {
 static constexpr uint32_t DFC_BALANCE_EXPERTS_DEFAULT = 4;
-static constexpr uint32_t DFC_BALANCE_EXPERTS_MAX = 8;
+// The plan table is sized epr + slots foreign entries, so the budget only needs to cover the ranks that can
+// actually shed; 64 keeps every EP this operator accepts uncovered (EP <= DFC_MAX_EP = 128).
+static constexpr uint32_t DFC_BALANCE_EXPERTS_MAX = 64;
+static constexpr uint32_t DFC_BALANCE_COPY_ROWS_DEFAULT = 2048;
+static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MIN = 256;
+static constexpr uint32_t DFC_BALANCE_COPY_ROWS_MAX = 8192;
+static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_DEFAULT = 2048;
+static constexpr uint32_t DFC_BALANCE_LOCAL_MIN_MAX = 8192;
+static constexpr uint32_t DFC_BALANCE_SLICE_ALIGN = 256;
+static constexpr int64_t DFC_BALANCE_ROWS_PM_DEFAULT = 1500;
+static constexpr int64_t DFC_BALANCE_ROWS_PM_MIN = 1000;
+static constexpr int64_t DFC_BALANCE_ROWS_PM_MAX = 3000;
 bool EnvHelper::PROF_ENABLED = false;
 bool EnvHelper::OP_DEFAULT_STREAM = false;
 uint32_t EnvHelper::PROF_TRACING_MAX_COUNT = 0;
@@ -38,6 +49,10 @@ void EnvHelper::Initialize() noexcept
     DFC_BALANCE = (Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE, 1U) != 0U);
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
     (void)DfcBalanceExperts();
+    (void)DfcBalanceCopyRows();
+    (void)DfcBalanceLocalMin();
+    (void)DfcBalanceMultiSlice();
+    (void)DfcBalanceRowsPermille();
 }
 
 void EnvHelper::DumpEnv() noexcept
@@ -48,6 +63,11 @@ void EnvHelper::DumpEnv() noexcept
     ZBAL_LOG_DEBUG(ENV_NAME_OP_DEFUALT_STREAM << " = " << OP_DEFAULT_STREAM);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE << " = " << DFC_BALANCE);
     ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_EXPERTS << " = " << DfcBalanceExperts() << " (group budget per launch)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_COPY_ROWS << " = " << DfcBalanceCopyRows() << " (balance slice rows)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_LOCAL_MIN << " = " << DfcBalanceLocalMin() << " (home keep rows)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_MULTI_SLICE << " = " << (DfcBalanceMultiSlice() ? 1 : 0)
+                                                        << " (multi-slice per receiver)");
+    ZBAL_LOG_DEBUG(ENV_NAME_DFC_BALANCE_ROWS_PM << " = " << DfcBalanceRowsPermille() << " (row capacity permille)");
 }
 
 // Prefill-only switch, on by default; decode never balances. Read once in Initialize(); any non-zero value is on.
@@ -116,6 +136,71 @@ uint32_t EnvHelper::DfcBalanceExperts()
     static const uint32_t experts =
         ClampDfcBalanceExperts(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_EXPERTS, DFC_BALANCE_EXPERTS_DEFAULT));
     return experts;
+}
+
+uint32_t EnvHelper::ClampDfcBalanceCopyRows(uint32_t raw)
+{
+    // 256-row aligned: the slice must stay a whole number of GMM tiles and divide the row windows the pull uses.
+    uint32_t rows = raw == 0 ? DFC_BALANCE_COPY_ROWS_DEFAULT : raw;
+    rows = (rows / DFC_BALANCE_SLICE_ALIGN) * DFC_BALANCE_SLICE_ALIGN;
+    if (rows < DFC_BALANCE_COPY_ROWS_MIN) {
+        rows = DFC_BALANCE_COPY_ROWS_MIN;
+    }
+    if (rows > DFC_BALANCE_COPY_ROWS_MAX) {
+        rows = DFC_BALANCE_COPY_ROWS_MAX;
+    }
+    return rows;
+}
+
+uint32_t EnvHelper::DfcBalanceCopyRows()
+{
+    static const uint32_t rows =
+        ClampDfcBalanceCopyRows(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_COPY_ROWS, DFC_BALANCE_COPY_ROWS_DEFAULT));
+    return rows;
+}
+
+uint32_t EnvHelper::ClampDfcBalanceLocalMin(uint32_t raw)
+{
+    uint32_t rows = raw == 0 ? DFC_BALANCE_LOCAL_MIN_DEFAULT : raw;
+    rows = (rows / DFC_BALANCE_SLICE_ALIGN) * DFC_BALANCE_SLICE_ALIGN;
+    if (rows > DFC_BALANCE_LOCAL_MIN_MAX) {
+        rows = DFC_BALANCE_LOCAL_MIN_MAX;
+    }
+    return rows;
+}
+
+uint32_t EnvHelper::DfcBalanceLocalMin()
+{
+    static const uint32_t rows =
+        ClampDfcBalanceLocalMin(Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_LOCAL_MIN, DFC_BALANCE_LOCAL_MIN_DEFAULT));
+    return rows;
+}
+
+bool EnvHelper::DfcBalanceMultiSlice()
+{
+    static const bool enabled = Func::GetEnv<uint32_t>(ENV_NAME_DFC_BALANCE_MULTI_SLICE, 0U) != 0U;
+    return enabled;
+}
+
+int64_t EnvHelper::ClampDfcBalanceRowsPermille(int64_t raw)
+{
+    if (raw <= 0) {
+        return DFC_BALANCE_ROWS_PM_DEFAULT;
+    }
+    if (raw < DFC_BALANCE_ROWS_PM_MIN) {
+        return DFC_BALANCE_ROWS_PM_MIN;
+    }
+    if (raw > DFC_BALANCE_ROWS_PM_MAX) {
+        return DFC_BALANCE_ROWS_PM_MAX;
+    }
+    return raw;
+}
+
+int64_t EnvHelper::DfcBalanceRowsPermille()
+{
+    static const int64_t permille =
+        ClampDfcBalanceRowsPermille(Func::GetEnv<int64_t>(ENV_NAME_DFC_BALANCE_ROWS_PM, DFC_BALANCE_ROWS_PM_DEFAULT));
+    return permille;
 }
 
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)

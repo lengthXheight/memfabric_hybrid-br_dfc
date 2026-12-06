@@ -227,6 +227,9 @@ public:
         uint32_t balance = 0;            // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = expert migration on
         uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
         uint32_t balanceExperts = 1; // group migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS via tiling)
+        uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
+        uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
+        uint32_t balanceMultiSlice = 0;  // 1 = one receiver may accumulate several slices of the same expert
         // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, else GM.
         uint32_t laneCountDispatch = 0;
         uint32_t laneCountCombine = 0;
@@ -3867,7 +3870,8 @@ private:
         BalanceLoadCounts(tokenPerExpert, ub, layout, ranks, epr);
         BalanceSeedAlloc(ub, layout, ranks, epr);
         bool overflow = false;
-        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceExperts, rankMaxOutputRows_, overflow);
+        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceExperts, params.balanceCopyRows,
+                             params.balanceLocalMin, params.balanceMultiSlice, rankMaxOutputRows_, overflow);
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
             BalanceBuildAllocMe(ub, layout, ranks, epr, src);
@@ -4507,7 +4511,8 @@ private:
                     workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
                     static_cast<uint32_t>(params.balanceSlots), static_cast<uint32_t>(params.balanceExperts),
-                    params.balance, rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
+                    params.balanceCopyRows, params.balanceLocalMin, params.balanceMultiSlice, params.balance,
+                    rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are
                 // foreign (slot >= 0), i.e. how many experts the planner actually migrated in, not the slot budget.
                 if (params.profBuf != nullptr) {

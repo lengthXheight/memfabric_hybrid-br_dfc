@@ -216,6 +216,40 @@ TEST_F(TestZBALEnvHelper, ClampDfcBalanceExpertsBoundaries)
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(1), 1u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(4), 4u);
     EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(8), 8u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(9), 8u);
-    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(100), 8u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(16), 16u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(64), 64u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(65), 64u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceExperts(100), 64u);
+}
+
+TEST_F(TestZBALEnvHelper, ClampDfcBalanceCopyRowsBoundaries)
+{
+    // 0 keeps the legacy 2048 default; the value is 256-row aligned and clamped into [256, 8192].
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(0), 2048u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(100), 256u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(256), 256u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(1000), 768u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(1024), 1024u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(2048), 2048u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(8192), 8192u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceCopyRows(16384), 8192u);
+}
+
+TEST_F(TestZBALEnvHelper, ClampDfcBalanceLocalMinBoundaries)
+{
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(0), 2048u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(512), 512u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(700), 512u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(2048), 2048u);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceLocalMin(16384), 8192u);
+}
+
+TEST_F(TestZBALEnvHelper, ClampDfcBalanceRowsPermilleBoundaries)
+{
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(0), 1500);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(900), 1000);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(1000), 1000);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(1800), 1800);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(3000), 3000);
+    EXPECT_EQ(EnvHelper::ClampDfcBalanceRowsPermille(5000), 3000);
 }

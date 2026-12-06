@@ -24,6 +24,10 @@
 #define ENV_NAME_OP_DEFUALT_STREAM        "ZBAL_OP_DEFUALT_STREAM"
 #define ENV_NAME_DFC_BALANCE              "ZBAL_DFC_BALANCE"
 #define ENV_NAME_DFC_BALANCE_EXPERTS      "ZBAL_DFC_BALANCE_EXPERTS"
+#define ENV_NAME_DFC_BALANCE_COPY_ROWS    "ZBAL_DFC_BALANCE_COPY_ROWS"
+#define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
+#define ENV_NAME_DFC_BALANCE_MULTI_SLICE  "ZBAL_DFC_BALANCE_MULTI_SLICE"
+#define ENV_NAME_DFC_BALANCE_ROWS_PM      "ZBAL_DFC_BALANCE_ROWS_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
 
 namespace zbal {
@@ -47,8 +51,21 @@ public:
     /* ZBAL_DFC_BALANCE_EXPERTS: group-wide heuristic-phase migrated-expert budget per launch, read once per
      * process; the forced-migration phase ignores it and enforces the workspace ceiling regardless. */
     static uint32_t DfcBalanceExperts();
-    /* Clamp the raw budget into [1, 8]; 0 maps to 1. Pure, so tests can cover every boundary. */
+    /* Clamp the raw budget into [1, 64]; 0 maps to 1. Pure, so tests can cover every boundary. */
     static uint32_t ClampDfcBalanceExperts(uint32_t raw);
+    /* Phase-1 slice width in rows: smaller slices spread a hot expert over more receivers and quantise the
+     * receivers' residual load less coarsely. 256-row aligned, [256, 8192], default 2048. */
+    static uint32_t DfcBalanceCopyRows();
+    static uint32_t ClampDfcBalanceCopyRows(uint32_t raw);
+    /* Rows a shed expert keeps on its home rank; it bounds the movable part of an expert to expertCnt - this. */
+    static uint32_t DfcBalanceLocalMin();
+    static uint32_t ClampDfcBalanceLocalMin(uint32_t raw);
+    /* 1 lets one receiver take several slices of the same expert (one plan entry, one prefetch slot); the rows
+     * accumulate into the same (expert, receiver) cell, which is what forced migration already does. */
+    static bool DfcBalanceMultiSlice();
+    /* Balance-path row capacity as a permille of the per-rank mean row budget (the plan's hard ceiling). */
+    static int64_t DfcBalanceRowsPermille();
+    static int64_t ClampDfcBalanceRowsPermille(int64_t raw);
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     static int64_t DfcW2Ratio();
 #endif

@@ -35,6 +35,9 @@ struct DispatchFFNCombineInfo {
     uint32_t balance;        // ZBAL_DFC_BALANCE: 0 = identity plan, 1 = expert migration on (prefill only)
     uint32_t balanceSlots;   // foreign-expert prefetch slots (forced-migration worst case), plan table + slabs
     uint32_t balanceExperts; // group-wide migrated-expert budget per launch (ZBAL_DFC_BALANCE_EXPERTS)
+    uint32_t balanceCopyRows;   // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS, 256-row aligned)
+    uint32_t balanceLocalMin;   // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN)
+    uint32_t balanceMultiSlice; // 1 = one receiver may accumulate several slices of the same expert
     // A5 mode-4 notification lanes: rounds below laneCount*DFC_LANE_DEPTH use hardware flags, the rest fall back
     // to the GM channels. 0 = whole boundary on GM. Ignored on 2201 (no mode 4).
     uint32_t laneCountDispatch;

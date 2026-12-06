@@ -698,6 +698,11 @@ int32_t ZBALOpDispatchFFNCombine(
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
     info.balanceSlots = BalanceSlotCnt(ranks, expertPerRank);
     info.balanceExperts = zbal::EnvHelper::DfcBalanceExperts();
+    // Phase-1 slice geometry and the multi-slice switch; all three reach the device planner through tiling, so one
+    // build can be A/B'd from the launcher without a rebuild.
+    info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();
+    info.balanceLocalMin = zbal::EnvHelper::DfcBalanceLocalMin();
+    info.balanceMultiSlice = zbal::EnvHelper::DfcBalanceMultiSlice() ? 1U : 0U;
     info.swigluLimit = swigluLimit;
     // dfc w2 host offload: the tiling carries the pool bases, the copy-lane
     // split and the group ratio; all zero/disabled on the legacy entry.

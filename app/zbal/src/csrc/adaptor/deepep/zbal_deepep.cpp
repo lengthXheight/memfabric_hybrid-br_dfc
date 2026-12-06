@@ -43,15 +43,13 @@ static constexpr uint32_t kDfcSystemNeedWorkspace = 16 * 1024 * 1024;
 // Reported granularity: callers budget HBM in whole 2 MiB slices.
 static constexpr size_t kDfcWorkspaceAlignBytes = 2 * 1024 * 1024;
 
-// Balance-path row capacity: the plan's hard ceiling is 1.5x the per-rank mean of the caller's group-wide row
-// budget (tokens x topk x EP); the device forced-migration phase keeps every rank under it, so rows are moved,
-// never truncated.
-static constexpr int64_t kDfcBalanceRowsPermille = 1500;
-
-// W = ceil(kDfcBalanceRowsPermille * rowBound / (1000 * EP)).
+// Balance-path row capacity: the plan's hard ceiling is a multiple of the per-rank mean of the caller's group-wide
+// row budget (tokens x topk x EP); the device forced-migration phase keeps every rank under it, so rows are moved,
+// never truncated. The multiplier is ZBAL_DFC_BALANCE_ROWS_PERMILLE (default 1.5x, clamped to [1.0, 3.0]).
+// W = ceil(permille * rowBound / (1000 * EP)).
 static int64_t DfcBalanceMaxOutputSize(int64_t rowBound, int64_t epRankSize)
 {
-    const int64_t num = rowBound * kDfcBalanceRowsPermille;
+    const int64_t num = rowBound * EnvHelper::DfcBalanceRowsPermille();
     const int64_t den = 1000 * epRankSize;
     return (num + den - 1) / den;
 }
