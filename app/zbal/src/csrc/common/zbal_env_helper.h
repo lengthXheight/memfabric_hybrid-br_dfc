@@ -29,6 +29,7 @@
 #define ENV_NAME_DFC_BALANCE_MULTI_SLICE  "ZBAL_DFC_BALANCE_MULTI_SLICE"
 #define ENV_NAME_DFC_BALANCE_CONCENTRATE  "ZBAL_DFC_BALANCE_CONCENTRATE"
 #define ENV_NAME_DFC_BALANCE_ROWS_PM      "ZBAL_DFC_BALANCE_ROWS_PERMILLE"
+#define ENV_NAME_DFC_BALANCE_CAP_PM       "ZBAL_DFC_BALANCE_CAP_PERMILLE"
 #define ENV_NAME_DFC_COMBINE_RELAY_ENABLE "ZBAL_DFC_COMBINE_RELAY_ENABLE"
 
 namespace zbal {
@@ -70,6 +71,11 @@ public:
     /* Balance-path row capacity as a permille of the per-rank mean row budget (the plan's hard ceiling). */
     static int64_t DfcBalanceRowsPermille();
     static int64_t ClampDfcBalanceRowsPermille(int64_t raw);
+    /* Phase-1 receiver ceiling as a permille of the per-rank mean load, default 1000 = no rank may grow past the
+     * mean. Raising it to the row-capacity permille lets a few receivers absorb the whole overflow, so fewer
+     * migrated experts (fewer weight slabs) reach the same balance; each receiver may then end as the slowest. */
+    static int64_t DfcBalanceCapPermille();
+    static int64_t ClampDfcBalanceCapPermille(int64_t raw);
 #if defined(ZBAL_OP_DISPATCH_FFN_COMBINE_ENABLED)
     static int64_t DfcW2Ratio();
 #endif

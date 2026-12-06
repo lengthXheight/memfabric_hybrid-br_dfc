@@ -231,6 +231,7 @@ public:
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceMultiSlice = 0;  // 1 = one receiver may accumulate several slices of the same expert
         uint32_t balanceConcentrate = 0; // 1 = prefer a receiver that already holds the expert
+        uint32_t balanceCapPermille = 1000; // Phase-1 receiver ceiling, permille of the mean (row capacity caps it)
         // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, else GM.
         uint32_t laneCountDispatch = 0;
         uint32_t laneCountCombine = 0;
@@ -3891,7 +3892,7 @@ private:
         bool overflow = false;
         BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceExperts, params.balanceCopyRows,
                              params.balanceLocalMin, params.balanceMultiSlice, params.balanceConcentrate,
-                             rankMaxOutputRows_, overflow);
+                             params.balanceCapPermille, rankMaxOutputRows_, overflow);
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
             BalanceBuildAllocMe(ub, layout, ranks, epr, src);
@@ -4532,7 +4533,7 @@ private:
                     static_cast<uint32_t>(params.expertPerRank), params.rank,
                     static_cast<uint32_t>(params.balanceSlots), static_cast<uint32_t>(params.balanceExperts),
                     params.balanceCopyRows, params.balanceLocalMin, params.balanceMultiSlice,
-                    params.balanceConcentrate, params.balance, rankMaxOutputRows_,
+                    params.balanceConcentrate, params.balanceCapPermille, params.balance, rankMaxOutputRows_,
                     params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are
                 // foreign (slot >= 0), i.e. how many experts the planner actually migrated in, not the slot budget.
