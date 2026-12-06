@@ -264,6 +264,14 @@ def scale_from_float_to_int64(scale):
 W1_FP8_FMT = None  # None = int8 W8A8; "e4m3"/"e5m2" = MXFP8 weight1 (zbal-dfc only)
 W4A8 = False
 SWIGLU_LIMIT = 0.0
+# --perf-routing skew knobs (see _skew_weights). Env, not only CLI: spawn'ed workers
+# re-import this module without running __main__, so main() mirrors the CLI values into
+# the environment as well. Defaults sit inside the spec bands (hottest rank 1.5x the
+# average rank total, 1.3-1.8; largest expert 10-15x the all-expert average, ramped
+# 10 -> 15 from the coldest to the hottest rank).
+SKEW_RANK_RATIO = float(os.environ.get("ZBAL_SKEW_RANK_RATIO") or 1.5)
+SKEW_EXPERT_MIN = float(os.environ.get("ZBAL_SKEW_EXPERT_MIN") or 10.0)
+SKEW_EXPERT_MAX = float(os.environ.get("ZBAL_SKEW_EXPERT_MAX") or 15.0)
 # x dtype for the whole chain; --x-fp16 switches generate_data AND the
 # closed-form check to fp16 (zbal-dfc only; the contract covers both dtypes).
 X_DTYPE = torch.bfloat16
@@ -1111,36 +1119,52 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
     return bad == 0
 
 
-# ids 1 (uniform), 2 (random), 3 (singlehot), 4 (zipf) and 7 (dsv41 mix)
-# retired - GSM8K measurements found 0/40 real layers in those families;
-# ids kept vacant so seeds never alias them.
-_BAL_PAT_ID = {"dispersed": 5, "normal": 6, "onesink": 7}
+# Perf routing modes: `random` is iid uniform routing (the default workload) and `skew` is the
+# synthetic hot-expert worst case (hottest EP rank = --skew-rank-ratio x the average rank total,
+# one expert per rank block at --skew-expert-min..max x the all-expert average). Seeds are fixed
+# per pattern+rank so every arm of a comparison sees identical routing. Retired ids (1 uniform,
+# 3 singlehot, 4 zipf, 5 dispersed, 6 normal, 7 onesink) stay vacant so seeds never alias them;
+# 2 and 8 keep random/skew stable across that retirement.
+_BAL_PAT_ID = {"random": 2, "skew": 8}
 
 
-def _skew_weights(ne, nle, sigma_e, pat_seed):
-    """Group-common expert weight table for one skewed MoE layer, calibrated
-    against the DSV4.1 GSM8K measurements (8.74M picks):
-      - per-expert lognormal tail: normal sigma_e=0.90 lands the smooth-layer
-        band, dispersed sigma_e=1.35 the heavy band of the measured per-layer
-        top-10/ne picks share 22-64% (dispersed-class mean ~51%) and the
-        normalized entropy 0.59-0.85;
-      - rank-block bias sigma_b 0.10 (48-expert continuous blocks) lands the
-        max/min EP-rank load spread at the measured ~1.35x.
-    The whole table draws from one group-common seed: hot experts are a layer
-    property shared by every source rank, not a per-rank one."""
-    gc = torch.Generator().manual_seed(pat_seed)
-    # device= is mandatory: the ambient default device here is NPU, and a CPU
-    # generator with default-device tensors raises at kernel dispatch.
-    blk = torch.randn(ne // nle, generator=gc, device="cpu", dtype=torch.float64) * 0.10
-    noise = torch.randn(ne, generator=gc, device="cpu", dtype=torch.float64) * sigma_e
-    return (blk.repeat_interleave(nle) + noise).exp_()
+def _skew_weights(ne, nle, rank_ratio, hot_lo, hot_hi):
+    """Explicit hot-expert table for the synthetic worst case (pattern `skew`).
+
+    Two independent, directly checkable properties (mean rank total == 1):
+      - EP-rank load: per-rank owned total ramps linearly with mean 1 and max
+        `rank_ratio`, so max/average == rank_ratio exactly;
+      - expert tail: the block's first expert carries hot_r/nle weight, i.e.
+        hot_r x the all-expert average (all-expert mean weight == 1/nle because
+        the per-rank totals sum to R). hot_r ramps with rank temperature from
+        `hot_lo` (coldest rank) to `hot_hi` (hottest rank), so every rank has a
+        hot expert as close to the [hot_lo, hot_hi] band as its own total
+        allows: a rank of total T cannot spend more than 85% of T on it, which
+        only binds for very cold ranks at a high rank_ratio (reported as capped).
+
+    Requires ne % nle == 0, at least two ranks, and rank_ratio < 2 so the coldest
+    rank keeps a positive total."""
+    nr = ne // nle
+    if ne % nle != 0 or nr < 2:
+        raise ValueError(f"skew needs ne % nle == 0 and ne//nle >= 2, got ne={ne} nle={nle}")
+    if not 1.0 <= rank_ratio < 2.0:
+        raise ValueError(f"skew rank_ratio must be in [1, 2), got {rank_ratio}")
+    if not 0.0 < hot_lo <= hot_hi:
+        raise ValueError(f"skew needs 0 < hot_lo <= hot_hi, got {hot_lo}/{hot_hi}")
+    # device= is mandatory: the ambient default device in a worker is NPU, and a CPU
+    # generator with a default-device tensor raises at multinomial dispatch.
+    u = torch.linspace(-1.0, 1.0, nr, dtype=torch.float64, device="cpu")
+    tot = 1.0 + (rank_ratio - 1.0) * u
+    hot = hot_lo + (hot_hi - hot_lo) * (tot - tot.min()) / (tot.max() - tot.min())
+    hot = torch.minimum(hot, 0.85 * tot * nle)  # leave 15% of the block to the cold experts
+    w = ((tot - hot / nle) / (nle - 1)).repeat_interleave(nle)
+    w.view(nr, nle)[:, 0] = hot / nle
+    return w
 
 
 def _routing_stat_line(tag, rank, eid, ne):
-    """rank-0 self-report of the achieved skew-routing metrics, so the
-    calibration above is verifiable on-machine (targets: top10 share 0.22-0.64,
-    normalized entropy 0.59-0.85). Each rank's picks are an iid sample of the
-    shared weight table, so rank 0's numbers estimate the layer's."""
+    """rank-0 self-report of the achieved routing concentration (top-10 share and
+    normalized entropy), so the generated workload is verifiable on-machine."""
     if rank != 0:
         return
     cnt = torch.bincount(eid.flatten().to(torch.int64).cpu(), minlength=ne).double()
@@ -1154,29 +1178,64 @@ def _routing_stat_line(tag, rank, eid, ne):
 
 def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
     """Deterministic per-pattern routing (fixed seeds - python's hash() is
-    per-process salted, so never seed from it). normal / dispersed are the two
-    DSV4.1-measured layer classes kept as separate scenarios, with the skew
-    calibrated to the real numbers."""
+    per-process salted, so never seed from it)."""
     g = torch.Generator().manual_seed(20261012 + 997 * _BAL_PAT_ID[pattern] + rank)
     n = bs * topk
-    if pattern == "normal":
-        # DSV4.1 smooth-layer class (30/40 of real layers): lognormal expert
-        # tail sigma 0.90 on a group-common table.
-        w = _skew_weights(ne, nle, 0.90, 20261012 + 997 * _BAL_PAT_ID[pattern] + 9973)
-        flat = torch.multinomial(w, n, replacement=True, generator=g)
-    elif pattern == "onesink":
-        # Adversarial slot-budget probe: rank 0 owns no pick (idle receiver) while every
-        # other rank carries ne/(ne-nle)x its CAP share, so all R-1 hot ranks pour their
-        # excess into one receiver: k(d)=R-1 and each owner's quota crosses expert
-        # boundaries, the worst shape the per-pair slot budget has to absorb.
-        # device= is mandatory here too: the ambient default device is NPU and a CPU
-        # generator with a default-device tensor raises at dispatch.
-        flat = torch.randint(nle, ne, (n,), generator=g, device="cpu")
-    else:  # dispersed: DSV4.1 heavy-layer class (10/40 of real layers):
-        # lognormal expert tail sigma 1.35 on a group-common table.
-        w = _skew_weights(ne, nle, 1.35, 20261012 + 997 * _BAL_PAT_ID[pattern] + 9973)
+    if pattern == "random":
+        # iid uniform expert ids: the default workload.
+        flat = torch.randint(0, ne, (n,), generator=g, device="cpu")
+    else:  # skew: hot-expert worst case, verified on-machine by --skew-stats / SKEWSTAT.
+        w = _skew_weights(ne, nle, SKEW_RANK_RATIO, SKEW_EXPERT_MIN, SKEW_EXPERT_MAX)
         flat = torch.multinomial(w, n, replacement=True, generator=g)
     return flat.reshape(bs, topk).to(torch.int32).to(out_device)
+
+
+def _skew_stat(rank, bs, topk, ne, nle):
+    """rank-0 verification that the `skew` routing lands in the requested bands:
+    the hottest EP rank carries 1.3-1.8x the average rank total, and the largest
+    expert is 10-15x the all-expert average. Per rank it also prints how many
+    times the global average that rank's own hot expert reaches (the ramp from
+    hot_lo on the coldest rank to hot_hi on the hottest one, capped when a very
+    cold rank cannot afford it). Every rank's picks are regenerated here
+    (rank-seeded CPU generator, no cross-rank traffic), so the printed numbers
+    are exactly what dispatch will consume."""
+    if rank != 0:
+        return
+    nr = ne // nle
+    # device="cpu" is load-bearing, exactly as in the generator: the worker runs
+    # under an ambient NPU device and a default factory would land the
+    # accumulator there while the routing stays on CPU.
+    cnt = torch.zeros((nr, ne), dtype=torch.int64, device="cpu")
+    for src in range(nr):
+        eid = _balance_routing("skew", src, bs, topk, ne, nle, out_device="cpu").to(torch.int64)
+        cnt[src] = torch.bincount(eid.reshape(-1), minlength=ne)
+    per_src_owner = cnt.view(nr, nr, nle)          # [source rank, owner rank, local expert]
+    owned = per_src_owner.sum(dim=0).sum(dim=1)    # tokens owned (dispatched) by each rank
+    all_cnt = cnt.sum(dim=0).double()              # tokens per expert over every rank
+    hot_cnt = per_src_owner.sum(dim=0)[:, 0].double()  # local expert 0 is the planted hot one
+    mean_expert = all_cnt.mean().item()
+    rank_ratio = owned.max().item() / owned.double().mean().item()
+    expert_ratio = all_cnt.max().item() / mean_expert
+    hot_ratio = hot_cnt / mean_expert              # per-rank hot expert / all-expert mean
+    # Tolerances absorb multinomial noise: the rank band needs +-0.01 absolute, and the
+    # expert band needs 3 sigma of the hottest expert's own count (h * n/E picks), which
+    # is what a knob parked exactly on a band edge must not flip to FAIL on.
+    n = max(bs * topk, 1)
+    expert_tol = max(0.3, 3.0 * math.sqrt(SKEW_EXPERT_MAX * ne / n))
+    rank_ok = 1.3 - 0.01 <= rank_ratio <= 1.8 + 0.01
+    expert_ok = SKEW_EXPERT_MIN - expert_tol <= expert_ratio <= SKEW_EXPERT_MAX + expert_tol
+    capped = int((hot_ratio < SKEW_EXPERT_MIN - expert_tol).sum().item())
+    ok = rank_ok and expert_ok
+    print(f"SKEWSTAT pat=skew bs={bs} k={topk} e={ne} nle={nle} "
+          f"rank_ratio_target={SKEW_RANK_RATIO:.2f} "
+          f"expert_ratio_target={SKEW_EXPERT_MIN:.0f}-{SKEW_EXPERT_MAX:.0f} "
+          f"expert_tol={expert_tol:.2f} "
+          f"rank_ratio={rank_ratio:.3f} rank_min_ratio={owned.min().item() / owned.double().mean():.3f} "
+          f"expert_max_over_mean={expert_ratio:.2f} "
+          f"hot_over_mean_min={hot_ratio.min().item():.2f} hot_over_mean_max={hot_ratio.max().item():.2f} "
+          f"hot_capped_ranks={capped} verdict={'PASS' if ok else 'FAIL'}", file=sys.stdout, flush=True)
+    print(f"SKEWRANKS owned={[int(v) for v in owned.tolist()]} hot={[int(v) for v in hot_cnt.tolist()]}",
+          file=sys.stdout, flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2664,6 +2723,10 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
             f"bytesum={hash_tensor(eid)} elemsum={int(eid.to(torch.int64).sum().item())}"
         )
         _routing_stat_line(f"perf-{args.perf_routing}", rank, eid, ne)
+        if args.perf_routing == "skew" and bs * tk >= 4096:
+            # Confirm the constructed topk lands in the requested skew bands before the launch
+            # (skipped for tiny smoke shapes, where the sampled ratios are pure noise).
+            _skew_stat(rank, bs, tk, ne, ne // num_ranks)
     if CMP_DEBUG:
         logging.info(f"[rank {rank}] generate_data done")
     if backend_name == "zbal-dfc":
@@ -3148,13 +3211,39 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--perf-routing",
-        choices=["normal", "dispersed", "onesink"],
+        choices=["random", "skew"],
         default=None,
-        help="override the perf-mode routing table; normal/dispersed are the two DSV4.1-"
-        "measured layer classes kept as separate scenarios with the skew calibrated to "
-        "the GSM8K numbers (top-10/384 share 22-64%, normalized entropy 0.59-0.85, "
-        "rank spread ~1.35x); onesink is the adversarial slot-budget shape (rank 0 "
-        "idle, every other rank feeds it)",
+        help="override the perf-mode routing table: random = iid uniform experts; skew = "
+        "hot-expert worst case (hottest rank = --skew-rank-ratio x the average rank total, "
+        "one hot expert per rank block at --skew-expert-min..max x the all-expert average)",
+    )
+    parser.add_argument(
+        "--skew-rank-ratio",
+        type=float,
+        default=None,
+        help="skew: target max/average of the per-rank owned token totals "
+        "(spec band 1.3-1.8, default 1.5); also settable via ZBAL_SKEW_RANK_RATIO",
+    )
+    parser.add_argument(
+        "--skew-expert-min",
+        type=float,
+        default=None,
+        help="skew: multiple of the all-expert average given to the coldest rank's "
+        "hot expert (default 10; spec band 10-15); the hottest rank gets --skew-expert-max",
+    )
+    parser.add_argument(
+        "--skew-expert-max",
+        type=float,
+        default=None,
+        help="skew: multiple of the all-expert average given to the hottest rank's "
+        "hot expert (default 15); also settable via ZBAL_SKEW_EXPERT_MAX",
+    )
+    parser.add_argument(
+        "--skew-stats",
+        action="store_true",
+        help="build the skew routing on CPU for every rank, print SKEWSTAT (rank ratio, "
+        "largest-expert ratio, per-rank hot ratios) and the PASS/FAIL verdict against the "
+        "spec bands, then exit - no device needed",
     )
     parser.add_argument(
         "--precision-rtol",
@@ -3170,6 +3259,30 @@ if __name__ == "__main__":
         "pins per-expert M on the 16-row fractal boundary for tail-bug hunting",
     )
     args = parser.parse_args()
+    # skew knobs: env is the spawn-safe carrier (workers re-import this module), and the
+    # module globals are refreshed here so --skew-stats and in-process generation see the
+    # CLI values too.
+    if args.skew_rank_ratio is not None:
+        os.environ["ZBAL_SKEW_RANK_RATIO"] = str(args.skew_rank_ratio)
+    if args.skew_expert_min is not None:
+        os.environ["ZBAL_SKEW_EXPERT_MIN"] = str(args.skew_expert_min)
+    if args.skew_expert_max is not None:
+        os.environ["ZBAL_SKEW_EXPERT_MAX"] = str(args.skew_expert_max)
+    SKEW_RANK_RATIO = float(os.environ.get("ZBAL_SKEW_RANK_RATIO") or 1.5)
+    SKEW_EXPERT_MIN = float(os.environ.get("ZBAL_SKEW_EXPERT_MIN") or 10.0)
+    SKEW_EXPERT_MAX = float(os.environ.get("ZBAL_SKEW_EXPERT_MAX") or 15.0)
+    if not 1.0 <= SKEW_RANK_RATIO < 2.0:
+        parser.error(f"--skew-rank-ratio must be in [1.0, 2.0), got {SKEW_RANK_RATIO}")
+    if not 0.0 < SKEW_EXPERT_MIN <= SKEW_EXPERT_MAX:
+        parser.error(f"need 0 < --skew-expert-min <= --skew-expert-max, got "
+                     f"{SKEW_EXPERT_MIN}/{SKEW_EXPERT_MAX}")
+    if args.skew_stats:
+        nle = args.num_experts // (args.num_processes * args.num_nodes)
+        try:
+            _skew_stat(0, args.num_tokens, args.num_topk, args.num_experts, nle)
+        except ValueError as err:
+            parser.error(f"--skew-stats: {err}")
+        sys.exit(0)
     if args.w2_offload and (args.backend != "zbal-dfc" or args.mode != "prefill" or args.w4a8 or not BALANCE_ON):
         parser.error("--w2-offload requires --backend zbal-dfc, balanced prefill, and INT8 or MX FP8")
     if args.self_check_fp4:
