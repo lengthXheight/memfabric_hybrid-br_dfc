@@ -668,7 +668,7 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     BALANCE_PHASE(2);
     bool planOverflows = false;
     BalanceCopyPlacement(ub, L, R, epr, slots, maxExperts, sliceRows, localMin, multiSlice, concentrate, capPermille,
-                         rankMaxOutputRows, planOverflows);
+                         gatePermille, rankMaxOutputRows, planOverflows);
     ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
 
     BALANCE_PHASE(3);
