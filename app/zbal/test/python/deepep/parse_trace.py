@@ -49,6 +49,9 @@ PHASES = [
     "DFC_GMM2_HALF_WAIT",
     "DFC_GMM2_RUN",
     "DFC_GMM2_WORK",
+    # W4A8 AIV weight-producer spans: one sample per L1B tile the FP4-to-E4M3 prologue produced.
+    "DFC_W4A8_L1B_W1",
+    "DFC_W4A8_L1B_W2",
 ]
 
 

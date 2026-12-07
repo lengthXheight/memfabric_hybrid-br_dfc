@@ -15,6 +15,8 @@
 
 // GEMM legs over catlass' official dav-3510 components: the W4A8 AIV weight prologue and the official int8 GMM1/GMM2.
 #include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
+// The W4A8 prologue prices each produced L1B tile, so the trace macros must be declared before this header's users.
+#include "zbal_kernel_trace.h"
 #include "gemm_configs.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
@@ -58,8 +60,9 @@ struct Legs {
     // Prefill ships the payload in CATLASS K32 x N16 fractals (Weight4BitnZ, mega-moe parity): the prologue then
     // only does the lane-wise FP4->E4M3 cast, skipping the ND per-N interleave. Decode keeps the ND ABI.
     template <class PackedLayout>
-    static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, GM_ADDR ptrB, uint32_t rows, uint32_t k,
-                                                       uint32_t n, uint32_t startCore)
+    static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, Params const &kParams, uint16_t profPhase,
+                                                       GM_ADDR ptrB, uint32_t rows, uint32_t k, uint32_t n,
+                                                       uint32_t startCore)
     {
         if (rows == 0) {
             return 0;
@@ -97,7 +100,9 @@ struct Legs {
             const auto shape = scheduler.GetActualBlockShape(coord);
             auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0, coord.n() * L1Shape::N),
                                      tla::MakeShape(k, shape.n()));
+            zbal::ZBAL_PROF_START_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
             prologue(tileB, shape, prologueParams);
+            zbal::ZBAL_PROF_STOP_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
         }
         return loops;
     }
@@ -117,7 +122,10 @@ struct Legs {
         // W13 and W2 follow the same ABI per scenario: prefill nZ fractals, decode ND.
         using W4Layout = std::conditional_t<Kernel::ScenarioPolicy::kPrefill, layout::Weight4BitnZ,
                                             layout::ColumnMajor>;
-        const uint32_t loops = PrologueMxFp4Weight<W4Layout>(kernel, base, rows, k, n, startCore);
+        // One producer span per L1B tile so the trace can price the FP4 unpack against the AIC's GMM work.
+        const uint16_t profPhase = secondGemm ? ZBAL_PROF_DFC_W4A8_L1B_W2 : ZBAL_PROF_DFC_W4A8_L1B_W1;
+        const uint32_t loops =
+            PrologueMxFp4Weight<W4Layout>(kernel, params, profPhase, base, rows, k, n, startCore);
         startCore = (startCore + loops) % AscendC::GetBlockNum();
     }
 #endif // ZBAL_ASCEND_NPU_A5

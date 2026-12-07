@@ -130,6 +130,10 @@ enum zbal_profiling_name_t : uint16_t {
     ZBAL_PROF_DFC_SHARED_GMM2,
     ZBAL_PROF_DFC_SHARED_DEQUANT,
     ZBAL_PROF_DFC_SHARED_ACCUM,
+    // W4A8 AIV weight-producer spans, one sample per produced L1B tile: the FP4-to-E4M3 prologue call that
+    // feeds GMM1 (W13) or GMM2 (W2). The AIC's matching consumption is DFC_GMM1_WORK / DFC_GMM2_WORK.
+    ZBAL_PROF_DFC_W4A8_L1B_W1,
+    ZBAL_PROF_DFC_W4A8_L1B_W2,
 
     ZBAL_PROF_BUTT,
 };
@@ -220,6 +224,7 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_SHARED_GMM1", false},   {"DFC_SHARED_SWIGLU", false},
     {"DFC_SHARED_GMM2", false},   {"DFC_SHARED_DEQUANT", false},
     {"DFC_SHARED_ACCUM", false},
+    {"DFC_W4A8_L1B_W1", false},   {"DFC_W4A8_L1B_W2", false},
 };
 
 struct RankCoreMapping {
