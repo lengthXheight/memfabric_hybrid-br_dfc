@@ -4901,7 +4901,11 @@ private:
                 W2SwigluWaitGmm1(params, c);
             } else {
                 SwigluWaitGmm1(params, c);
-                AscendC::SyncAll<true>();
+                // MX8: the per-chunk lane wait already orders this chunk's C rows for every lane. The grid
+                // barrier stays on the int8/W4A8 legs, whose shared epilogue scratch needs the stronger order.
+                if constexpr (!kMxRequant || kIsW4A8) {
+                    AscendC::SyncAll<true>();
+                }
             }
             zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_SWIGLU_WORK);
             if (dequantLen > 0) {
