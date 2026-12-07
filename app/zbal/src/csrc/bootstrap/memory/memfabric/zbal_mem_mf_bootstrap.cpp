@@ -14,10 +14,34 @@
 #include "dl_cann_api.h"
 #include "zbal_env_helper.h"
 
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
+
 namespace zbal {
 namespace bootstrap {
 
 using namespace underapi;
+
+static uint32_t GetShmControlTimeout(uint32_t defaultTimeout) noexcept
+{
+    constexpr char envName[] = "ZBAL_SHM_CONTROL_TIMEOUT_S";
+    const char *envValue = std::getenv(envName);
+    if (envValue == nullptr) {
+        return defaultTimeout;
+    }
+
+    const std::string_view value(envValue);
+    const char *valueEnd = value.data() + value.size();
+    uint32_t timeout = 0;
+    const auto [parsedEnd, parseError] = std::from_chars(value.data(), valueEnd, timeout);
+    if (parseError != std::errc{} || parsedEnd != valueEnd || timeout == 0) {
+        ZBAL_LOG_ERROR("Invalid " << envName << ", expected [1, " << SMEM_SHM_TIMEOUT_MAX << "] seconds. Using default "
+                                  << defaultTimeout << " seconds.");
+        return defaultTimeout;
+    }
+    return timeout;
+}
 
 ZResult MemFabricBoostrap::InitPreCheck() noexcept
 {
@@ -108,6 +132,7 @@ ZResult MemFabricBoostrap::CreateSHMSpace() noexcept
         ZBAL_LOG_AND_SET_LAST_ERROR("Call external api 'smem_shm_config_init' failed, result: " << result);
         return Z_INIT_BOOTSTRAP_FAILED;
     }
+    shmConfig_.controlOperationTimeout = GetShmControlTimeout(shmConfig_.controlOperationTimeout);
 
     int32_t deviceId = -1;
     result = underapi::DlCannApi::AclrtGetDevice(&deviceId);
