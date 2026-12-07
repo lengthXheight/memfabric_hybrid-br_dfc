@@ -388,16 +388,21 @@ def prepare_w1_int8(w, s_f, weight_scope=_pool_weight_scope):
     return payload, scale
 
 
-def prepare_w1_fp4_pooled(w, s_f, check_exact=False, weight_scope=_pool_weight_scope, *, w13_nz=False):
+def prepare_w1_fp4_pooled(w, s_f, check_exact=False, weight_scope=_pool_weight_scope, *, nz=False):
     """FP4 ABI: payload/scales allocated in the pool, packing stays chunked and native."""
     nle, k_dim, n_dim = w.shape
     with weight_scope():
         payload = torch.empty((nle, n_dim, k_dim // 2), dtype=torch.uint8, device=w.device)
         scales = torch.empty((nle, n_dim * _mx_scale_pad(k_dim)), dtype=torch.uint8, device=w.device)
-    return prepare_w1_fp4(w, s_f, check_exact=check_exact, payload=payload, scales=scales, w13_nz=w13_nz)
+    return prepare_w1_fp4(w, s_f, check_exact=check_exact, payload=payload, scales=scales, nz=nz)
 
 
-def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks, *, w13_nz=False):
+def _w4a8_packed_nz():
+    """Prefill W4A8 ships K32 x N16 fractals; decode keeps the ND payload."""
+    return W4A8 and MODE == "prefill"
+
+
+def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks):
     # Deterministic seed from config — same inputs across runs, no random variance.
     seed = hash((bs, hidden, ffn_dim, num_experts, num_topk, num_ranks)) & 0x7FFFFFFF
     torch.manual_seed(seed + rank)  # per-rank different seed from same config base
@@ -457,8 +462,10 @@ def generate_data(rank, bs, hidden, ffn_dim, num_experts, num_topk, num_ranks, *
     w2 = torch.randint(-16, 16, (nle, g2_dim, hidden), dtype=torch.int8, device="npu")
     s2_f = torch.rand((nle, hidden), dtype=torch.float32, device="npu") * 0.003 + 0.0015
     if W4A8:
-        w1_nz, s1 = prepare_w1_fp4_pooled(w1, s1_f, w13_nz=w13_nz)
-        w2_nz, s2 = prepare_w1_fp4_pooled(w2, s2_f)
+        nz = _w4a8_packed_nz()
+        w1_nz, s1 = prepare_w1_fp4_pooled(w1, s1_f, nz=nz)
+        w2_nz, s2 = prepare_w1_fp4_pooled(w2, s2_f, nz=nz)
+        print(f"[w4a8-layout] rank={rank} mode={MODE} nz={int(nz)}", file=sys.stdout, flush=True)
     elif W1_FP8_FMT is not None:
         # LayoutTagB=ColumnMajor wants ND [n, k]; ZBAL_FP8_ND_B=0 falls back to zN packing.
         nd_b = os.environ.get("ZBAL_FP8_ND_B", "1") not in ("", "0")
@@ -1366,15 +1373,17 @@ def _exact_generate(rank, num_ranks, bs, h, ffn, ne, tk, family="base"):
     return par, cols, eid, esc, x, w1, w2, amp
 
 
-def _exact_pack(w1, w2, nle, h, ffn, *, w13_nz=False):
-    """Pack per op convention (int8 zN / fp8 ND+e8m0) and self-check that the
-    value table survives the packer's quantization bit-exactly. The ABI tensors are
-    the only pool residents; the fp32 sources and every packing transient stay native."""
+def _exact_pack(w1, w2, nle, h, ffn):
+    """Pack per op convention (int8 zN / fp8 ND+e8m0 / FP4 nZ prefill) and self-check
+    that the value table survives the packer's quantization bit-exactly. The ABI
+    tensors are the only pool residents; the fp32 sources and every packing
+    transient stay native."""
     ones1 = torch.ones((nle, ffn), device=w1.device)
     ones2 = torch.ones((nle, h), device=w2.device)
     if W4A8:
-        w1p, s1 = prepare_w1_fp4_pooled(w1, ones1, check_exact=True, w13_nz=w13_nz)
-        w2p, s2 = prepare_w1_fp4_pooled(w2, ones2, check_exact=True)
+        nz = _w4a8_packed_nz()
+        w1p, s1 = prepare_w1_fp4_pooled(w1, ones1, check_exact=True, nz=nz)
+        w2p, s2 = prepare_w1_fp4_pooled(w2, ones2, check_exact=True, nz=nz)
         return w1p, s1, w2p, s2
     if W1_FP8_FMT is None:
         w1p, s1 = prepare_w1_int8(w1, ones1)
@@ -1572,7 +1581,7 @@ def run_exact_check(rank, num_ranks, args, buf, pool_ctx, offload=False):
     reset_peak = getattr(torch.npu, "reset_peak_memory_stats", None)
     if reset_peak is not None:
         reset_peak()
-    w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn, w13_nz=args.w13_fp4_nz)
+    w1p, s1, w2p, s2 = _exact_pack(w1, w2, nle, h, ffn)
     # The packer streams one expert at a time, so the native peak must stay a few
     # expert-sized temporaries above the source weights (an aggregated stack of any
     # kind - the old pays/deqs path - would show up here as an nle-sized jump).
@@ -2715,9 +2724,7 @@ def run_dfc_benchmark(rank, num_ranks, args, buf, pool_ctx, maxout, offload):
     logging.info(f"[rank {rank}] Config: {tag}  backend: {backend_name}")
 
     _t0 = time.time()
-    x, eid, esc, w1_nz, s1, _, w2_nz, s2, _, _ = generate_data(
-        rank, bs, h, ffn, ne, tk, num_ranks, w13_nz=args.w13_fp4_nz
-    )
+    x, eid, esc, w1_nz, s1, _, w2_nz, s2, _, _ = generate_data(rank, bs, h, ffn, ne, tk, num_ranks)
     if args.tail_expert:
         eid.fill_(ne - 1)
     if args.zero_input:
@@ -3150,7 +3157,6 @@ if __name__ == "__main__":
         "run the native fp8 path",
     )
     parser.add_argument("--w4a8", action="store_true", help="native E2M1 W1/W2 with E4M3 activations (A5 only)")
-    parser.add_argument("--w13-fp4-nz", action="store_true", help="pack W13 for the experimental nZ prefill kernel")
     parser.add_argument(
         "--swiglu-limit", type=float, default=0.0, help="W4A8 gate upper/up symmetric clamp; 0 disables"
     )
@@ -3296,8 +3302,6 @@ if __name__ == "__main__":
         sys.exit(0)
     if args.w2_offload and (args.backend != "zbal-dfc" or args.mode != "prefill" or args.w4a8 or not BALANCE_ON):
         parser.error("--w2-offload requires --backend zbal-dfc, balanced prefill, and INT8 or MX FP8")
-    if args.w13_fp4_nz and (not args.w4a8 or args.mode != "prefill" or args.check_state):
-        parser.error("--w13-fp4-nz requires W4A8 prefill and excludes --check-state")
     if args.self_check_fp4:
         self_check_fp4()
         sys.exit(0)

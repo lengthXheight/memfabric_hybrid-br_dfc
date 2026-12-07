@@ -54,24 +54,30 @@ struct Legs {
                                   OffI8TileCopy>;
 
 #if defined(ZBAL_ASCEND_NPU_A5)
-    // A5 MMAD cannot read packed FP4 weights, so the AIV unpacks each slab into E4M3 payload + e8m0 scales first.
+    // A5 MMAD cannot read packed FP4 weights, so the AIV expands each slab into E4M3 payload + e8m0 scales.
+    // Prefill ships the payload in CATLASS K32 x N16 fractals (Weight4BitnZ, mega-moe parity): the prologue then
+    // only does the lane-wise FP4->E4M3 cast, skipping the ND per-N interleave. Decode keeps the ND ABI.
+    template <class PackedLayout>
     static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, GM_ADDR ptrB, uint32_t rows, uint32_t k,
                                                        uint32_t n, uint32_t startCore)
     {
         if (rows == 0) {
             return 0;
         }
+        static_assert(!std::is_same_v<PackedLayout, layout::Weight4BitnZ> ||
+                          (L1Shape::N % 16 == 0 && L1Shape::K % 64 == 0),
+                      "Weight4BitnZ requires N%16==0 and K%64==0");
         using Config = W4A8Gemm;
         using L1 = Config::L1<L1Shape>;
         using Scale = float8_e8m0_t;
         auto scaleA = tla::MakeMxScaleLayout<Scale, layout::RowMajor, false>(L1Shape::M, 8U);
         auto scaleB = tla::MakeMxScaleLayout<Scale, layout::ColumnMajor, true>(8U, 256U);
-        using Copy = Config::Copy<decltype(scaleA), decltype(scaleB)>;
+        using Copy = Config::Copy<decltype(scaleA), decltype(scaleB), PackedLayout>;
         using Prologue = Gemm::Block::BlockPrologue<
-            Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, layout::ColumnMajor>,
+            Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, PackedLayout>,
             Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
         auto &offResource = reinterpret_cast<Arch::Resource<Config::Arch> &>(kernel.resource);
-        auto layoutB = tla::MakeLayout<Config::B, layout::ColumnMajor>(k, n);
+        auto layoutB = tla::MakeLayout<Config::B, PackedLayout>(k, n);
         typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
         Prologue prologue(prologueParams);
         AscendC::GlobalTensor<Config::B> gmB;
@@ -108,7 +114,10 @@ struct Legs {
         const uint32_t n = secondGemm ? params.problemShape.k() : params.problemShape.n();
         auto base = reinterpret_cast<__gm__ uint8_t *>(kernel.PlanWeightBase(params, slot, secondGemm ? 2 : 0));
         base += static_cast<uint64_t>(kernel.PlanSlabIdx(params, eid, slot)) * n * (k / 2);
-        const uint32_t loops = PrologueMxFp4Weight(kernel, base, rows, k, n, startCore);
+        // W13 and W2 follow the same ABI per scenario: prefill nZ fractals, decode ND.
+        using W4Layout = std::conditional_t<Kernel::ScenarioPolicy::kPrefill, layout::Weight4BitnZ,
+                                            layout::ColumnMajor>;
+        const uint32_t loops = PrologueMxFp4Weight<W4Layout>(kernel, base, rows, k, n, startCore);
         startCore = (startCore + loops) % AscendC::GetBlockNum();
     }
 #endif // ZBAL_ASCEND_NPU_A5

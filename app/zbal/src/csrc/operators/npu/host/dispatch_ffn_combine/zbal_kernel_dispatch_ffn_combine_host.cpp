@@ -296,6 +296,7 @@ int32_t ValidateMx8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2, 
 }
 
 // Packed FP4: GMM1 weights [nle, K/2, N], GMM2 [nle, K, N/4]; both e8m0 scale tensors ride in as INT8 bytes.
+// Prefill payloads must be packed in CATLASS K32 x N16 fractals (Weight4BitnZ); decode payloads stay ND.
 int32_t ValidateMx4A8(const zbal_tensor_info_t &w1, const zbal_tensor_info_t &w2, const zbal_tensor_info_t &s1,
                       const zbal_tensor_info_t &s2, const DfcDims &d)
 {

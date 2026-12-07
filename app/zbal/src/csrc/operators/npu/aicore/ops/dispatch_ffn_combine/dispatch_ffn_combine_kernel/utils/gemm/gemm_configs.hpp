@@ -48,6 +48,8 @@ struct MxOfficialGemm {
 // zbal-only on top of the 3510 gate: the A8W4 block and its prologue are A5 sources, not catlass ones.
 #if defined(ZBAL_ASCEND_NPU_A5)
 // AIV unpacks FP4 weights into a shared AIC buffer; PER_TENSOR compensates for the 64x scaling of FP4 unpacking.
+// PackedLayout is the prologue-side GM payload: prefill ships K32 x N16 Weight4BitnZ fractals, decode stays
+// ColumnMajor. The AIC-side L1B type is always fp8 nZ, so only the AIV prologue reads the packed layout.
 struct W4A8Gemm {
     using Arch = Catlass::Arch::Ascend950;
     using A = float8_e4m3_t;
@@ -58,9 +60,9 @@ struct W4A8Gemm {
     using L0 = tla::Shape<Int<TileShape::M>, Int<TileShape::N>, Int<128>>;
     using Dispatch = Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, 1, 2, 2>;
 
-    template <class ScaleA, class ScaleB>
+    template <class ScaleA, class ScaleB, class PackedLayout = layout::ColumnMajor>
     using Copy = Gemm::Tile::PackedMxA8W4TileCopyTla<
-        Arch, A, layout::RowMajor, B, layout::ColumnMajor, A, layout::nZ, float8_e8m0_t, ScaleA,
+        Arch, A, layout::RowMajor, B, PackedLayout, A, layout::nZ, float8_e8m0_t, ScaleA,
         float8_e8m0_t, ScaleB, half, layout::RowMajor, void, false, Gemm::Tile::ScaleGranularity::PER_TENSOR>;
 
     template <class TileShape, class ScaleA, class ScaleB>

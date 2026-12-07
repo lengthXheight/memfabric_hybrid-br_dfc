@@ -193,9 +193,11 @@ def weight4bit_nz_view(packed):
     return packed.reshape(experts, n, k_bytes // 16, 16).permute(0, 2, 1, 3)
 
 
-def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None, *, w13_nz=False):
+def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None, *, nz=False):
     """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts.
 
+    ``nz`` writes the CATLASS K32 x N16 fractal payload the prefill kernel reads; the
+    ABI shape and byte count stay unchanged, only the layout inside each slab moves.
     ``payload``/``scales`` may be preallocated by the caller (e.g. inside the symmetric
     pool scope), so this function's own temporary stays the chunk-sized float32 view.
     """
@@ -215,7 +217,7 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
         stop = min(start + step, nle)
         values = weights[start:stop].float() * channel_scales[start:stop].unsqueeze(1)
         packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
-        if w13_nz:
+        if nz:
             # Write directly into the final slab while keeping the ABI shape and byte count.
             payload[start:stop].view(stop - start, k // 32, n, 16).copy_(weight4bit_nz_view(packed))
         else:
