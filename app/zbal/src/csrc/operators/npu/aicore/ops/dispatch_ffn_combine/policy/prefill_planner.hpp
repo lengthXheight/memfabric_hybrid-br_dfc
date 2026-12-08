@@ -33,7 +33,9 @@ constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
 // Prefetch slot budget S = how many foreign experts this rank may hold at once. The launch carries the provable
 // forced-migration worst case (EnvHelper::DfcBalanceSlotCnt), and plan tables plus prefetch slabs size from it.
 
-// Every window offset is rounded up to 32B by BalanceWindowInts; the whole plan working set lives in UB.
+// Every window offset is rounded up to 32B by BalanceWindowInts. The two bulk tables (the R*E alloc matrix and the
+// R*(E+1) per-rank count prefixes) live in the workspace GM scratch; UB keeps one alloc block and one prefix row and
+// stages them on demand, which is what keeps EP=64 inside the decision-kernel budget.
 struct BalancePlanLayout {
     uint32_t meta;               // 8 words: [0]=magic [1]=listLen [2]=overflow, 3..7 pad (32B GM copy)
     uint32_t homeLoad;           // R
@@ -49,8 +51,8 @@ struct BalancePlanLayout {
     uint32_t expertList;         // listCap*4
     uint32_t listCumsum;         // listCap
     uint32_t g0List;             // listCap   global row-span start per emitted entry
-    uint32_t allocAll;           // R*E       the whole alloc matrix, one owner block per rank back to back
-    uint32_t prefixAll;          // R*(E+1)   every rank's exclusive prefix row, back to back
+    uint32_t allocBlk;           // E         one owner block of the GM alloc matrix (also the streamed counts row)
+    uint32_t prefixRow;          // E+1       one rank's exclusive prefix row, staged from GM
     uint32_t allocMe;            // E         alloc column me, compacted
     uint32_t acc32;              // 32        vector accumulator for the column sums
     uint32_t stagingSrc;         // listCap*R entry src counts, block-copied out at the end
@@ -59,6 +61,7 @@ struct BalancePlanLayout {
     uint32_t entryReady;         // listCap   largest source contribution per candidate
     uint32_t entryOrder;         // listCap   sorted candidate indices
     uint32_t entryUsed;          // listCap   selection-sort taken flags
+    uint32_t entryCum;           // listCap   per-entry source offset in the rank-major ready/staging passes
     uint32_t totalInts;
 };
 
@@ -87,9 +90,9 @@ CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr,
     L.expertList = L.keepRows + BalanceWindowInts(epr);
     L.listCumsum = L.expertList + BalanceWindowInts(listCap * 4);
     L.g0List = L.listCumsum + BalanceWindowInts(listCap);
-    L.allocAll = L.g0List + BalanceWindowInts(listCap);
-    L.prefixAll = L.allocAll + BalanceWindowInts(R * E);
-    L.allocMe = L.prefixAll + BalanceWindowInts(static_cast<uint32_t>(R * (E + 1)));
+    L.allocBlk = L.g0List + BalanceWindowInts(listCap);
+    L.prefixRow = L.allocBlk + BalanceWindowInts(E);
+    L.allocMe = L.prefixRow + BalanceWindowInts(E + 1);
     L.acc32 = L.allocMe + BalanceWindowInts(E);
     L.stagingSrc = L.acc32 + BalanceWindowInts(32);
     L.stagingOff = L.stagingSrc + BalanceWindowInts(listCap * R);
@@ -97,48 +100,108 @@ CATLASS_DEVICE BalancePlanLayout BalanceMakePlanLayout(uint32_t R, uint32_t epr,
     L.entryReady = L.entryScratch + BalanceWindowInts(listCap * 4);
     L.entryOrder = L.entryReady + BalanceWindowInts(listCap);
     L.entryUsed = L.entryOrder + BalanceWindowInts(listCap);
-    L.totalInts = L.entryUsed + BalanceWindowInts(listCap);
+    L.entryCum = L.entryUsed + BalanceWindowInts(listCap);
+    L.totalInts = L.entryCum + BalanceWindowInts(listCap);
     return L;
 }
 
-// Load every rank's count row in one bulk copy, then build expertCnt and each rank's exclusive prefix in UB.
-CATLASS_DEVICE void BalanceLoadCounts(AscendC::GlobalTensor<int32_t> &tokenPerExpert, AscendC::LocalTensor<int32_t> &ub,
+// GM scratch strides, in int32 words: the alloc matrix is EP blocks of E counts, the prefix table EP rows of E+1.
+CATLASS_DEVICE uint32_t BalanceAllocStride(uint32_t E)
+{
+    return BalanceWindowInts(E);
+}
+
+CATLASS_DEVICE uint32_t BalancePrefixStride(uint32_t E)
+{
+    return BalanceWindowInts(E + 1);
+}
+
+CATLASS_DEVICE void BalanceLoadAllocBlock(AscendC::GlobalTensor<int32_t> &gmAlloc, uint32_t blk, uint32_t stride,
+                                          AscendC::LocalTensor<int32_t> &ub, uint32_t off, uint32_t ints)
+{
+    AscendC::DataCopyExtParams params{1, ints * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int32_t> padParams{false, 0U, 0U, 0U};
+    AscendC::DataCopyPad(ub[off], gmAlloc[blk * stride], params, padParams);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+}
+
+CATLASS_DEVICE void BalanceStoreAllocBlock(AscendC::GlobalTensor<int32_t> &gmAlloc, uint32_t blk, uint32_t stride,
+                                           AscendC::LocalTensor<int32_t> &ub, uint32_t off, uint32_t ints)
+{
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::DataCopyParams params{1, static_cast<uint16_t>(ints * sizeof(int32_t)), 0, 0};
+    AscendC::DataCopyPad(gmAlloc[blk * stride], ub[off], params);
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+}
+
+// Flush the staged owner block if it was mutated, then stage the requested one. Placement touches exactly one
+// owner block at a time, so a single staging window serves both phases.
+CATLASS_DEVICE void BalanceSwitchAllocBlock(AscendC::GlobalTensor<int32_t> &gmAlloc, uint32_t want, uint32_t stride,
+                                            AscendC::LocalTensor<int32_t> &ub, uint32_t off, uint32_t ints,
+                                            uint32_t &cur, bool &dirty)
+{
+    if (cur == want) {
+        return;
+    }
+    if (dirty && cur != UINT32_MAX) {
+        BalanceStoreAllocBlock(gmAlloc, cur, stride, ub, off, ints);
+    }
+    BalanceLoadAllocBlock(gmAlloc, want, stride, ub, off, ints);
+    cur = want;
+    dirty = false;
+}
+
+CATLASS_DEVICE void BalanceLoadPrefixRow(AscendC::GlobalTensor<int32_t> &gmPrefix, uint32_t r, uint32_t stride,
+                                         AscendC::LocalTensor<int32_t> &ub, uint32_t off, uint32_t ints)
+{
+    AscendC::DataCopyExtParams params{1, ints * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+    AscendC::DataCopyPadExtParams<int32_t> padParams{false, 0U, 0U, 0U};
+    AscendC::DataCopyPad(ub[off], gmPrefix[r * stride], params, padParams);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+}
+
+// Load every rank's count row one at a time, accumulate expertCnt, and write each rank's exclusive prefix row to
+// the GM scratch. The alloc matrix is seeded from expertCnt afterwards, so the counts never need to stay in UB.
+CATLASS_DEVICE void BalanceLoadCounts(AscendC::GlobalTensor<int32_t> &tokenPerExpert,
+                                      AscendC::GlobalTensor<int32_t> &gmPrefix, AscendC::LocalTensor<int32_t> &ub,
                                       const BalancePlanLayout &L, uint32_t R, uint32_t epr)
 {
     const uint32_t E = R * epr;
     const uint32_t numPerCoreWs = ((E + 127) / 128) * 128;
+    const uint32_t prefixStride = BalancePrefixStride(E);
     AscendC::DataCopyExtParams copyParams{1, E * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
     AscendC::DataCopyPadExtParams<int32_t> padParams{false, 0U, 0U, 0U};
-    // E is a multiple of 128 in every shipped config, so the rank rows are adjacent: one copy covers them all.
-    // The rows land in allocAll, which SeedAlloc zeroes right after this pass consumes them.
-    if (numPerCoreWs == E) {
-        AscendC::DataCopyExtParams allParams{1, R * E * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
-        AscendC::DataCopyPad(ub[L.allocAll], tokenPerExpert[0], allParams, padParams);
+    AscendC::DataCopyParams prefixParams{1, static_cast<uint16_t>((E + 1) * sizeof(int32_t)), 0, 0};
+
+    AscendC::Duplicate(ub[L.expertCnt], 0, static_cast<int32_t>(E));
+    for (uint32_t r = 0; r < R; r++) {
+        AscendC::DataCopyPad(ub[L.allocBlk], tokenPerExpert[r * numPerCoreWs], copyParams, padParams);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-    } else {
-        for (uint32_t r = 0; r < R; r++) {
-            AscendC::DataCopyPad(ub[L.allocAll + r * E], tokenPerExpert[r * numPerCoreWs], copyParams, padParams);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
-        }
-    }
-    // Column sums with one vector add per rank.
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::Duplicate(ub[L.expertCnt], 0, static_cast<int32_t>(E));
-    for (uint32_t r = 0; r < R; ++r) {
-        AscendC::Add(ub[L.expertCnt], ub[L.expertCnt], ub[L.allocAll + r * E], static_cast<int32_t>(E));
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+        AscendC::Add(ub[L.expertCnt], ub[L.expertCnt], ub[L.allocBlk], static_cast<int32_t>(E));
         AscendC::PipeBarrier<PIPE_V>();
-    }
-    // Exclusive prefix per rank; the running sum stays in a register, so the loop is read + add + store.
-    for (uint32_t r = 0; r < R; ++r) {
+        // The next rank's copy reuses the staging block, so the vector read has to retire first.
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+
+        // Exclusive prefix in a register accumulator, then publish the row to the GM prefix table.
+        ub.SetValue(L.prefixRow, 0);
         int32_t run = 0;
-        ub.SetValue(L.prefixAll + r * (E + 1), 0);
         for (uint32_t e = 0; e < E; ++e) {
-            run += ub(L.allocAll + r * E + e);
-            ub.SetValue(L.prefixAll + r * (E + 1) + e + 1, run);
+            run += ub(L.allocBlk + e);
+            ub.SetValue(L.prefixRow + e + 1, run);
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(gmPrefix[r * prefixStride], ub[L.prefixRow], prefixParams);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
@@ -151,21 +214,25 @@ CATLASS_DEVICE void BalanceLoadCounts(AscendC::GlobalTensor<int32_t> &tokenPerEx
     }
 }
 
-// Zero the whole alloc matrix and seed each owner diagonal with expertCnt: the identity allocation later phases mutate.
-CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
-                                     uint32_t epr)
+// Seed the GM alloc matrix block by block: zero the block, put expertCnt on the owner diagonal, write it out.
+CATLASS_DEVICE void BalanceSeedAlloc(AscendC::GlobalTensor<int32_t> &gmAlloc, AscendC::LocalTensor<int32_t> &ub,
+                                     const BalancePlanLayout &L, uint32_t R, uint32_t epr)
 {
-    const uint32_t blockInts = epr * R;
-    // The matrix still holds the count rows (and any L2 pass writes): drain the scalar pipe, then clear with one vector op.
-    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-    AscendC::Duplicate(ub[L.allocAll], 0, static_cast<int32_t>(R * blockInts));
-    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    const uint32_t E = R * epr;
+    const uint32_t stride = BalanceAllocStride(E);
+    AscendC::DataCopyParams outParams{1, static_cast<uint16_t>(E * sizeof(int32_t)), 0, 0};
     for (uint32_t h = 0; h < R; h++) {
+        AscendC::Duplicate(ub[L.allocBlk], 0, static_cast<int32_t>(E));
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         for (uint32_t le = 0; le < epr; le++) {
-            ub.SetValue(L.allocAll + h * blockInts + le * R + h, ub(L.expertCnt + h * epr + le));
+            ub.SetValue(L.allocBlk + le * R + h, ub(L.expertCnt + h * epr + le));
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(gmAlloc[h * stride], ub[L.allocBlk], outParams);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
     }
 }
 
@@ -189,9 +256,10 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub, const Ba
 // batch-scaled copyRows = average/epr slice per step. A receiver already holding the expert needs no new prefetch
 // slot; a new one must stay inside the slot budget. A mover always keeps one row of an expert, so every compute
 // group stays non-empty. Rows are moved, never truncated: if the ceiling cannot be met the overflow flag is raised.
-CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
-                                         uint32_t epr, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
-                                         uint32_t gatePermille, const uint32_t *rankMaxOutputRows, bool &overflow)
+CATLASS_DEVICE void BalanceCopyPlacement(AscendC::GlobalTensor<int32_t> &gmAlloc, AscendC::LocalTensor<int32_t> &ub,
+                                         const BalancePlanLayout &L, uint32_t R, uint32_t epr, uint32_t slots,
+                                         uint32_t sliceRows, uint32_t localMin, uint32_t gatePermille,
+                                         const uint32_t *rankMaxOutputRows, bool &overflow)
 {
     // Slice width and the home floor come from the launcher (ZBAL_DFC_BALANCE_COPY_ROWS / _LOCAL_MIN); a narrower
     // slice spreads one hot expert over more receivers and quantises the residual load less coarsely. The outlier
@@ -202,7 +270,10 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
     // >= 110% of the mean. A stricter gate stops spending weight slabs once the remaining skew is small.
     const int64_t kHotGatePermille = gatePermille == 0 ? 1100 : static_cast<int64_t>(gatePermille);
     const uint32_t E = R * epr;
-    const uint32_t blockInts = epr * R;
+    const uint32_t allocStride = BalanceAllocStride(E);
+    // One owner block is staged at a time; placement only ever mutates the mover's block.
+    uint32_t stagedBlk = UINT32_MAX;
+    bool stagedDirty = false;
 
     // Running load per rank, seeded with the no-migration load; the group total also feeds the outlier gate.
     int64_t loadSum = 0;
@@ -275,7 +346,8 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
         // A failed expert is not retried even if later rounds free up receiver capacity (heuristic, keeps the
         // plan deterministic and the selection spin-free).
         ub.SetValue(L.allocMe + mover * epr + hotExpert, 1);
-        const uint32_t win = L.allocAll + mover * blockInts;
+        BalanceSwitchAllocBlock(gmAlloc, mover, allocStride, ub, L.allocBlk, E, stagedBlk, stagedDirty);
+        const uint32_t win = L.allocBlk;
         int32_t left = ub(L.expertCnt + mover * epr + hotExpert) - kLocalMin;
         bool moved = false;
         while (left > 0) {
@@ -323,6 +395,7 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
             moved = true;
         }
         if (moved) {
+            stagedDirty = true;
             migrated++;
         }
     }
@@ -352,7 +425,8 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
         if (m == R) {
             break; // every rank fits its ceiling
         }
-        const uint32_t mWin = L.allocAll + m * blockInts;
+        BalanceSwitchAllocBlock(gmAlloc, m, allocStride, ub, L.allocBlk, E, stagedBlk, stagedDirty);
+        const uint32_t mWin = L.allocBlk;
         uint32_t hotExpert = 0;
         int32_t hotRows = -1;
         for (uint32_t le = 0; le < epr; le++) {
@@ -408,6 +482,10 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
         if (fresh) {
             ub.SetValue(L.slotQuota + best, ub(L.slotQuota + best) + 1);
         }
+        stagedDirty = true;
+    }
+    if (stagedDirty && stagedBlk != UINT32_MAX) {
+        BalanceStoreAllocBlock(gmAlloc, stagedBlk, allocStride, ub, L.allocBlk, E);
     }
 
     overflow = false;
@@ -419,36 +497,71 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
 }
 
 // Column view of alloc for me: gather the me column of every owner block into allocMe, indexed by absolute expert id.
-CATLASS_DEVICE void BalanceBuildAllocMe(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
-                                        uint32_t epr, uint32_t me)
+CATLASS_DEVICE void BalanceBuildAllocMe(AscendC::GlobalTensor<int32_t> &gmAlloc, AscendC::LocalTensor<int32_t> &ub,
+                                        const BalancePlanLayout &L, uint32_t R, uint32_t epr, uint32_t me)
 {
-    const uint32_t blockInts = epr * R;
+    const uint32_t E = R * epr;
+    const uint32_t stride = BalanceAllocStride(E);
     for (uint32_t h = 0; h < R; h++) {
-        const uint32_t win = L.allocAll + h * blockInts;
+        BalanceLoadAllocBlock(gmAlloc, h, stride, ub, L.allocBlk, E);
         for (uint32_t le = 0; le < epr; le++) {
-            ub.SetValue(L.allocMe + h * epr + le, ub(win + le * R + me));
+            ub.SetValue(L.allocMe + h * epr + le, ub(L.allocBlk + le * R + me));
         }
     }
 }
 
-// The dispatch order uses each candidate's largest source contribution, computed once from [g0, g1).
-CATLASS_DEVICE int32_t BalanceEntryReadyRows(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t e,
-                                             int32_t g0, int32_t rows, uint32_t R, uint32_t E)
+// The dispatch order uses each candidate's largest source contribution, computed once from [g0, g1). Rank-major:
+// one prefix row is staged at a time, and entryCum carries each candidate's global row offset across ranks. The
+// caller zeroes entryReady and entryCum; entryCum is left holding each candidate's total source row span.
+CATLASS_DEVICE void BalanceComputeEntryReady(AscendC::GlobalTensor<int32_t> &gmPrefix,
+                                             AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
+                                             uint32_t R, uint32_t E, uint32_t candCnt)
 {
-    const int32_t g1 = g0 + rows;
-    int32_t cum = 0;
-    int32_t ready = 0;
+    const uint32_t prefixStride = BalancePrefixStride(E);
     for (uint32_t r = 0; r < R; r++) {
-        const uint32_t prefixRow = L.prefixAll + r * (E + 1);
-        const int32_t c = ub(prefixRow + e + 1) - ub(prefixRow + e);
-        const int32_t segStart = g0 > cum ? g0 : cum;
-        const int32_t segEnd = g1 < cum + c ? g1 : cum + c;
-        if (segEnd - segStart > ready) {
-            ready = segEnd - segStart;
+        BalanceLoadPrefixRow(gmPrefix, r, prefixStride, ub, L.prefixRow, E + 1);
+        for (uint32_t c = 0; c < candCnt; c++) {
+            const uint32_t e = static_cast<uint32_t>(ub(L.entryScratch + c * 4));
+            const int32_t rows = ub(L.entryScratch + c * 4 + 1);
+            const int32_t g0 = ub(L.entryScratch + c * 4 + 2);
+            const int32_t g1 = g0 + rows;
+            const int32_t cRows = ub(L.prefixRow + e + 1) - ub(L.prefixRow + e);
+            const int32_t cum = ub(L.entryCum + c);
+            const int32_t segStart = g0 > cum ? g0 : cum;
+            const int32_t segEnd = g1 < cum + cRows ? g1 : cum + cRows;
+            if (segEnd - segStart > ub(L.entryReady + c)) {
+                ub.SetValue(L.entryReady + c, segEnd - segStart);
+            }
+            ub.SetValue(L.entryCum + c, cum + cRows);
         }
-        cum += c;
     }
-    return ready;
+}
+
+// Fill stagingSrc/stagingOff entry by entry. Rank-major again: each prefix row is staged once and folded into every
+// entry, so the UB footprint is one row instead of R rows. The arithmetic matches the old entry-major walk exactly
+// (same per-entry rank order, same segment bounds), so the plan stays deterministic.
+CATLASS_DEVICE void BalanceBuildEntryStaging(AscendC::GlobalTensor<int32_t> &gmPrefix,
+                                             AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
+                                             uint32_t R, uint32_t E, uint32_t listLen)
+{
+    const uint32_t prefixStride = BalancePrefixStride(E);
+    for (uint32_t r = 0; r < R; r++) {
+        BalanceLoadPrefixRow(gmPrefix, r, prefixStride, ub, L.prefixRow, E + 1);
+        for (uint32_t idx = 0; idx < listLen; idx++) {
+            const int32_t e = ub(L.expertList + idx * 4);
+            const int32_t g0 = ub(L.g0List + idx);
+            const int32_t g1 = g0 + ub(L.expertList + idx * 4 + 2);
+            const int32_t cRows = ub(L.prefixRow + e + 1) - ub(L.prefixRow + e);
+            const int32_t cum = ub(L.entryCum + idx);
+            const int32_t segStart = g0 > cum ? g0 : cum;
+            const int32_t segEnd = g1 < cum + cRows ? g1 : cum + cRows;
+            if (segEnd > segStart) {
+                ub.SetValue(L.stagingSrc + idx * R + r, segEnd - segStart);
+                ub.SetValue(L.stagingOff + idx * R + r, ub(L.prefixRow + e) + (segStart - cum));
+            }
+            ub.SetValue(L.entryCum + idx, cum + cRows);
+        }
+    }
 }
 
 // Selection sort over [lo,hi): emit the candidate whose largest per-source row count is smallest, i.e. the group
@@ -477,13 +590,15 @@ CATLASS_DEVICE void BalanceSortEntries(AscendC::LocalTensor<int32_t> &ub, const 
 }
 
 // build local/foreign experts token/weights/scales details, return listLen
-CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
+CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::GlobalTensor<int32_t> &gmAlloc,
+                                             AscendC::GlobalTensor<int32_t> &gmPrefix,
+                                             AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L, uint32_t R,
                                              uint32_t epr, uint32_t me, uint32_t slots)
 {
     const uint32_t E = R * epr;
     const uint32_t homeBase = me * epr;
     const uint32_t listCap = epr + slots;
-    const uint32_t blockInts = epr * R;
+    const uint32_t allocStride = BalanceAllocStride(E);
     // One vector clear per table; stale UB contents from earlier stages must not leak into the emitted plan.
     AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
@@ -494,8 +609,10 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
     AscendC::Duplicate(ub[L.stagingOff], 0, static_cast<int32_t>(BalanceWindowInts(listCap * R)));
     AscendC::Duplicate(ub[L.keepRows], 0, static_cast<int32_t>(BalanceWindowInts(epr)));
     AscendC::Duplicate(ub[L.entryScratch], 0, static_cast<int32_t>(BalanceWindowInts(listCap * 4)));
+    AscendC::Duplicate(ub[L.entryReady], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
     AscendC::Duplicate(ub[L.entryOrder], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
     AscendC::Duplicate(ub[L.entryUsed], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
+    AscendC::Duplicate(ub[L.entryCum], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
@@ -519,7 +636,8 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
 
     // Park every candidate in entryScratch {eid, rows, g0, slot}: locals first (slot -1), then foreign experts in
     // scan order. keepRows stays indexed by the local expert id, so it is independent of the emission order.
-    const uint32_t myWin = L.allocAll + me * blockInts;
+    BalanceLoadAllocBlock(gmAlloc, me, allocStride, ub, L.allocBlk, E);
+    const uint32_t myWin = L.allocBlk;
     uint32_t candCnt = 0;
     for (uint32_t le = 0; le < epr; le++) {
         const int32_t kept = ub(myWin + le * R + me);
@@ -533,25 +651,31 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         ub.SetValue(L.entryScratch + candCnt * 4 + 2, g0Local);
         ub.SetValue(L.entryScratch + candCnt * 4 + 3, -1); // local weight slab marker
         ub.SetValue(L.keepRows + le, kept);
-        ub.SetValue(L.entryReady + candCnt, BalanceEntryReadyRows(ub, L, homeBase + le, g0Local, kept, R, E));
         candCnt++;
     }
+    uint32_t curOwner = UINT32_MAX;
     for (uint32_t f = 0; f < foreignCnt; f++) {
         const uint32_t e = static_cast<uint32_t>(ub(L.migMatrix + f));
         const int32_t got = ub(L.slotQuota + f);
-        const uint32_t ownerWin = L.allocAll + (e / epr) * blockInts;
+        const uint32_t owner = e / epr;
+        if (owner != curOwner) {
+            BalanceLoadAllocBlock(gmAlloc, owner, allocStride, ub, L.allocBlk, E);
+            curOwner = owner;
+        }
         const uint32_t rowOff = (e % epr) * R;
         int32_t g0 = 0;
         for (uint32_t d = 0; d < me; d++) {
-            g0 += ub(ownerWin + rowOff + d);
+            g0 += ub(L.allocBlk + rowOff + d);
         }
         ub.SetValue(L.entryScratch + candCnt * 4 + 0, static_cast<int32_t>(e));
         ub.SetValue(L.entryScratch + candCnt * 4 + 1, got);
         ub.SetValue(L.entryScratch + candCnt * 4 + 2, g0);
         ub.SetValue(L.entryScratch + candCnt * 4 + 3, static_cast<int32_t>(f)); // slot id: foreign scan order
-        ub.SetValue(L.entryReady + candCnt, BalanceEntryReadyRows(ub, L, e, g0, got, R, E));
         candCnt++;
     }
+
+    // Readiness is rank-major now: one GM prefix row at a time feeds every candidate's largest-source key.
+    BalanceComputeEntryReady(gmPrefix, ub, L, R, E, candCnt);
 
     // Emit locals first and foreign experts last, so a receiver runs its own experts' GMM1/GMM2 first and the
     // migrated expert's last. Inside each run the order is ready-ascending: light groups start while a big group
@@ -586,27 +710,14 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         listLen++;
     }
 
-    // Per entry, walk the ranks and fill its staging from the cross-rank cumsum ∩ [g0,g1); staging pre-zeroed.
-    // Entry-major keeps e/g0/g1 in registers; the rank-major cumulative count only needs a local run variable.
-    for (uint32_t idx = 0; idx < listLen; idx++) {
-        const int32_t e = ub(L.expertList + idx * 4);
-        const int32_t g0 = ub(L.g0List + idx);
-        const int32_t g1 = g0 + ub(L.expertList + idx * 4 + 2);
-        int32_t cum = 0;
-        for (uint32_t r = 0; r < R; r++) {
-            const uint32_t prefixRow = L.prefixAll + r * (E + 1);
-            // The row keeps the exclusive prefix only; this rank's count is the prefix step at e.
-            const int32_t c = ub(prefixRow + e + 1) - ub(prefixRow + e);
-            const int32_t segStart = g0 > cum ? g0 : cum;
-            const int32_t segEnd = g1 < cum + c ? g1 : cum + c;
-            if (segEnd > segStart) {
-                ub.SetValue(L.stagingSrc + idx * R + r, segEnd - segStart);
-                // Absolute source-side row of this segment; the pull and the combine write-back both key off it.
-                ub.SetValue(L.stagingOff + idx * R + r, ub(prefixRow + e) + (segStart - cum));
-            }
-            cum += c;
-        }
-    }
+    // Per entry, fold every source rank's prefix step into its staging segment; entryCum is reset because the ready
+    // pass above consumed it.
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+    AscendC::Duplicate(ub[L.entryCum], 0, static_cast<int32_t>(BalanceWindowInts(listCap)));
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    BalanceBuildEntryStaging(gmPrefix, ub, L, R, E, listLen);
     return listLen;
 }
 
@@ -646,8 +757,9 @@ CATLASS_DEVICE void BalanceWritePlanTables(GM_ADDR planExpertList, GM_ADDR planL
 CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &tokenPerExpert,
                                               AscendC::LocalTensor<int32_t> &ub, GM_ADDR planExpertList,
                                               GM_ADDR planListCumsum, GM_ADDR planEntrySrcCnt, GM_ADDR planEntrySrcOff,
-                                              GM_ADDR planKeepRows, GM_ADDR planMeta, uint32_t R, uint32_t epr,
-                                              uint32_t me, uint32_t slots, uint32_t sliceRows, uint32_t localMin,
+                                              GM_ADDR planKeepRows, GM_ADDR planMeta, GM_ADDR planGmSrcPrefix,
+                                              GM_ADDR planGmAlloc, uint32_t R, uint32_t epr, uint32_t me,
+                                              uint32_t slots, uint32_t sliceRows, uint32_t localMin,
                                               uint32_t gatePermille, uint32_t balance,
                                               const uint32_t *rankMaxOutputRows, uint64_t *phaseCycles)
 {
@@ -657,6 +769,10 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
         // No plan written: no fallback once balance != 0; host UB gate rejects these launches, defensive only.
         return;
     }
+    AscendC::GlobalTensor<int32_t> gmPrefix;
+    gmPrefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(planGmSrcPrefix));
+    AscendC::GlobalTensor<int32_t> gmAlloc;
+    gmAlloc.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(planGmAlloc));
 #define BALANCE_PHASE(i)                                \
     do {                                                \
         if (phaseCycles != nullptr) {                   \
@@ -666,12 +782,12 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
 
     // prepare original expert token details
     BALANCE_PHASE(0);
-    BalanceLoadCounts(tokenPerExpert, ub, L, R, epr);
+    BalanceLoadCounts(tokenPerExpert, gmPrefix, ub, L, R, epr);
 
     // Seed the identity alloc (zero + diagonal = expertCnt); the placement below slices the hottest experts of
     // the hottest ranks and hands the slices to receivers that stay below the average.
     BALANCE_PHASE(1);
-    BalanceSeedAlloc(ub, L, R, epr);
+    BalanceSeedAlloc(gmAlloc, ub, L, R, epr);
 
     // Phase 1: iterative hottest-first migration, each (mover, expert) pair shed once in sliceRows-row slices to
     // receivers that stay within the mean; a rank below the hotness gate never sheds.
@@ -679,14 +795,15 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
     // moved, never dropped, and the overflow flag reports a ceiling that could not be met.
     BALANCE_PHASE(2);
     bool planOverflows = false;
-    BalanceCopyPlacement(ub, L, R, epr, slots, sliceRows, localMin, gatePermille, rankMaxOutputRows, planOverflows);
+    BalanceCopyPlacement(gmAlloc, ub, L, R, epr, slots, sliceRows, localMin, gatePermille, rankMaxOutputRows,
+                         planOverflows);
     ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
 
     BALANCE_PHASE(3);
-    BalanceBuildAllocMe(ub, L, R, epr, me);
+    BalanceBuildAllocMe(gmAlloc, ub, L, R, epr, me);
 
     BALANCE_PHASE(4);
-    const uint32_t listLen = BalanceBuildMyTables(ub, L, R, epr, me, slots);
+    const uint32_t listLen = BalanceBuildMyTables(gmAlloc, gmPrefix, ub, L, R, epr, me, slots);
 
     BALANCE_PHASE(5);
     BalanceWritePlanTables(planExpertList, planListCumsum, planEntrySrcCnt, planEntrySrcOff, planKeepRows, planMeta, R,

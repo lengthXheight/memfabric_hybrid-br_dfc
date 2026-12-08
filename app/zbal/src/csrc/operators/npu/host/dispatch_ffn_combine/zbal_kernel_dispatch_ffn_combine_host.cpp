@@ -192,14 +192,15 @@ static inline uint64_t BalanceResidentPlanInts(uint64_t r, uint64_t epr)
     offset += BalanceWindowInts(epr) * 2;         // remaining, keepRows
     offset += BalanceWindowInts(listCap * 4);     // expertList
     offset += BalanceWindowInts(listCap) * 2;     // listCumsum, g0List
-    offset += BalanceWindowInts(r * e);           // allocAll, R owner blocks (counts land here first)
-    offset += BalanceWindowInts(r * (e + 1));     // prefixAll, R prefix rows
+    offset += BalanceWindowInts(e);               // allocBlk, one owner block staged from the GM alloc matrix
+    offset += BalanceWindowInts(e + 1);           // prefixRow, one rank's prefix row staged from GM
     offset += BalanceWindowInts(e);               // allocMe
     offset += BalanceWindowInts(32);              // acc32
     offset += BalanceWindowInts(listCap * r) * 2; // stagingSrc, stagingOff
     offset += BalanceWindowInts(listCap * 4);     // entryScratch
     offset += BalanceWindowInts(listCap);         // entryReady
     offset += BalanceWindowInts(listCap) * 2;     // entryOrder, entryUsed
+    offset += BalanceWindowInts(listCap);         // entryCum, rank-major source offset
     return offset;
 }
 

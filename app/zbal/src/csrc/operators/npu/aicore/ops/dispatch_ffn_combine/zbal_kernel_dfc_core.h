@@ -3964,17 +3964,21 @@ private:
         const uint32_t slots = params.balanceSlots;
         const auto layout = BalanceMakePlanLayout(ranks, epr, slots);
         auto ub = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        AscendC::GlobalTensor<int32_t> gmPrefix;
+        gmPrefix.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanGmSrcPrefix));
+        AscendC::GlobalTensor<int32_t> gmAlloc;
+        gmAlloc.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrPlanGmAlloc));
         // Reuse the Dispatch placement and group ordering with the already all-gathered counts.
-        BalanceLoadCounts(tokenPerExpert, ub, layout, ranks, epr);
-        BalanceSeedAlloc(ub, layout, ranks, epr);
+        BalanceLoadCounts(tokenPerExpert, gmPrefix, ub, layout, ranks, epr);
+        BalanceSeedAlloc(gmAlloc, ub, layout, ranks, epr);
         bool overflow = false;
-        BalanceCopyPlacement(ub, layout, ranks, epr, slots, params.balanceCopyRows,
+        BalanceCopyPlacement(gmAlloc, ub, layout, ranks, epr, slots, params.balanceCopyRows,
                              params.balanceLocalMin,
                              params.balanceGatePermille, rankMaxOutputRows_, overflow);
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
-            BalanceBuildAllocMe(ub, layout, ranks, epr, src);
-            const uint32_t groups = BalanceBuildMyTables(ub, layout, ranks, epr, src, slots);
+            BalanceBuildAllocMe(gmAlloc, ub, layout, ranks, epr, src);
+            const uint32_t groups = BalanceBuildMyTables(gmAlloc, gmPrefix, ub, layout, ranks, epr, src, slots);
             group_counts[src] = groups;
             max_groups = max(max_groups, groups);
             uint32_t row_base = 0;
@@ -4607,11 +4611,11 @@ private:
                 BalanceDecideAndWritePlan(
                     tokenPerExpert, planUb, workspaceInfo.ptrPlanExpertList, workspaceInfo.ptrPlanListCumsum,
                     workspaceInfo.ptrPlanEntrySrcCnt, workspaceInfo.ptrPlanEntrySrcOff, workspaceInfo.ptrPlanKeepRows,
-                    workspaceInfo.ptrPlanMeta, static_cast<uint32_t>(params.EP),
-                    static_cast<uint32_t>(params.expertPerRank), params.rank,
-                    static_cast<uint32_t>(params.balanceSlots),
-                    params.balanceCopyRows, params.balanceLocalMin, params.balanceGatePermille, params.balance,
-                    rankMaxOutputRows_, params.profBuf != nullptr ? planPhase : nullptr);
+                    workspaceInfo.ptrPlanMeta, workspaceInfo.ptrPlanGmSrcPrefix, workspaceInfo.ptrPlanGmAlloc,
+                    static_cast<uint32_t>(params.EP), static_cast<uint32_t>(params.expertPerRank), params.rank,
+                    static_cast<uint32_t>(params.balanceSlots), params.balanceCopyRows, params.balanceLocalMin,
+                    params.balanceGatePermille, params.balance, rankMaxOutputRows_,
+                    params.profBuf != nullptr ? planPhase : nullptr);
                 // Plan shape on the LINE_NO value channel (JSON args): tag 1 then listLen and how many entries are
                 // foreign (slot >= 0), i.e. how many experts the planner actually migrated in, not the slot budget.
                 if (params.profBuf != nullptr) {
@@ -5386,7 +5390,7 @@ private:
         GM_ADDR ptrGmm1SwigluReady;
         GM_ADDR ptrW2Arrive;
 
-        // GM planner scratch: reserved for the workspace layout; the planner itself now runs entirely in UB.
+        // GM planner scratch: alloc matrix + per-rank count prefixes; the UB planner stages one block/row at a time.
         GM_ADDR ptrPlanGmSrcPrefix;
         GM_ADDR ptrPlanGmAlloc;
         GM_ADDR ptrPlanGmAllocMe;
@@ -5615,7 +5619,7 @@ private:
                 workspaceOffset += DfcAlign512(sz);
             }
 
-            // GM planner scratch: reserved (padded to 32B) even though the UB-resident planner no longer touches it.
+            // GM planner scratch (padded to 32B): alloc matrix + per-rank count prefixes staged from here.
             {
                 const int64_t epr = params.expertPerRank;
                 const int64_t ep = static_cast<int64_t>(params.EP);
