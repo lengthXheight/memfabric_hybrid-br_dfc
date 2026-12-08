@@ -171,6 +171,29 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::LocalTensor<int32_t> &ub,
     }
 }
 
+// Find a receiver without spending a new weight slot when it already holds the expert.
+CATLASS_DEVICE uint32_t BalanceFindReceiver(AscendC::LocalTensor<int32_t> &ub, const BalancePlanLayout &L,
+                                           uint32_t R, uint32_t epr, uint32_t slots, uint32_t mover,
+                                           uint32_t expert, int64_t maxOut)
+{
+    const uint32_t win = L.allocAll + mover * epr * R;
+    uint32_t best = R;
+    for (uint32_t d = 0; d < R; d++) {
+        if (d == mover || static_cast<int64_t>(ub(L.loadAcc + d)) >= maxOut) {
+            continue;
+        }
+        const bool holds = ub(win + expert * R + d) > 0;
+        if (!holds && ub(L.usedSlots + d) >= static_cast<int32_t>(slots)) {
+            continue;
+        }
+        if (best == R || ub(L.loadAcc + d) < ub(L.loadAcc + best) ||
+            (ub(L.loadAcc + d) == ub(L.loadAcc + best) && holds && ub(win + expert * R + best) == 0)) {
+            best = d;
+        }
+    }
+    return best;
+}
+
 // Two-mover migration: the hottest and the second hottest rank shed rows, each from exactly one expert, in
 // batch-scaled slices.
 //   * a mover is left alone (identity plan) unless it carries at least 110% of the group average;
@@ -340,29 +363,27 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::LocalTensor<int32_t> &ub, cons
             break;
         }
         const int64_t need = static_cast<int64_t>(ub(L.loadAcc + m)) - maxOut;
-        // Least loaded receiver that has room; ties go to one already holding this expert (no new slot), then to
-        // the lower index.
-        uint32_t best = R;
-        for (uint32_t d = 0; d < R; d++) {
-            if (d == m || maxOut - static_cast<int64_t>(ub(L.loadAcc + d)) <= 0) {
-                continue;
-            }
-            const bool holds = ub(mWin + hotExpert * R + d) > 0;
-            if (!holds && ub(L.usedSlots + d) >= static_cast<int32_t>(slots)) {
-                continue;  // out of prefetch slots for a new foreign expert
-            }
-            if (best != R) {
-                const bool better = ub(L.loadAcc + d) < ub(L.loadAcc + best) ||
-                                    (ub(L.loadAcc + d) == ub(L.loadAcc + best) && holds &&
-                                     ub(mWin + hotExpert * R + best) == 0);
-                if (!better) {
+        uint32_t best = BalanceFindReceiver(ub, L, R, epr, slots, m, hotExpert, maxOut);
+        if (best == R) {
+            // A full slot budget may block the hottest expert while an already migrated expert can still shed rows.
+            // Search only on that blocked path; the usual hottest-expert placement keeps its original cost and order.
+            int32_t movableRows = 1;
+            for (uint32_t le = 0; le < epr; le++) {
+                const int32_t rows = ub(mWin + le * R + m);
+                if (rows <= movableRows) {
                     continue;
                 }
+                const uint32_t receiver = BalanceFindReceiver(ub, L, R, epr, slots, m, le, maxOut);
+                if (receiver != R) {
+                    hotExpert = le;
+                    movableRows = rows;
+                    best = receiver;
+                }
             }
-            best = d;
+            hotRows = movableRows;
         }
         if (best == R) {
-            break;  // nothing left to move: the ceiling scan below flags the launch
+            break;  // no expert has a receiver with room and a usable slot
         }
         // One batch-scaled slice per step, capped by what the mover still needs to shed, the receiver's room and
         // the rows the expert keeps at home.
@@ -478,24 +499,6 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
     AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
-    // Foreign experts: scan the column view first and park {eid, rows} in the now-idle migMatrix/slotQuota
-    // scratch. They are emitted after every local entry, so a receiver runs its own experts' GMM1/GMM2 first and
-    // the migrated expert's GMM1/GMM2 last.
-    uint32_t foreignCnt = 0;
-    for (uint32_t e = 0; e < E; e++) {
-        const int32_t got = ub(L.allocMe + e);
-        const bool isForeign = got > 0 && (e / epr) != me;
-        if (!isForeign) {
-            continue;
-        }
-        if (foreignCnt >= slots) {
-            break;  // unreachable while the slot budget sums to slots; bound guard
-        }
-        ub.SetValue(L.migMatrix + foreignCnt, static_cast<int32_t>(e));
-        ub.SetValue(L.slotQuota + foreignCnt, got);
-        foreignCnt++;
-    }
-
     // Park every candidate in entryScratch {eid, rows, g0, slot}: locals first (slot -1), then foreign experts in
     // scan order. keepRows stays indexed by the local expert id, so it is independent of the emission order.
     const uint32_t myWin = L.allocAll + me * blockInts;
@@ -515,9 +518,16 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         BalanceFillEntrySrc(ub, L, candCnt, homeBase + le, g0Local, kept, R, E);
         candCnt++;
     }
-    for (uint32_t f = 0; f < foreignCnt; f++) {
-        const uint32_t e = static_cast<uint32_t>(ub(L.migMatrix + f));
-        const int32_t got = ub(L.slotQuota + f);
+    // Emit foreign candidates directly: their count can exceed the R*R migration scratch capacity.
+    uint32_t foreignCnt = 0;
+    for (uint32_t e = 0; e < E; e++) {
+        const int32_t got = ub(L.allocMe + e);
+        if (got <= 0 || (e / epr) == me) {
+            continue;
+        }
+        if (foreignCnt >= slots) {
+            break;  // unreachable while the slot budget sums to slots; bound guard
+        }
         const uint32_t ownerWin = L.allocAll + (e / epr) * blockInts;
         const uint32_t rowOff = (e % epr) * R;
         int32_t g0 = 0;
@@ -527,9 +537,10 @@ CATLASS_DEVICE uint32_t BalanceBuildMyTables(AscendC::LocalTensor<int32_t> &ub, 
         ub.SetValue(L.entryScratch + candCnt * 4 + 0, static_cast<int32_t>(e));
         ub.SetValue(L.entryScratch + candCnt * 4 + 1, got);
         ub.SetValue(L.entryScratch + candCnt * 4 + 2, g0);
-        ub.SetValue(L.entryScratch + candCnt * 4 + 3, static_cast<int32_t>(f));  // slot id: foreign scan order
+        ub.SetValue(L.entryScratch + candCnt * 4 + 3, static_cast<int32_t>(foreignCnt));
         BalanceFillEntrySrc(ub, L, candCnt, e, g0, got, R, E);
         candCnt++;
+        foreignCnt++;
     }
 
     // Emit locals first and foreign experts last, so a receiver runs its own experts' GMM1/GMM2 first and the
