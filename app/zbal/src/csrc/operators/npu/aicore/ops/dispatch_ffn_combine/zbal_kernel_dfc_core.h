@@ -2184,7 +2184,11 @@ private:
                     // One whole-tensor DCCI replaces the per-line walk: same lines, same clean+invalidate order.
                     AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::ENTIRE_DATA_CACHE,
                                                       AscendC::DcciDst::CACHELINE_OUT>(cntGm);
-                    AscendC::DataCopy(tmpBuffer, cntGm, totalExperts);
+                    // A small expert table may contain less than one 32B block. DataCopy would truncate its tail.
+                    AscendC::DataCopyPad(
+                        tmpBuffer, cntGm,
+                        AscendC::DataCopyExtParams{1, totalExperts * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
+                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                     rowSum = 0;
@@ -2986,7 +2990,10 @@ private:
             cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cntAddr));
             for (uint32_t off = 0; off < totalExperts; off += kZeroChunk) {
                 const uint32_t remain = totalExperts - off;
-                AscendC::DataCopy(cntGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+                const uint32_t count = remain > kZeroChunk ? kZeroChunk : remain;
+                AscendC::DataCopyPad(
+                    cntGm[off], zeroUb,
+                    AscendC::DataCopyExtParams{1, count * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0});
             }
 
             // init set doneGM to zero
