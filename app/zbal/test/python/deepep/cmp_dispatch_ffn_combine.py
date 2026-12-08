@@ -1122,10 +1122,9 @@ def precision_counts_check(rank, got, eid, ne, num_ranks):
 # Perf routing modes: `random` is iid uniform routing (the default workload) and `skew` is the
 # synthetic hot-expert worst case (hottest EP rank = --skew-rank-ratio x the average rank total,
 # one expert per rank block at --skew-expert-min..max x the all-expert average). Seeds are fixed
-# per pattern+rank so every arm of a comparison sees identical routing. Retired ids (1 uniform,
-# 3 singlehot, 4 zipf, 5 dispersed, 6 normal, 7 onesink) stay vacant so seeds never alias them;
-# 2 and 8 keep random/skew stable across that retirement.
-_BAL_PAT_ID = {"random": 2, "skew": 8}
+# per pattern+rank so every arm of a comparison sees identical routing. The exact-only onesink
+# regression keeps its original seed and leaves rank 0 idle to stress forced migration.
+_BAL_PAT_ID = {"random": 2, "skew": 8, "onesink": 7}
 
 
 def _skew_weights(ne, nle, rank_ratio, hot_lo, hot_hi):
@@ -1184,6 +1183,8 @@ def _balance_routing(pattern, rank, bs, topk, ne, nle, out_device="npu"):
     if pattern == "random":
         # iid uniform expert ids: the default workload.
         flat = torch.randint(0, ne, (n,), generator=g, device="cpu")
+    elif pattern == "onesink":
+        flat = torch.randint(nle, ne, (n,), generator=g, device="cpu")
     else:  # skew: hot-expert worst case, verified on-machine by --skew-stats / SKEWSTAT.
         w = _skew_weights(ne, nle, SKEW_RANK_RATIO, SKEW_EXPERT_MIN, SKEW_EXPERT_MAX)
         flat = torch.multinomial(w, n, replacement=True, generator=g)
@@ -3211,11 +3212,12 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--perf-routing",
-        choices=["random", "skew"],
+        choices=["random", "skew", "onesink"],
         default=None,
         help="override the perf-mode routing table: random = iid uniform experts; skew = "
         "hot-expert worst case (hottest rank = --skew-rank-ratio x the average rank total, "
-        "one hot expert per rank block at --skew-expert-min..max x the all-expert average)",
+        "one hot expert per rank block at --skew-expert-min..max x the all-expert average). "
+        "onesink leaves rank 0 idle and requires --check-exact.",
     )
     parser.add_argument(
         "--skew-rank-ratio",
@@ -3306,6 +3308,8 @@ if __name__ == "__main__":
         parser.error("--tail-expert excludes the other routing overrides")
     if args.check_exact and args.check_precision:
         parser.error("--check-exact and --check-precision are separate modes; pick one")
+    if args.perf_routing == "onesink" and not args.check_exact:
+        parser.error("onesink routing requires --check-exact")
     if args.exact_family != "base" and not args.check_exact:
         parser.error("--exact-family applies to --check-exact only")
     if args.shared_expert and args.exact_family == "sat":

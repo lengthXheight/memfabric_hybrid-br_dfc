@@ -40,6 +40,9 @@
 #include "zbal_kernel_dfc_comm.h"
 #include "zbal_kernel_trace.h"
 #include "zbal_kernel_udma_data_op.h"
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+#include "dispatch_ffn_combine_kernel/utils/common/combine_flag_bank.hpp"
+#endif
 #include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/layout3d.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/swiglu_chunks.hpp"
@@ -113,12 +116,7 @@ static_assert(DFC_LANE_BASE_DISPATCH <= DFC_LANE_ID_COUNT && DFC_LANE_BASE_COMBI
               "mode-4 lane base exceeds the id table");
 #endif
 
-// GMM2 -> Combine release, two channels over the same boundary:
-//   - per-AIC progress slots (below) for balanced MX prefill and the w2-offload path, where the AIC must be able to
-//     run groups ahead of Combine: the consumer requires every slot, so no cross-core barrier and no flag credit is
-//     involved (SyncAll<true> is isAIVOnly and orders no AIC store).
-//   - the hardware reverse flag for the lockstep paths (decode, int8, w4a8): its wait sleeps on the flag instead of
-//     polling GM, which is the cheaper wait when the lead stays short.
+// GMM2 GM progress uses one slot per AIC for MX prefill, W2 offload and the 3510 mode-4 tail.
 constexpr uint64_t DFC_GMM2_PROGRESS_OFFSET = Align512(DFC_SWIGLU_DONE_BYTES);
 constexpr int64_t DFC_GMM2_PROGRESS_WORDS =
     static_cast<int64_t>(zbal::dfc::DFC_GMM2_PROGRESS_STRIDE / sizeof(uint32_t));
@@ -353,6 +351,11 @@ public:
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WAIT);
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         GMM2(params);
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+        if (!UseGmm2ProgressSlots(params)) {
+            combineFlags_.DrainAcks();
+        }
+#endif
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
@@ -393,14 +396,6 @@ private:
         workspaceInfo = WorkspaceInfo(params);
 #if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
         // 3510 replaces both group boundaries with mode-4 lanes / GM tails, so the reverse-ack banks are 2201-only.
-        if (!UseGmm2ProgressSlots(params)) {
-            for (uint32_t stripe = 0; stripe < DFC_COMBINE_BANK_PAIRS; ++stripe) {
-                uint16_t data_id = 0;
-                uint16_t ack_id = 0;
-                DfcBankPair(DFC_COMBINE_BANK_IDS, stripe, data_id, ack_id);
-                combineFlags_[stripe] = ReverseFlag(data_id, ack_id);
-            }
-        }
         if (UseDispatchFlagBank(params)) {
             for (uint32_t stripe = 0; stripe < DispatchBankPairs(params); ++stripe) {
                 uint16_t data_id = 0;
@@ -1098,11 +1093,11 @@ private:
         return W2WorkLaneIdx(params) < params.combineLanes;
     }
 
-    // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
-    // so the slot channel has every core publish its own progress; the flag channel counts the sets per core.
-    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group)
+    // GM progress uses the plan index even for empty groups. The flag bank advances only on actual notifications.
+    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group, bool notify = true)
     {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        (void)notify; // Mode-4 lanes and the GM tail advance by plan group, including empty groups.
         if (UseGmm2ProgressSlots(params) || group >= params.laneCountCombine * DFC_LANE_DEPTH) {
             PublishGmm2Retired(group + 1);
         } else {
@@ -1114,9 +1109,9 @@ private:
 #else
         if (UseGmm2ProgressSlots(params)) {
             PublishGmm2Retired(group + 1);
-        } else {
+        } else if (notify) {
             AscendC::PipeBarrier<PIPE_FIX>();
-            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(combineFlags_[group % DFC_COMBINE_BANK_PAIRS]);
+            combineFlags_.Set();
         }
 #endif
     }
@@ -1242,10 +1237,13 @@ private:
         }
     }
 
-    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, the flag
-    // consumes one round per core set, and syncLoopIdx keeps the cursor monotone across calls.
-    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
+    // Callers visit each group in order. The cursor also skips rounds consumed in the W4A8 prologue.
+    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx,
+                                            bool notify = true)
     {
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        (void)notify;
+#endif
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
         }
@@ -1270,10 +1268,8 @@ private:
                 ++syncLoopIdx;
             }
 #else
-            while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
-                const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
-                Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(combineFlags_[stripe]);
-                ++syncLoopIdx;
+            if (notify) {
+                combineFlags_.Wait();
             }
 #endif
         }
@@ -1483,7 +1479,7 @@ private:
         ReleaseSwiglu(params, nChunks - 1);
     }
 
-    // Official GEMM2: SwiGLU fp8 rows in gmPermutedToken + e8m0 scales; one GMM2->Combine round per group.
+    // Official GEMM2 reads SwiGLU fp8 rows in gmPermutedToken with e8m0 scales.
     CATLASS_DEVICE
     void Gmm2OfficialMx(Params const &params)
     {
@@ -1558,12 +1554,7 @@ private:
         int64_t gmGroupOffsetC = 0;
         int64_t preCurrentmSum = 0;
         for (uint32_t groupIdx = 0; groupIdx < groups2; ++groupIdx) {
-            uint32_t currentM = PlanGroupM(params, groupIdx);
-            if (preCurrentmSum >= params.maxOutputSize) {
-                currentM = 0;
-            } else if (preCurrentmSum + currentM > params.maxOutputSize) {
-                currentM = params.maxOutputSize - preCurrentmSum;
-            }
+            const uint32_t currentM = ClippedPlanGroupRows(params, groupIdx, preCurrentmSum);
 
             // Rows SwiGLU must have retired first: this group's A rows, raised by the C2-over-C widening, then capped
             // at the plan's rows because a C2 write past them lands outside the live C data.
@@ -1643,7 +1634,7 @@ private:
                                       static_cast<uint64_t>(preCurrentmSum), eid2, static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(params, groupIdx, currentM != 0);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -2341,12 +2332,7 @@ private:
         AscendC::PipeBarrier<PIPE_ALL>();
 
         for (uint32_t groupIdx = 0; groupIdx < groupsG2; ++groupIdx) {
-            uint32_t currentM = PlanGroupM(params, groupIdx);
-            if (preCurrentmSum >= params.maxOutputSize) {
-                currentM = 0;
-            } else if (preCurrentmSum + currentM > params.maxOutputSize) {
-                currentM = params.maxOutputSize - preCurrentmSum;
-            }
+            const uint32_t currentM = ClippedPlanGroupRows(params, groupIdx, preCurrentmSum);
             // Per-group GMM2 span covers the whole expert; int8 keeps BlockMmad2, fp8 swaps in the MX variant.
             AscendC::GlobalTensor<typename BlockMmad2::ElementB> gmB2;
             AscendC::GlobalTensor<ElementScale> gmS2;
@@ -2453,7 +2439,7 @@ private:
             }
 
             blockMmad.SynchronizeBlock();
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(params, groupIdx, currentM != 0);
             preCurrentmSum += currentM;
             gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
             gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
@@ -2608,7 +2594,11 @@ private:
                     // One whole-tensor DCCI replaces the per-line walk: same lines, same clean+invalidate order.
                     AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::ENTIRE_DATA_CACHE,
                                                       AscendC::DcciDst::CACHELINE_OUT>(cntGm);
-                    AscendC::DataCopy(tmpBuffer, cntGm, totalExperts);
+                    // A small expert table may contain less than one 32B block. DataCopy would truncate its tail.
+                    AscendC::DataCopyPad(
+                        tmpBuffer, cntGm,
+                        AscendC::DataCopyExtParams{1, totalExperts * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0},
+                        AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                     rowSum = 0;
@@ -3600,7 +3590,10 @@ private:
             cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(cntAddr));
             for (uint32_t off = 0; off < totalExperts; off += kZeroChunk) {
                 const uint32_t remain = totalExperts - off;
-                AscendC::DataCopy(cntGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+                const uint32_t count = remain > kZeroChunk ? kZeroChunk : remain;
+                AscendC::DataCopyPad(
+                    cntGm[off], zeroUb,
+                    AscendC::DataCopyExtParams{1, count * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0});
             }
 
             // init set doneGM to zero
@@ -5228,21 +5221,15 @@ private:
 #endif
         for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
             uint32_t relay_begin = relay_end;
-            uint32_t currentExpertM = PlanGroupM(params, groupIdx);
-            if (preSrcExpertSum >= params.maxOutputSize) {
-                currentExpertM = 0;
-            } else if (preSrcExpertSum + currentExpertM > params.maxOutputSize) {
-                currentExpertM = params.maxOutputSize - preSrcExpertSum;
-            }
-            // Wait this group's GMM2 round before touching C2. The AIC emits one round per group unconditionally, so
-            // waiting here (once per group, even when this block owns no tile) keeps the flag pair exactly 1:1.
+            const uint32_t currentExpertM = ClippedPlanGroupRows(params, groupIdx, preSrcExpertSum);
+            // Each lane waits for C2 before reading its tiles. On 2201 only groups with rows use the flag bank.
             zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WAIT);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
             if (relayEnabled_ && coreIdx == 0) {
                 relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
             }
 #endif
-            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
+            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx, currentExpertM != 0);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
             if (relayEnabled_ && coreIdx != 0) {
                 relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
@@ -5708,8 +5695,9 @@ private:
     uint64_t frontPeerWaitCycles_{0};
     uint64_t frontBarrierCycles_{0};
 
-    // Each stripe has its own reverse-ack counter. The slot channel caches the all-AIC progress floor.
-    ReverseFlag combineFlags_[DFC_COMBINE_BANK_PAIRS];
+#if !defined(CATLASS_ARCH) || CATLASS_ARCH != 3510
+    DfcCombineFlagBank combineFlags_;
+#endif
     uint32_t gmm2SlotFloor_{0};
     ReverseFlag dispatchFlags_[DFC_DISPATCH_BANK_PAIRS_OFF];
     // The only other reverse-ack pair: the shared-expert quant release runs ahead of its AIC consumer.

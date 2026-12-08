@@ -249,12 +249,7 @@ struct Legs {
         int64_t preCurrentmSum = 0;
         uint32_t startCoreIdx = 0;
         for (uint32_t groupIdx = 0; groupIdx < groups2; ++groupIdx) {
-            uint32_t currentM = kernel.PlanGroupM(params, groupIdx);
-            if (preCurrentmSum >= params.maxOutputSize) {
-                currentM = 0;
-            } else if (preCurrentmSum + currentM > params.maxOutputSize) {
-                currentM = params.maxOutputSize - preCurrentmSum;
-            }
+            const uint32_t currentM = kernel.ClippedPlanGroupRows(params, groupIdx, preCurrentmSum);
             // Rows SwiGLU must have retired first: this group's A rows, raised by the C2-over-C widening, then capped
             // at the plan's rows because a C2 write past them lands outside the live C data.
             int64_t needRow = static_cast<int64_t>(preCurrentmSum) + currentM;
@@ -279,7 +274,7 @@ struct Legs {
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC2) + gmGroupOffsetC,
                          singleMTile, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
                          L1Shape::M, L1Shape::N, params.expertPerRank);
-            kernel.ReleaseGmm2Group(params, groupIdx);
+            kernel.ReleaseGmm2Group(params, groupIdx, currentM != 0);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

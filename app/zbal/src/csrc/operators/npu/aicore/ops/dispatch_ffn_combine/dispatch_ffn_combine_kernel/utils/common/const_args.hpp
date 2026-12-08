@@ -24,16 +24,10 @@ constexpr static int32_t UB_ALIGN = 32;
 //                      stripe after DFC_DISPATCH_RELAY_LOOKAHEAD groups. MX chunk pulls and W4A8 keep their waits.
 //   GMM1 -> SwiGLU   : AIC retired C1 for one epilogue half; AIV waits before activating that half. Two per launch.
 //   SwiGLU -> GMM2   : AIV retired the activated rows of one half; AIC waits before GMM2 reads them. Two per launch.
-//   GMM2 -> Combine  : AIC retired one group's C2; AIV waits before combining those rows. Per group, on one of two
-//                      channels: MX prefill (including Combine Relay) and W2 offload publish per-AIC workspace
-//                      progress slots. Other paths wait on the bank stripes below.
+//   GMM2 -> Combine  : MX prefill (including Combine Relay) and W2 offload publish per-AIC GM progress.
+//                      Other 3510 paths use mode-4 lanes with a GM tail. On 2201 the flag bank skips empty
+//                      routed groups and returns five credits per ACK, with one extra round for a shared expert.
 //
-// The two per-half boundaries fire a fixed two times per launch, so they take a plain id and never need an ack. The
-// GMM2 -> Combine and shared-expert quant boundaries use the reverse ack on 2201: the consumer acks on the *_RV id
-// every DFC_FLAG_REVERSE_DEPTH rounds and the producer's hardware counter restarts (the CANN GMM MAX_REVERSE_DEPTH
-// pattern), so one pair covers any round count. Their sets must stay 1:1 with the waits or the grid hangs.
-// 3510 replaces the group boundaries with mode-4 lanes (DFC_MODE4_LANE_IDS below) and keeps the ids below only for
-// the 2201 build.
 constexpr uint16_t DFC_DISPATCH_START_FLAG_ID = 11;  // AIV published the launch stamp -> AIC GMM1 may start
 constexpr uint16_t DFC_GMM1_SWIGLU_FLAG_ID = 12;    // AIC GMM1 half retired -> AIV SwiGLU
 constexpr uint16_t DFC_SWIGLU_GMM2_FLAG_ID = 13;    // AIV SwiGLU half retired -> AIC GMM2
@@ -51,9 +45,12 @@ constexpr uint16_t DFC_FLAG_REVERSE_DEPTH = 15;
 
 // ===== DFC flag bank =====
 // Both group boundaries walk a stripe table of (dataId, ackId) pairs built from the drained/idle ids. Producer and
-// consumer call the same accessor with the same stripe (the group index), so the mapping cannot drift between them.
+// consumer use the plan group index for Dispatch and the dense notification index for Combine.
 // combine (GMM2 -> Combine): 9 pairs over {13..15, 17..31}; 16 stays with the shared SwiGLU -> GMM2 boundary.
 constexpr uint32_t DFC_COMBINE_BANK_PAIRS = 9;
+constexpr uint32_t DFC_COMBINE_CREDITS = DFC_FLAG_REVERSE_DEPTH - 1;
+constexpr uint32_t DFC_COMBINE_ACK_INTERVAL = 5;
+static_assert(DFC_COMBINE_ACK_INTERVAL > 0 && DFC_COMBINE_ACK_INTERVAL <= DFC_COMBINE_CREDITS);
 constexpr uint16_t DFC_COMBINE_BANK_IDS[DFC_COMBINE_BANK_PAIRS][2] = {
     {14, 15}, {17, 13}, {18, 19}, {20, 21}, {22, 23},
     {24, 25}, {26, 27}, {28, 29}, {30, 31},
@@ -83,7 +80,7 @@ constexpr uint32_t DFC_MODE4_LANE_COUNT = sizeof(DFC_MODE4_LANE_IDS) / sizeof(DF
 // DispatchReady check already holds and no lane spins at a group boundary. L only shapes latency, never correctness.
 constexpr uint32_t DFC_DISPATCH_RELAY_LOOKAHEAD = 4;
 
-// stripe -> (dataId, ackId): the only place a stripe index turns into hardware ids.
+// Look up the data and reverse flag IDs for a Dispatch stripe.
 template <uint32_t PAIRS>
 __aicore__ inline void DfcBankPair(const uint16_t (&table)[PAIRS][2], uint32_t stripe, uint16_t &dataId,
                                    uint16_t &ackId)
