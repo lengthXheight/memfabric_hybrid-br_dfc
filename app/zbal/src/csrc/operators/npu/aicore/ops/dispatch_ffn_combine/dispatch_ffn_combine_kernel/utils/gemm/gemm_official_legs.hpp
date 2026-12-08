@@ -18,6 +18,10 @@
 // The W4A8 prologue prices each produced L1B tile, so the trace macros must be declared before this header's users.
 #include "zbal_kernel_trace.h"
 #include "gemm_configs.hpp"
+#if defined(ZBAL_ASCEND_NPU_A5)
+// A5-only: the two-stage prologue carries the 3510 micro-API FP4 cast, so the A3 build must not see it.
+#include "w4a8_l1b_prologue.hpp"
+#endif
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
 #include "tla/layout.hpp"
@@ -58,11 +62,12 @@ struct Legs {
 #if defined(ZBAL_ASCEND_NPU_A5)
     // A5 MMAD cannot read packed FP4 weights, so the AIV expands each slab into E4M3 payload + e8m0 scales.
     // Prefill ships the payload in CATLASS K32 x N16 fractals (Weight4BitnZ, mega-moe parity): the prologue then
-    // only does the lane-wise FP4->E4M3 cast, skipping the ND per-N interleave. Decode keeps the ND ABI.
+    // only does the lane-wise FP4->E4M3 cast, skipping the ND per-N interleave, and runs two L1B stages so that
+    // cast overlaps the AIC MMAD of the previous chunk. Decode keeps the ND ABI and catlass' one-stage prologue.
     template <class PackedLayout>
     static CATLASS_DEVICE uint32_t PrologueMxFp4Weight(Kernel &kernel, Params const &kParams, uint16_t profPhase,
-                                                       GM_ADDR ptrB, uint32_t rows, uint32_t k, uint32_t n,
-                                                       uint32_t startCore)
+                                                       uint32_t &stageCursor, GM_ADDR ptrB, uint32_t rows,
+                                                       uint32_t k, uint32_t n, uint32_t startCore)
     {
         if (rows == 0) {
             return 0;
@@ -76,13 +81,8 @@ struct Legs {
         auto scaleA = tla::MakeMxScaleLayout<Scale, layout::RowMajor, false>(L1Shape::M, 8U);
         auto scaleB = tla::MakeMxScaleLayout<Scale, layout::ColumnMajor, true>(8U, 256U);
         using Copy = Config::Copy<decltype(scaleA), decltype(scaleB), PackedLayout>;
-        using Prologue = Gemm::Block::BlockPrologue<
-            Gemm::MxA8W4Prologue<Config::Arch, 1>, Gemm::GemmType<Config::B, PackedLayout>,
-            Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
         auto &offResource = reinterpret_cast<Arch::Resource<Config::Arch> &>(kernel.resource);
         auto layoutB = tla::MakeLayout<Config::B, PackedLayout>(k, n);
-        typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
-        Prologue prologue(prologueParams);
         AscendC::GlobalTensor<Config::B> gmB;
         gmB.SetGlobalBuffer(reinterpret_cast<__gm__ Config::B *>(ptrB));
         // Foreign slots were just written through MTE3; do not read stale L2 lines.
@@ -94,15 +94,44 @@ struct Legs {
         const uint32_t blocks = AscendC::GetBlockNum();
         const uint32_t loops = scheduler.GetCoreLoops();
         const uint32_t first = ((block < startCore) ? block + blocks : block) - startCore;
-        // Repeated M tiles consume repeated B tiles too; both subblocks produce each tile.
-        for (uint32_t i = first; i < loops; i += blocks) {
-            const auto coord = scheduler.GetBlockCoord(i);
-            const auto shape = scheduler.GetActualBlockShape(coord);
-            auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0, coord.n() * L1Shape::N),
-                                     tla::MakeShape(k, shape.n()));
-            zbal::ZBAL_PROF_START_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
-            prologue(tileB, shape, prologueParams);
-            zbal::ZBAL_PROF_STOP_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
+        if constexpr (std::is_same_v<PackedLayout, layout::Weight4BitnZ>) {
+            static_assert(Kernel::kW4L1BStages == 2, "the nZ payload is produced with two L1B stages");
+            using Prologue = Gemm::Block::W4A8NzTwoStagePrologue<
+                Config::Arch, Kernel::kW4L1BStages, Gemm::GemmType<Config::B, PackedLayout>,
+                Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
+            typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
+            Prologue prologue(prologueParams);
+            // The AIC's buffer index keeps rolling across tiles, so each tile starts where the previous one ended.
+            const uint32_t chunksPerTile = Prologue::ChunksPerTile(k);
+            uint32_t stage = stageCursor;
+            // Repeated M tiles consume repeated B tiles too; both subblocks produce each tile.
+            for (uint32_t i = first; i < loops; i += blocks) {
+                const auto coord = scheduler.GetBlockCoord(i);
+                const auto shape = scheduler.GetActualBlockShape(coord);
+                auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0, coord.n() * L1Shape::N),
+                                          tla::MakeShape(k, shape.n()));
+                zbal::ZBAL_PROF_START_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
+                prologue(tileB, shape, prologueParams, stage);
+                zbal::ZBAL_PROF_STOP_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
+                stage = (stage + chunksPerTile) % Kernel::kW4L1BStages;
+            }
+            stageCursor = stage;
+        } else {
+            using Prologue = Gemm::Block::BlockPrologue<
+                Gemm::MxA8W4Prologue<Config::Arch, Kernel::kW4L1BStages>, Gemm::GemmType<Config::B, PackedLayout>,
+                Gemm::GemmType<Config::A, layout::nZ>, L1, Copy>;
+            static_assert(Kernel::kW4L1BStages == 1, "the ND payload keeps the vendor single-stage UB layout");
+            typename Prologue::Params prologueParams{L1{}, layoutB, false, offResource};
+            Prologue prologue(prologueParams);
+            for (uint32_t i = first; i < loops; i += blocks) {
+                const auto coord = scheduler.GetBlockCoord(i);
+                const auto shape = scheduler.GetActualBlockShape(coord);
+                auto tileB = tla::GetTile(tensorB, tla::MakeCoord(0, coord.n() * L1Shape::N),
+                                          tla::MakeShape(k, shape.n()));
+                zbal::ZBAL_PROF_START_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
+                prologue(tileB, shape, prologueParams);
+                zbal::ZBAL_PROF_STOP_LANE(kParams.profBuf, kParams.profTracePerCore, kernel.ProfLane(), profPhase);
+            }
         }
         return loops;
     }
@@ -124,8 +153,11 @@ struct Legs {
                                             layout::ColumnMajor>;
         // One producer span per L1B tile so the trace can price the FP4 unpack against the AIC's GMM work.
         const uint16_t profPhase = secondGemm ? ZBAL_PROF_DFC_W4A8_L1B_W2 : ZBAL_PROF_DFC_W4A8_L1B_W1;
+        // The AIC block's L1B buffer index rolls across a whole GMM, so the producer continues the same index
+        // across groups; W13 and W2 own one cursor each because each GMM owns its own block.
+        uint32_t &stageCursor = kernel.w4a8L1bStage_[secondGemm ? 1 : 0];
         const uint32_t loops =
-            PrologueMxFp4Weight<W4Layout>(kernel, params, profPhase, base, rows, k, n, startCore);
+            PrologueMxFp4Weight<W4Layout>(kernel, params, profPhase, stageCursor, base, rows, k, n, startCore);
         startCore = (startCore + loops) % AscendC::GetBlockNum();
     }
 #endif // ZBAL_ASCEND_NPU_A5

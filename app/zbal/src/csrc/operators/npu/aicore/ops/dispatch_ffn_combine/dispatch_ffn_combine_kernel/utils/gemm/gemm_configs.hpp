@@ -58,15 +58,18 @@ struct W4A8Gemm {
     using L1 = tla::Shape<Int<TileShape::M>, Int<TileShape::N>, Int<TileShape::K>>;
     template <class TileShape>
     using L0 = tla::Shape<Int<TileShape::M>, Int<TileShape::N>, Int<128>>;
-    using Dispatch = Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, 1, 2, 2>;
+    // Prefill keeps two L1B stages so the AIV FP4->E4M3 producer overlaps the AIC MMAD of the previous tile;
+    // decode keeps one, matching the vendor prologue's single-stage UB layout (ND payload).
+    template <uint32_t L1BStages>
+    using Dispatch = Gemm::MmadA8W4Mx<Arch, true, false, 16, 1, 2, L1BStages, 2, 2>;
 
     template <class ScaleA, class ScaleB, class PackedLayout = layout::ColumnMajor>
     using Copy = Gemm::Tile::PackedMxA8W4TileCopyTla<
         Arch, A, layout::RowMajor, B, PackedLayout, A, layout::nZ, float8_e8m0_t, ScaleA,
         float8_e8m0_t, ScaleB, half, layout::RowMajor, void, false, Gemm::Tile::ScaleGranularity::PER_TENSOR>;
 
-    template <class TileShape, class ScaleA, class ScaleB>
-    using Block = Gemm::Block::BlockMmadA8W4Mx<Dispatch, L1<TileShape>, L0<TileShape>, A, A, half, void,
+    template <class TileShape, class ScaleA, class ScaleB, uint32_t L1BStages = 1>
+    using Block = Gemm::Block::BlockMmadA8W4Mx<Dispatch<L1BStages>, L1<TileShape>, L0<TileShape>, A, A, half, void,
                                                Copy<ScaleA, ScaleB>>;
 };
 #endif // ZBAL_ASCEND_NPU_A5

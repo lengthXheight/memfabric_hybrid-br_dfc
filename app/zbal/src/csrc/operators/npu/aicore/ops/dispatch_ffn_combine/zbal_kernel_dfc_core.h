@@ -200,6 +200,10 @@ public:
     using LayoutD2 = typename BlockEpilogue2::LayoutD;
     // Scenario traits (policy/scenario_policy.hpp): compile-time stage, count protocol and weight source.
     using ScenarioPolicy = ScenarioPolicy_;
+    // W4A8 L1B stages: prefill runs two so the AIV FP4->E4M3 producer overlaps the AIC MMAD of the previous
+    // chunk; decode (ND payload, vendor one-stage UB layout) keeps one. Both the AIC block and the AIV prologue
+    // take the count from here, and the stage cursor below assumes it is two for every W4A8 payload producer.
+    static constexpr uint32_t kW4L1BStages = (kIsW4A8 && ScenarioPolicy::kPrefill) ? 2U : 1U;
 
     /// Parameters structure
     struct Params {
@@ -1344,6 +1348,28 @@ private:
     }
 
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    // AIC: hand the AIV weight producer one L1B credit per stage (both AIV subblocks: id and id+16) before the
+    // first tile. The credits roll across the whole GEMM, so this runs once per GMM, not per group.
+    CATLASS_DEVICE void SetW4A8L1bCredits() const
+    {
+        if constexpr (kIsW4A8) {
+            for (uint32_t stage = 0; stage < kW4L1BStages; ++stage) {
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(8 + stage));
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(static_cast<uint16_t>(24 + stage));
+            }
+        }
+    }
+
+    // AIV: retire the per-stage credits this GEMM never consumed, so the next GMM starts on a clean counter.
+    CATLASS_DEVICE void DrainW4A8L1bCredits() const
+    {
+        if constexpr (kIsW4A8) {
+            for (uint32_t stage = 0; stage < kW4L1BStages; ++stage) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(static_cast<uint16_t>(8 + stage));
+            }
+        }
+    }
+
     // Official MX fp8 GEMM1: BlockMmadTla handles load/Mmad/fixpipe; only the group loop and handshakes stay ours.
     CATLASS_DEVICE
     void Gmm1OfficialMx(Params const &params, uint32_t coreIdx, uint32_t coreNum, uint32_t &syncGroupIdx)
@@ -1371,7 +1397,7 @@ private:
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
-        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB>;
+        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB, kW4L1BStages>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
         // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
@@ -1381,10 +1407,7 @@ private:
         static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE, "DFC L0B tile exceeds L0B");
         Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
         OffBlock offBlock(offResource);
-        if constexpr (kIsW4A8) {
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(8);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(24);
-        }
+        SetW4A8L1bCredits();
         const uint32_t b1PrefetchDepth = B1PrefetchDepth(params);
         if constexpr (!kIsW4A8 && DFC_B_PREFETCH_GROUP_CNT > 0) {
             static_assert(OffBlock::L1_USED_SIZE + 512 <= DFC_B_PREFETCH_L1_OFFSET,
@@ -1573,7 +1596,7 @@ private:
         using ScaleLA = decltype(layoutScaleA);
         using ScaleLB = decltype(layoutScaleB);
         using OffMxBlock = typename MxOfficialGemm<OffArch, OffElem, OffC, ScaleLA, ScaleLB>::Block;
-        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB>;
+        using OffW4Block = W4A8Gemm::Block<L1TileShape, ScaleLA, ScaleLB, kW4L1BStages>;
         using OffBlock = std::conditional_t<kIsW4A8, OffW4Block, OffMxBlock>;
 
         // Prove tiles fit OffArch's buffers (950: L0C 256K); AtlasA2's 128K L0C would false-fail the 256x256 fp32 tile.
@@ -1583,10 +1606,7 @@ private:
         static_assert(OffBlock::L0B_TILE_SIZE * OffBlock::L0B_STAGES <= OffArch::L0B_SIZE, "DFC L0B tile exceeds L0B");
         Arch::Resource<OffArch> &offResource = reinterpret_cast<Arch::Resource<OffArch> &>(resource);
         OffBlock offBlock(offResource);
-        if constexpr (kIsW4A8) {
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(8);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE1>(24);
-        }
+        SetW4A8L1bCredits();
 
         // Per-expert w2 payload slab [k2,n2] + scale rows [n2,pairsB].
         int64_t perExpertScaleB = static_cast<int64_t>(nTotal) * pairsB;
@@ -4789,8 +4809,8 @@ private:
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
 
         if constexpr (kIsW4A8) {
-            // Retire GMM1's last returned credit before GMM2 initializes the same id.
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
+            // Retire GMM1's unconsumed per-stage credits before GMM2 initializes the same ids.
+            DrainW4A8L1bCredits();
         }
 #endif
 
@@ -4953,7 +4973,7 @@ private:
                 rowBase += PlanGroupM(params, group);
                 CombineWaitGmm2Group(params, group, gmm2SyncIdx);
             }
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(8);
+            DrainW4A8L1bCredits();
         }
 #endif
 
@@ -5903,6 +5923,9 @@ private:
     uint64_t remoteS1Gva_[DFC_MAX_EP];
     uint64_t remoteS2Gva_[DFC_MAX_EP];
     uint32_t metaSlotSize_{0}; // Per-rank metadata slot size (bytes)
+    // W4A8 prefill L1B stage cursors, one per GEMM (W13, W2). The AIC block's buffer index rolls across a whole
+    // GMM, so the AIV producer continues it across groups instead of restarting at stage 0 for each group.
+    uint32_t w4a8L1bStage_[2] = {0, 0};
 };
 
 } // namespace Catlass::Gemm::Kernel

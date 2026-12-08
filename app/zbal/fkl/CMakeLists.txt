@@ -58,7 +58,8 @@ set_source_files_properties(${fp8_tus} ${int8_tus} ${w4a8_tus} PROPERTIES
 # The host dependency scan misses these W4 headers behind the __NPU_ARCH__ guard.
 set(w4_gemm_dir "${dfc_dir}/dispatch_ffn_combine_kernel/utils/gemm")
 set_property(SOURCE ${w4a8_tus} APPEND PROPERTY OBJECT_DEPENDS
-    "${w4_gemm_dir}/gemm_configs.hpp" "${w4_gemm_dir}/gemm_official_legs.hpp")
+    "${w4_gemm_dir}/gemm_configs.hpp" "${w4_gemm_dir}/gemm_official_legs.hpp"
+    "${w4_gemm_dir}/w4a8_l1b_prologue.hpp")
 
 add_library(zbal_dfc_kernel SHARED ${fp8_tus} ${int8_tus} ${w4a8_tus})
 
