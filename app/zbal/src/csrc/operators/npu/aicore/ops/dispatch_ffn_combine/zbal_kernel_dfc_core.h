@@ -3277,7 +3277,12 @@ private:
                                           uint64_t scaleBytes, uint32_t srcRank)
     {
         constexpr uint32_t kReadChunkBytes = 2U * 1024U * 1024U;
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_UDMA_TOKEN_POST);
         zbal::udma::Acquire(dispatchUdmaInfo_, srcRank, coreIdx);
+        // The in-flight window opens with the first WQE and closes at the drain, so the pack that runs between the
+        // two calls is charged to this span's wall time while DRAIN only prices what the transfer still owes.
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                   ZBAL_PROF_DFC_UDMA_TOKEN_INFLIGHT);
         uint32_t pending = 0;
         zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx, tokenDst,
                                                           tokenSrc, tokenBytes, kReadChunkBytes, pending);
@@ -3285,6 +3290,7 @@ private:
                                                           scaleSrc, scaleBytes, kReadChunkBytes, pending);
         udmaTokenPending_ = true;
         udmaTokenSrcRank_ = srcRank;
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_UDMA_TOKEN_POST);
     }
 
     // Drain the posted token+scale WQEs and release the lane. No-op when nothing is pending.
@@ -3293,8 +3299,12 @@ private:
         if (!udmaTokenPending_) {
             return;
         }
+        zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_UDMA_TOKEN_DRAIN);
         zbal::udma::Drain(params.shmemId, dispatchUdmaInfo_, udmaTokenSrcRank_, coreIdx);
         zbal::udma::Release(dispatchUdmaInfo_, udmaTokenSrcRank_, coreIdx);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_UDMA_TOKEN_DRAIN);
+        zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
+                                  ZBAL_PROF_DFC_UDMA_TOKEN_INFLIGHT);
         udmaTokenPending_ = false;
     }
 #endif

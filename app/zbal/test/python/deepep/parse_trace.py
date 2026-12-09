@@ -52,6 +52,11 @@ PHASES = [
     # W4A8 AIV weight-producer spans: one sample per L1B tile the FP4-to-E4M3 prologue produced.
     "DFC_W4A8_L1B_W1",
     "DFC_W4A8_L1B_W2",
+    # AIV UDMA token+scale pull: submission, the drain wait left after the pack overlap, and the post->drain
+    # window itself (its wall time minus DRAIN is the transfer hidden behind the FP4 pack).
+    "DFC_UDMA_TOKEN_POST",
+    "DFC_UDMA_TOKEN_DRAIN",
+    "DFC_UDMA_TOKEN_INFLIGHT",
 ]
 
 

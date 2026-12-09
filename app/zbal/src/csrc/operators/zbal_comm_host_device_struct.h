@@ -134,6 +134,11 @@ enum zbal_profiling_name_t : uint16_t {
     // feeds GMM1 (W13) or GMM2 (W2). The AIC's matching consumption is DFC_GMM1_WORK / DFC_GMM2_WORK.
     ZBAL_PROF_DFC_W4A8_L1B_W1,
     ZBAL_PROF_DFC_W4A8_L1B_W2,
+    // AIV UDMA token+scale pull, one sample per plan group and lane: the WQE submission cost, the drain wait that
+    // is the un-overlapped tail of the transfer, and the whole post->drain window the FP4 pack fills.
+    ZBAL_PROF_DFC_UDMA_TOKEN_POST,
+    ZBAL_PROF_DFC_UDMA_TOKEN_DRAIN,
+    ZBAL_PROF_DFC_UDMA_TOKEN_INFLIGHT,
 
     ZBAL_PROF_BUTT,
 };
@@ -225,6 +230,8 @@ const std::vector<std::pair<std::string, bool>> g_profName = {
     {"DFC_SHARED_GMM2", false},   {"DFC_SHARED_DEQUANT", false},
     {"DFC_SHARED_ACCUM", false},
     {"DFC_W4A8_L1B_W1", false},   {"DFC_W4A8_L1B_W2", false},
+    {"DFC_UDMA_TOKEN_POST", false}, {"DFC_UDMA_TOKEN_DRAIN", false},
+    {"DFC_UDMA_TOKEN_INFLIGHT", false},
 };
 
 struct RankCoreMapping {
