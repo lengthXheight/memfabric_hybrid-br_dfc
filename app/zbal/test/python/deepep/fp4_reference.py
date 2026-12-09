@@ -165,17 +165,34 @@ def quantize_fp4_t(values, axis, need_deq=True):
     return payload, scales, deq.reshape(*rows.shape).movedim(-1, axis)
 
 
+def _fp4_on_host():
+    """Pack on the host when ZBAL_FP4_DEVICE=cpu.
+
+    950PR aborts inside the torch elementwise chain used by the FP4 encoder
+    (rtsFuncGetByEntry driver error:internal error surfaces at a broadcast divide after a
+    dozen or so ops, independent of which op it lands on). The bytes are identical on the
+    host; only the speed differs, and packing sits outside the timed region.
+    """
+    return os.environ.get("ZBAL_FP4_DEVICE", "").strip().lower() == "cpu"
+
+
 def fp4_roundtrip(mat, axis):
     """Return the independently decoded FP4 weights for the reference (outside timing).
 
-    One expert per pass keeps the value tensor rank 2: the 950PR device aborts on a rank-4
-    broadcast divide (rtsFuncGetByEntry driver error), which is what a chunked leading dim
-    would hand quantize_fp4_t. Same arithmetic, only the batch shape changes.
+    One expert per pass keeps the value tensor rank 2: a chunked leading dim would hand
+    quantize_fp4_t a rank-4 broadcast divide, which 950PR also aborts on. Same arithmetic,
+    only the batch shape changes.
     """
     out = torch.empty(mat.shape, dtype=torch.float32, device=mat.device)
+    host = _fp4_on_host()
     for i in range(mat.shape[0]):
         # mat[i] is one expert, so the K axis moved from `axis` to `axis - 1` once the leading dim is gone.
-        _, _, deq = quantize_fp4_t(mat[i].detach().float(), axis - 1)
+        expert = mat[i].detach().float()
+        if host:
+            expert = expert.cpu()
+        _, _, deq = quantize_fp4_t(expert, axis - 1)
+        if host:
+            deq = deq.to(mat.device)
         out[i] = deq
     return out
 
@@ -190,7 +207,7 @@ def weight4bit_nz_view(packed):
 
 
 def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None, *, nz=False):
-    """Pack [nle, K, N] weights to FP4 on their own device, one expert per pass.
+    """Pack [nle, K, N] weights to FP4 one expert per pass, device-side unless ZBAL_FP4_DEVICE=cpu.
 
     ``nz`` writes the CATLASS K32 x N16 fractal payload the prefill kernel reads; the
     ABI shape and byte count stay unchanged, only the layout inside each slab moves.
@@ -205,6 +222,7 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
     nle, k, n = weights.shape
     if k == 0 or k % 64:
         raise ValueError(f"DFC MXFP4 needs positive logical K divisible by 64, got {k}")
+    host = _fp4_on_host()
     kb_pad = ((k // 32) + 7) // 8 * 8
     if payload is None:
         payload = torch.empty((nle, n, k // 2), dtype=torch.uint8, device=weights.device)
@@ -214,9 +232,17 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
         raise ValueError(f"prepare_w1_fp4: out buffer shape mismatch, got payload={tuple(payload.shape)} "
                          f"scales={tuple(scales.shape)}, expected ({nle}, {n}, {k // 2})/({nle}, {n * kb_pad})")
     for i in range(nle):
-        values = weights[i].float() * channel_scales[i].unsqueeze(0)
+        w_i = weights[i].float()
+        s_i = channel_scales[i]
+        if host:
+            w_i = w_i.cpu()
+            s_i = s_i.cpu()
         # One expert is [K, N]: K is axis 0 here (it is axis 1 on the [nle, K, N] bank).
+        values = w_i * s_i.unsqueeze(0)
         packed, scale, deq = quantize_fp4_t(values, 0, need_deq=check_exact)
+        if host:
+            packed = packed.to(weights.device)
+            scale = scale.to(weights.device)
         if nz:
             # Write directly into the final slab while keeping the ABI shape and byte count.
             dst_nz = payload[i].view(k // 32, n, 16)
