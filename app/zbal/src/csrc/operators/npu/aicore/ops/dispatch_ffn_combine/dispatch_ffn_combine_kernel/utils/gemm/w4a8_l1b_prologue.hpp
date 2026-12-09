@@ -330,20 +330,6 @@ public:
         AscendC::DataCopy(dstTensor.data()[dstOffset], srcTensor.data()[srcOffset], dataCopyParams);
     }
 
-    static constexpr uint64_t K_ALIGN_SIZE = 64;
-    static constexpr int32_t C0_SIZE_B8 = 32;
-    static constexpr uint64_t INT4_DTYPE_PARAM = 1;
-
-    static constexpr uint32_t E2M1_SHIFT_RIGHT_SIZE = 0x2;
-    static constexpr uint32_t E2M1_AND_MASK = 0x9C;
-    static constexpr uint32_t SHIFT_LEFT_SIZE = 0x4;
-
-    static constexpr int32_t SYNC_MODE = 4;
-    constexpr static uint16_t AIV_SYNC_AIC_FLAG = 6;
-    constexpr static uint16_t AIC_SYNC_AIV_FLAG = 8;
-    // Single cast-output buffer: one event id covers it, separate from the per-input ids (different event types).
-    static constexpr uint32_t OUT_EVENT_ID = 0;
-
     AscendC::LocalTensor<ElementIn> ubCastInTensor[L1B_STAGES];
     AscendC::LocalTensor<ElementOut> ubCastOutTensor;
     AscendC::LocalTensor<ElementOut> l1BTensorList[L1B_STAGES];
