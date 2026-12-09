@@ -3305,14 +3305,14 @@ private:
 #endif
         // MTE fallback: copy the dense payload and the scale rows straight to their destinations.
         AscendC::GlobalTensor<int8_t> tokenDstT;
-        tokenDstT.SetGlobalBuffer(tokenDst);
+        tokenDstT.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(tokenDst));
         AscendC::GlobalTensor<int8_t> tokenSrcT;
-        tokenSrcT.SetGlobalBuffer(tokenSrc);
+        tokenSrcT.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(tokenSrc));
         CopyGMToGM(tokenDstT, tokenSrcT, static_cast<int32_t>(tokenBytes), params.ubMoveNum);
         AscendC::GlobalTensor<int8_t> scaleDstT;
-        scaleDstT.SetGlobalBuffer(scaleDst);
+        scaleDstT.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(scaleDst));
         AscendC::GlobalTensor<int8_t> scaleSrcT;
-        scaleSrcT.SetGlobalBuffer(scaleSrc);
+        scaleSrcT.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(scaleSrc));
         CopyGMToGM(scaleDstT, scaleSrcT, static_cast<int32_t>(scaleBytes), params.ubMoveNum);
     }
 
@@ -3636,29 +3636,31 @@ private:
             }
             zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_WORK);
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
-            if (params.dispatchUdma && kIsW4A8) {
-                if (udmaTokenPending_) {
-                    // FP4 weight pack runs while the token UDMA is in flight; drain after, then release the group.
-                    OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
-                    FinishTokenRowsUdma(params);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                    AddDispatchReady(listIdx);
-                } else {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                    if (!weightReadyEarly) {
+            if constexpr (kIsW4A8) {
+                if (params.dispatchUdma) {
+                    if (udmaTokenPending_) {
+                        // FP4 weight pack runs while the token UDMA is in flight; drain after, then release the group.
+                        OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                        FinishTokenRowsUdma(params);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                         AddDispatchReady(listIdx);
+                    } else {
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                        if (!weightReadyEarly) {
+                            AddDispatchReady(listIdx);
+                        }
+                        if (usedWeightUdma) {
+                            WaitDispatchReady(params, listIdx);
+                        }
+                        OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
                     }
-                    if (usedWeightUdma) {
-                        WaitDispatchReady(params, listIdx);
-                    }
-                    OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                    udmaAsyncArmed_ = false;
+                    RelayDispatchNotify(params, listIdx);
+                    DumpDispatchTokenCount(params, listIdx, rowBase);
+                    continue;
                 }
-                udmaAsyncArmed_ = false;
-                RelayDispatchNotify(params, listIdx);
-                DumpDispatchTokenCount(params, listIdx, rowBase);
-                continue;
             }
 #endif
             // Settle this lane's MTE3 pulls, then bump the group counter; no grid barrier, so fast lanes move on.
