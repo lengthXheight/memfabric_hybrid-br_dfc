@@ -669,6 +669,21 @@ int32_t ZBALOpDispatchFFNCombine(
         return -1;
     }
 
+    // ZBAL_DFC_BLOCK_NUM overrides the launch block count (AIC blocks); AIV cores are 2 per block. Capped at the
+    // physical AIC count: the kernel's cross-core barriers assume every launched core is resident.
+    const uint32_t cfgBlockNum = zbal::EnvHelper::DfcBlockNum();
+    if (cfgBlockNum > 0) {
+        if (cfgBlockNum > aicNum) {
+            ZBAL_LOG_ERROR("ZBALOpDispatchFFNCombine: ZBAL_DFC_BLOCK_NUM="
+                           << cfgBlockNum << " exceeds physical AIC count=" << aicNum << ", epRankId=" << epRankId);
+            return -1;
+        }
+        aicNum = cfgBlockNum;
+        aivNum = 2 * aicNum;
+        ZBAL_LOG_DEBUG("DFC block num override: aicNum=" << aicNum << ", aivNum=" << aivNum
+                                                         << ", epRankId=" << epRankId);
+    }
+
     if (offload && !ValidateDfcW2Offload(*offload, route, scenarioMode, aicNum, aivNum, epRankId)) {
         return -1;
     }

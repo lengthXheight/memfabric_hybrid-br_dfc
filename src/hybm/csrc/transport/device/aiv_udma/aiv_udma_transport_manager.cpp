@@ -42,6 +42,8 @@ constexpr uint32_t CHANNEL_POLL_TIMEOUT_MS = 120000;
 constexpr const char HCOMM_MEM_TAG[] = "aiv_udma";
 constexpr const char UDMA_LINK_POLICY_ENV[] = "MF_AIV_UDMA_LINK_POLICY";
 constexpr const char UDMA_CHANNEL_COUNT_ENV[] = "MF_AIV_UDMA_CHANNEL_COUNT";
+// DFC launch block override (zbal): launched AIV cores = 2 * this when set, so per-core lane provisioning matches.
+constexpr const char DFC_BLOCK_NUM_ENV[] = "ZBAL_DFC_BLOCK_NUM";
 constexpr size_t UDMA_ENDPOINT_BYTES = sizeof(AivUdmaPrivateDataDesc) + sizeof(AivUdmaEndpointDesc);
 constexpr uint32_t UDMA_MAX_PATHS =
     (TRANS_KEY_MAX_WORDS * sizeof(uint64_t) - UDMA_ENDPOINT_BYTES - sizeof(AivUdmaPathData)) /
@@ -180,11 +182,18 @@ Result AivUdmaTransportManager::ReadLinkPolicy()
 Result AivUdmaTransportManager::ReadChannelCount()
 {
     const char *value = std::getenv(UDMA_CHANNEL_COUNT_ENV);
-    // When EP equals the AIV core count, dispatch pulls one source rank per core: provision a lane per core so each
-    // AIV owns its channel/queue (lane = coreIdx). Other EP sizes keep the default lane count.
+    // When EP equals the launched AIV core count, dispatch pulls one source rank per core: provision a lane per core
+    // so each AIV owns its channel/queue (lane = coreIdx). Other EP sizes keep the default lane count. The launched
+    // AIV count is 2*ZBAL_DFC_BLOCK_NUM when set (DFC launch override), else the physical AIV count.
     uint32_t aivNum = 0;
-    const bool perCoreLane = rankCount_ <= AIV_UDMA_MAX_CHANNELS &&
-                             DlAclApi::AclrtGetAIVCountInCurrentThread(&aivNum) == 0 && aivNum == rankCount_;
+    uint32_t cfgBlockNum = 0;
+    const char *blockEnv = std::getenv(DFC_BLOCK_NUM_ENV);
+    if (blockEnv != nullptr && MfEnvUtil::GetOptionalUint(blockEnv, cfgBlockNum) && cfgBlockNum > 0) {
+        aivNum = 2 * cfgBlockNum;
+    } else {
+        (void)DlAclApi::AclrtGetAIVCountInCurrentThread(&aivNum);
+    }
+    const bool perCoreLane = rankCount_ <= AIV_UDMA_MAX_CHANNELS && aivNum != 0 && aivNum == rankCount_;
     channelCount_ = perCoreLane ? rankCount_ : AIV_UDMA_DEFAULT_CHANNELS;
     if (value != nullptr && value[0] != 0 &&
         (!MfEnvUtil::GetOptionalUint(value, channelCount_) || channelCount_ == 0 ||

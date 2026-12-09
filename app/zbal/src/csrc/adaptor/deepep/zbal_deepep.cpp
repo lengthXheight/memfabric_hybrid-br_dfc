@@ -333,7 +333,12 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
     const bool balance = EnvHelper::DfcWorkspaceBalanceEnabled(scenarioMode);
     const int64_t rows = ResolveDfcWorkspaceRows(cap, maxOutputSize, balance, epRankSize);
 
-    const uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);
+    uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);
+    // Mirror the host launch override so the sized workspace matches the launched block count (AIV cores = 2x).
+    const uint32_t cfgBlockNum = EnvHelper::DfcBlockNum();
+    if (cfgBlockNum > 0 && cfgBlockNum <= aicNum) {
+        aicNum = cfgBlockNum;
+    }
 
     // Only the payload widths feed the size formula, so the weight dtype beyond that is irrelevant here.
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKind::Other);

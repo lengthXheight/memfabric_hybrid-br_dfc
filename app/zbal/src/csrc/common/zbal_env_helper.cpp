@@ -98,6 +98,12 @@ bool EnvHelper::DfcDispatchUdmaEnabled()
 #endif
 }
 
+uint32_t EnvHelper::DfcBlockNum()
+{
+    static const uint32_t blockNum = Func::GetEnv<uint32_t>("ZBAL_DFC_BLOCK_NUM", 0U);
+    return blockNum;
+}
+
 bool EnvHelper::DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks)
 {
 #if defined(ZBAL_ASCEND_NPU_A5)
