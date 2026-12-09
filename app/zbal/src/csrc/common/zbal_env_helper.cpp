@@ -88,6 +88,16 @@ bool EnvHelper::DfcWeightUdmaEnabled()
 #endif
 }
 
+bool EnvHelper::DfcDispatchUdmaEnabled()
+{
+#if defined(ZBAL_ASCEND_NPU_A5)
+    static const bool enabled = Func::GetEnv<uint32_t>("ZBAL_DFC_DISPATCH_UDMA", 1U) == 1U;
+    return enabled && !sma::SMAConfig::use_vmm_for_static_memory();
+#else
+    return false;
+#endif
+}
+
 bool EnvHelper::DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks)
 {
 #if defined(ZBAL_ASCEND_NPU_A5)

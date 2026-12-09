@@ -228,6 +228,12 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     if (combineRelayEnabled) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + static_cast<uint32_t>(slotsU));
     }
+    // Dispatch token UDMA staging: reserved when EP equals the AIV core count (aivNum == 2*aicNum on A5), matching
+    // the host gate so the sized workspace covers the host requirement; the device skips it when the pull stays MTE.
+    if (EP == static_cast<uint32_t>(2 * aicNum) && EP <= zbal::dfc::DFC_DISPATCH_UDMA_MAX_EP && !offload &&
+        EnvHelper::DfcDispatchUdmaEnabled()) {
+        cocWorkspace += Align512(zbal::dfc::DfcDispatchUdmaStageBytes(EP));
+    }
 
     size_t initRoutingWorkspace = static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 +
                                   static_cast<size_t>(M) * topKU * sizeof(int32_t) * 2 +

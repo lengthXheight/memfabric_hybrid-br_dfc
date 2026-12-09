@@ -180,7 +180,12 @@ Result AivUdmaTransportManager::ReadLinkPolicy()
 Result AivUdmaTransportManager::ReadChannelCount()
 {
     const char *value = std::getenv(UDMA_CHANNEL_COUNT_ENV);
-    channelCount_ = AIV_UDMA_DEFAULT_CHANNELS;
+    // When EP equals the AIV core count, dispatch pulls one source rank per core: provision a lane per core so each
+    // AIV owns its channel/queue (lane = coreIdx). Other EP sizes keep the default lane count.
+    uint32_t aivNum = 0;
+    const bool perCoreLane = rankCount_ <= AIV_UDMA_MAX_CHANNELS &&
+                             DlAclApi::AclrtGetAIVCountInCurrentThread(&aivNum) == 0 && aivNum == rankCount_;
+    channelCount_ = perCoreLane ? rankCount_ : AIV_UDMA_DEFAULT_CHANNELS;
     if (value != nullptr && value[0] != 0 &&
         (!MfEnvUtil::GetOptionalUint(value, channelCount_) || channelCount_ == 0 ||
          channelCount_ > AIV_UDMA_MAX_CHANNELS)) {

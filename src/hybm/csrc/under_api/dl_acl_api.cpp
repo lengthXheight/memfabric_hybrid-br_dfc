@@ -67,6 +67,7 @@ rtGetP2PStatusFunc DlAclApi::pRtGetP2PStatus = nullptr;
 rtMemcpyAsyncFunc DlAclApi::pRtMemcpyAsync = nullptr;
 rtGetLogicDevIdByUserDevIdFunc DlAclApi::pRtGetLogicDevIdByUserDevId = nullptr;
 aclrtGetPhyDevIdByLogicDevIdFunc DlAclApi::pAclrtGetPhyDevIdByLogicDevId = nullptr;
+aclrtGetResInCurrentThreadFunc DlAclApi::pAclrtGetResInCurrentThread = nullptr;
 
 Result DlAclApi::LoadLibrary(const std::string &libDirPath)
 {
@@ -139,6 +140,8 @@ Result DlAclApi::LoadLibrary(const std::string &libDirPath)
     DL_LOAD_SYM(pRtGetLogicDevIdByUserDevId, rtGetLogicDevIdByUserDevIdFunc, rtHandle, "rtGetLogicDevIdByUserDevId");
     DL_LOAD_SYM_OPTIONAL(pAclrtGetPhyDevIdByLogicDevId, aclrtGetPhyDevIdByLogicDevIdFunc, rtHandle,
                          "aclrtGetPhyDevIdByLogicDevId");
+    DL_LOAD_SYM_OPTIONAL(pAclrtGetResInCurrentThread, aclrtGetResInCurrentThreadFunc, rtHandle,
+                         "aclrtGetResInCurrentThread");
     DL_LOAD_SYM(pRtMemcpyAsync, rtMemcpyAsyncFunc, rtHandle, "rtMemcpyAsyncWithoutCheckKind");
 
     gLoaded = true;
@@ -252,6 +255,7 @@ void DlAclApi::CleanupLibrary()
     pAclrtGetCurrentContext = nullptr;
     pAclrtSetStreamAttribute = nullptr;
     pAclrtGetPhyDevIdByLogicDevId = nullptr;
+    pAclrtGetResInCurrentThread = nullptr;
     pAclrtGetVersion = nullptr;
     pAclsysGetVersionStr = nullptr;
 

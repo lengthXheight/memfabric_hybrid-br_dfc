@@ -250,6 +250,7 @@ public:
         uint32_t dataOpType = 0;            // combine data path (zbal_data_op_type_t)
         uint32_t shmemId = 0;               // smem shm id backing the AIV-UDMA queue table
         bool weightUdma = false;
+        bool dispatchUdma = false; // EP==AIV cores: pull each core's one source rank over UDMA into per-core staging
         bool combineRelayEnabled = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
@@ -3324,9 +3325,48 @@ private:
         }
     }
 
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    // UDMA token pull (EP==AIV cores): bulk-read this segment's packed rows into the core's staging slot, then unpack
+    // locally. One source rank per core, so the lane (= coreIdx) is uncontended; each chunk drains before its unpack.
+    CATLASS_DEVICE void PullTokenRowsUdma(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
+                                          uint32_t rows)
+    {
+        const uint64_t rowBytes = (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512) * sizeof(ElementA);
+        auto *srcBase = reinterpret_cast<__gm__ uint8_t *>(remoteMoeGva_[srcRank]) + srcRow * rowBytes;
+        auto *stage = workspaceInfo.ptrDispatchUdmaStage + coreIdx * zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES;
+        uint32_t rowsPerChunk = static_cast<uint32_t>(zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES / rowBytes);
+        rowsPerChunk = rowsPerChunk == 0 ? 1U : rowsPerChunk;
+        zbal::udma::Acquire(dispatchUdmaInfo_, srcRank, coreIdx);
+        for (uint32_t done = 0; done < rows;) {
+            const uint32_t count = rows - done < rowsPerChunk ? rows - done : rowsPerChunk;
+            const uint64_t bytes = static_cast<uint64_t>(count) * rowBytes;
+            uint32_t pending = 0;
+            zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(
+                params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx, stage, srcBase + done * rowBytes, bytes,
+                static_cast<uint32_t>(zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES), pending);
+            zbal::udma::Drain(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx);
+            // UDMA landed the rows by DMA past L2; bypass L2 on the unpack read so no stale staging line is used.
+            AscendC::GlobalTensor<ElementA> packed;
+            packed.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(stage));
+            packed.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+            UnpackTokenRows(params, packed, rowStart + done, count);
+            done += count;
+        }
+        zbal::udma::Release(dispatchUdmaInfo_, srcRank, coreIdx);
+    }
+#endif
+
     CATLASS_DEVICE void PullTokenRows(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
                                       uint32_t rows, [[maybe_unused]] uint32_t group)
     {
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        // Local rows stay on MTE; a remote rank without a ready UDMA lane also falls back to the MTE pull.
+        if (params.dispatchUdma && dispatchUdmaInfo_ != nullptr && srcRank != static_cast<uint32_t>(params.rank) &&
+            zbal::udma::PeerReady(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx)) {
+            PullTokenRowsUdma(params, rowStart, srcRow, srcRank, rows);
+            return;
+        }
+#endif
         const uint64_t rowElements = static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512;
         auto *src = reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[srcRank]) + srcRow * rowElements;
         AscendC::GlobalTensor<ElementA> packed;
@@ -3404,6 +3444,10 @@ private:
         // w2 offload dedicates the tail blocks to the weight copy: stripe the pull over the dense compute-lane id.
         const uint32_t laneIdx = W2WorkLaneIdx(params);
         const uint32_t laneNum = W2OffloadOn(params) ? W2WorkAivNum(params) : coreNum;
+        // UDMA pull (EP==AIV cores): exactly one source rank per core (core c -> peer c); cores >= EP stay idle.
+        if (params.dispatchUdma) {
+            return {laneIdx, laneNum, 0U, 1U, 0U};
+        }
         if constexpr (ScenarioPolicy::kMultiCorePull) {
             const uint32_t slices = laneNum / ranks;
             if (slices > 1) {
@@ -4751,6 +4795,13 @@ private:
         // Dispatch-start release: publish the launch stamp, then one 0x2 set per lane; both AIV subblocks must set it.
         ReleaseDispatchToGmm1();
 
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        // UDMA token pull (EP==AIV cores): fetch the queue table once; nullptr (no UDMA transport) keeps MTE pulls.
+        if (params.dispatchUdma) {
+            dispatchUdmaInfo_ = zbal::udma::GetInfo(params.shmemId);
+        }
+#endif
+
         uint32_t prevGroupSum1 = 0;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         [[maybe_unused]] uint32_t prologueStartCore = 0;
@@ -5472,6 +5523,8 @@ private:
         GM_ADDR ptrMoePerTokenScale;
         GM_ADDR ptrCombineOutput;
         GM_ADDR ptrRelay = nullptr;
+        // Dispatch token UDMA (EP==AIV cores): per-core packed-row staging (coreIdx < EP), bulk-read then unpacked.
+        GM_ADDR ptrDispatchUdmaStage = nullptr;
         __gm__ float *ptrSoftFlagBase;
 
         // Prefill expert-balance plan tables (policy/prefill_planner.hpp).
@@ -5791,9 +5844,17 @@ private:
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
             }
 
-            // Relay region sits last, mirroring the host total and the adaptor size walk.
+            // Relay region, then the UDMA token staging (EP==AIV cores); both mirror the host total and adaptor walk.
             if (params.combineRelayEnabled) {
                 ptrRelay = params.ptrWorkspace + workspaceOffset;
+                const uint32_t relayCap =
+                    static_cast<uint32_t>(params.expertPerRank) + (params.balance != 0 ? params.balanceSlots : 0U);
+                workspaceOffset += DfcAlign512(DfcRelayLayout(static_cast<uint32_t>(params.EP)).Bytes(relayCap));
+            }
+            if (params.dispatchUdma) {
+                ptrDispatchUdmaStage = params.ptrWorkspace + workspaceOffset;
+                workspaceOffset +=
+                    DfcAlign512(zbal::dfc::DfcDispatchUdmaStageBytes(static_cast<uint32_t>(params.EP)));
             }
         }
     };
@@ -5867,6 +5928,8 @@ private:
     uint32_t combineGroupRelayRows_[DFC_MAX_EP];
     // Per-lane dispatch totals by peer rank (tag 13).
     uint32_t dispatchRecvTokens_[DFC_MAX_EP];
+    // Dispatch token UDMA (EP==AIV cores): queue table fetched once before the pull; nullptr keeps the MTE path.
+    __gm__ SmemShmAivUdmaInfo *dispatchUdmaInfo_ = nullptr;
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;

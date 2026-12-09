@@ -459,6 +459,10 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     if (info.combineRelayEnabled != 0) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + slotCnt);
     }
+    // Dispatch token UDMA staging (EP==AIV cores) sits last in the coc region; mirrors the device walk and adaptor size.
+    if (info.dispatchUdma != 0) {
+        cocWorkspace += zbal::dfc::Align512(zbal::dfc::DfcDispatchUdmaStageBytes(EP));
+    }
 
     // initRouting workspace: sort + scatter + flags + reserved
     size_t initRoutingWorkspace = static_cast<size_t>(M) * topK * sizeof(float) * 2 * 3 +
@@ -722,6 +726,13 @@ int32_t ZBALOpDispatchFFNCombine(
     info.shmemId = 0; // zbal creates exactly one smem shm per process, so its id is always 0
     const bool udmaSupported = info.dataOpType == ZBAL_DATA_OP_MTE || info.dataOpType == ZBAL_DATA_OP_AIV_UDMA;
     info.weightUdma = udmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
+    // Dispatch token UDMA auto-enables when EP equals the AIV core count (one source rank per core, lane = coreIdx),
+    // within the UDMA lane cap; the device falls back to the MTE pull when the UDMA queues are absent. w2 offload
+    // dedicates the tail lanes to the weight copy, so it keeps MTE.
+    info.dispatchUdma = (ranks == aivNum && ranks <= zbal::dfc::DFC_DISPATCH_UDMA_MAX_EP && !w2OffloadOn &&
+                         zbal::EnvHelper::DfcDispatchUdmaEnabled())
+                            ? 1U
+                            : 0U;
     info.combineRelayEnabled =
         zbal::EnvHelper::DfcCombineRelayEnabled(scenarioMode, route.id == zbal::quant::RouteId::Mx8, ranks);
 
@@ -878,10 +889,10 @@ int32_t ZBALOpDispatchFFNCombine(
 
     const uint32_t execFlag = BuildExecFlag(isTransposeB, isWeightNz, quantMode);
     const bool combineUdmaRequested = info.dataOpType == ZBAL_DATA_OP_AIV_UDMA;
-    if (needTilingCopy && (info.weightUdma || combineUdmaRequested)) {
-        ZBAL_LOG_WARN("DFC Host UDMA configuration, epRank=" << epRankId << ", groupIndex=" << epGroupInfo.groupIndex
-                                                             << ", weightUdma=" << info.weightUdma
-                                                             << ", combineUdmaRequested=" << combineUdmaRequested);
+    if (needTilingCopy && (info.weightUdma || info.dispatchUdma || combineUdmaRequested)) {
+        ZBAL_LOG_WARN("DFC Host UDMA configuration, epRank="
+                      << epRankId << ", groupIndex=" << epGroupInfo.groupIndex << ", weightUdma=" << info.weightUdma
+                      << ", dispatchUdma=" << info.dispatchUdma << ", combineUdmaRequested=" << combineUdmaRequested);
     }
     return launch(xAddr, weight1Addr, weight2Addr, expertIdAddr, scale1Addr, scale2Addr, probsAddr, outputAddr,
                   expertTokenNumsAddr, workspaceAddr, tilingDevAddr, epMetaAddr, execFlag, srcDataType, aicNum, stream);

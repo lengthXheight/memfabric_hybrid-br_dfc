@@ -180,6 +180,7 @@ using rtDisableP2PFunc = int32_t (*)(uint32_t, uint32_t);
 using rtGetP2PStatusFunc = int32_t (*)(uint32_t, uint32_t, uint32_t *);
 using rtGetLogicDevIdByUserDevIdFunc = int32_t (*)(const int32_t, int32_t *const);
 using aclrtGetPhyDevIdByLogicDevIdFunc = int32_t (*)(const int32_t, int32_t *const);
+using aclrtGetResInCurrentThreadFunc = int32_t (*)(int32_t, uint32_t *);
 using rtIpcOpenMemoryFunc = int32_t (*)(void **, const char *);
 using rtIpcCloseMemoryFunc = int32_t (*)(const void *);
 using rtMemcpyAsyncFunc = int32_t (*)(void *, size_t, const void *, size_t, uint32_t, void *);
@@ -581,6 +582,16 @@ public:
         return pAclrtGetPhyDevIdByLogicDevId(logicDevId, phyDevId);
     }
 
+    // aclrtDevResType: 0 = cube core, 1 = vector core (ACL_RT_DEV_RES_VECTOR_CORE).
+    static inline Result AclrtGetAIVCountInCurrentThread(uint32_t *value)
+    {
+        if (pAclrtGetResInCurrentThread == nullptr) {
+            return BM_UNDER_API_UNLOAD;
+        }
+        constexpr int32_t ACL_RT_DEV_RES_VECTOR_CORE = 1;
+        return pAclrtGetResInCurrentThread(ACL_RT_DEV_RES_VECTOR_CORE, value);
+    }
+
     static inline Result RtMemcpyAsync(void *dst, size_t destMax, const void *src, size_t count, uint32_t kind,
                                        void *stream)
     {
@@ -643,6 +654,7 @@ private:
     static rtMemcpyAsyncFunc pRtMemcpyAsync;
     static rtGetLogicDevIdByUserDevIdFunc pRtGetLogicDevIdByUserDevId;
     static aclrtGetPhyDevIdByLogicDevIdFunc pAclrtGetPhyDevIdByLogicDevId;
+    static aclrtGetResInCurrentThreadFunc pAclrtGetResInCurrentThread;
 };
 } // namespace mf
 } // namespace ock

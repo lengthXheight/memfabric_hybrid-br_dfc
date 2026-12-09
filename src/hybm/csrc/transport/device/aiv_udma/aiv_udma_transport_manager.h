@@ -62,8 +62,9 @@ struct AivUdmaPathData {
     uint32_t channelCount{1};
 };
 
-// Validation cap for lanes per path; the default stays lower until larger counts are validated on hardware.
-constexpr uint32_t AIV_UDMA_MAX_CHANNELS = 16U;
+// Lane cap: the EP = AIV-core dispatch gives every core its own channel/queue (lane = coreIdx), up to EP 64.
+// The default stays at 4 lanes per peer until larger counts are validated on hardware.
+constexpr uint32_t AIV_UDMA_MAX_CHANNELS = 64U;
 constexpr uint32_t AIV_UDMA_DEFAULT_CHANNELS = 4U;
 
 class AivUdmaTransportManager final : public TransportManager {

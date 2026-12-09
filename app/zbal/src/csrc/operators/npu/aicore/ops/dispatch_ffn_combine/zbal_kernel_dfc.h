@@ -171,6 +171,7 @@ private:
     uint32_t dataOpType_ = 0;            // combine data path (zbal_data_op_type_t)
     uint32_t shmemId_ = 0;               // smem shm id backing the AIV-UDMA queue table
     bool weightUdma_ = false;
+    bool dispatchUdma_ = false; // dispatch token pull over AIV-UDMA when EP == AIV core count
     bool combineRelayEnabled_ = false;
     // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, the rest GM.
     uint32_t laneCountDispatch_ = 0;
@@ -249,6 +250,7 @@ DispatchFFNCombine<TemplateMMA2ACFunc>::Init(GM_ADDR xGM, GM_ADDR weight1GM, GM_
     dataOpType_ = tiling->dispatchFFNCombineInfo.dataOpType;
     shmemId_ = tiling->dispatchFFNCombineInfo.shmemId;
     weightUdma_ = tiling->dispatchFFNCombineInfo.weightUdma != 0U;
+    dispatchUdma_ = tiling->dispatchFFNCombineInfo.dispatchUdma != 0U;
     combineRelayEnabled_ = tiling->dispatchFFNCombineInfo.combineRelayEnabled != 0;
     // dfc w2 host offload: the tiling carries the pool bases and the copy-core split.
     w2Offload_.enabled = tiling->dispatchFFNCombineInfo.w2Offload;
@@ -464,6 +466,7 @@ __aicore__ inline void DispatchFFNCombine<TemplateMMA2ACFunc>::Process()
     params.dataOpType = dataOpType_;
     params.shmemId = shmemId_;
     params.weightUdma = weightUdma_;
+    params.dispatchUdma = dispatchUdma_;
     params.combineRelayEnabled = combineRelayEnabled_;
     // Shared-expert fusion (approach B): int8 on A3, MX fp8 on A5; 0/nullptr disables it.
     params.sharedExpert = sharedExpert_;

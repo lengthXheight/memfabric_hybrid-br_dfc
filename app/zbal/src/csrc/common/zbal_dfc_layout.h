@@ -152,6 +152,16 @@ ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchChunkBytes(uint64_t maxOutputSize, uint64
     return DfcDispatchChunkCount(maxOutputSize) * listCap * DFC_DISPATCH_CHUNK_FLAG_BYTES;
 }
 
+// Dispatch token UDMA auto-enables when EP equals the AIV core count (one source rank per core). Each core bulk-reads
+// packed rows into its own GM staging slot before the local MTE unpack; one slot per pulling core (coreIdx < EP).
+// MAX_EP matches the AIV-UDMA lane cap (AIV_UDMA_MAX_CHANNELS) so every core can own a lane.
+constexpr uint32_t DFC_DISPATCH_UDMA_MAX_EP = 64U;
+constexpr uint64_t DFC_DISPATCH_UDMA_STAGE_BYTES = 2U * 1024U * 1024U;
+ZBAL_DFC_LAYOUT_FN uint64_t DfcDispatchUdmaStageBytes(uint32_t ranks)
+{
+    return static_cast<uint64_t>(ranks) * DFC_DISPATCH_UDMA_STAGE_BYTES;
+}
+
 constexpr uint32_t DFC_RELAY_MAX_RANKS = 128;
 constexpr uint32_t DFC_RELAY_MAX_TASKS = 64;
 constexpr uint32_t DFC_RELAY_ROWS = 16;

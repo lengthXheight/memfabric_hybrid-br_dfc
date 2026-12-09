@@ -45,6 +45,9 @@ public:
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWorkspaceBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
+    /* ZBAL_DFC_DISPATCH_UDMA: dispatch token pull over AIV-UDMA when EP == AIV core count (one source rank per core),
+     * on by default; falls back to the MTE pull when the UDMA queues or a per-core lane are unavailable. A5 only. */
+    static bool DfcDispatchUdmaEnabled();
     static bool DfcCombineRelayEnabled(int64_t scenarioMode, bool mx8, uint32_t ranks);
     /* Combine tile-walker lane budget: the AIV lanes that issue the combine fabric writes. 0 = every lane (the
      * default; the normal combine kernel's A5 core backoff does not transfer to this push path); resolved value
