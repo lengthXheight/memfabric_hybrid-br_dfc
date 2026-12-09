@@ -18,10 +18,6 @@ E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
 MIDS = (E2M1[:-1] + E2M1[1:]) / 2
 TIE_UP = np.array([bool(i % 2) for i in range(len(MIDS))])
 
-# Torch path budgets: keep the temporary float32 chunk near 256 MB instead of materializing the whole
-# expert bank (hundreds of experts x 117 MB at hidden 7168).
-FP4_CHUNK_BYTES = 256 << 20
-
 
 def encode_e2m1(values):
     """Round to nearest, ties to even code, saturate finite values to +/-6."""
@@ -167,20 +163,17 @@ def quantize_fp4_t(values, axis, need_deq=True):
     return payload, scales, deq.reshape(*rows.shape).movedim(-1, axis)
 
 
-def _chunk_span(shape):
-    """Leading-dim items per chunk so one float32 temporary stays near FP4_CHUNK_BYTES."""
-    per_item = int(np.prod(shape[1:])) * 4
-    return max(1, FP4_CHUNK_BYTES // max(1, per_item))
-
-
 def fp4_roundtrip(mat, axis):
-    """Return the independently decoded FP4 weights for the reference (outside timing)."""
+    """Return the independently decoded FP4 weights for the reference (outside timing).
+
+    One expert per pass keeps the value tensor rank 2: the 950PR device aborts on a rank-4
+    broadcast divide (rtsFuncGetByEntry driver error), which is what a chunked leading dim
+    would hand quantize_fp4_t. Same arithmetic, only the batch shape changes.
+    """
     out = torch.empty(mat.shape, dtype=torch.float32, device=mat.device)
-    step = _chunk_span(mat.shape)
-    for start in range(0, mat.shape[0], step):
-        stop = min(start + step, mat.shape[0])
-        _, _, deq = quantize_fp4_t(mat[start:stop].detach().float(), axis)
-        out[start:stop] = deq
+    for i in range(mat.shape[0]):
+        _, _, deq = quantize_fp4_t(mat[i].detach().float(), axis)
+        out[i] = deq
     return out
 
 
@@ -194,12 +187,17 @@ def weight4bit_nz_view(packed):
 
 
 def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, scales=None, *, nz=False):
-    """Pack [nle, K, N] weights to FP4 on their own device, chunked over experts.
+    """Pack [nle, K, N] weights to FP4 on their own device, one expert per pass.
 
     ``nz`` writes the CATLASS K32 x N16 fractal payload the prefill kernel reads; the
     ABI shape and byte count stay unchanged, only the layout inside each slab moves.
     ``payload``/``scales`` may be preallocated by the caller (e.g. inside the symmetric
-    pool scope), so this function's own temporary stays the chunk-sized float32 view.
+    pool scope), so this function's own temporary stays one expert's float32 view.
+
+    The per-expert loop keeps quantize_fp4_t's value tensor rank 2 on purpose: packing a
+    leading expert chunk would broadcast the scale over a rank-4 tensor, and the 950PR
+    device aborts on that divide (rtsFuncGetByEntry driver error). prepare_w1_fp8 packs
+    per expert for the same reason.
     """
     nle, k, n = weights.shape
     if k == 0 or k % 64:
@@ -212,19 +210,17 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
     if tuple(payload.shape) != (nle, n, k // 2) or tuple(scales.shape) != (nle, n * kb_pad):
         raise ValueError(f"prepare_w1_fp4: out buffer shape mismatch, got payload={tuple(payload.shape)} "
                          f"scales={tuple(scales.shape)}, expected ({nle}, {n}, {k // 2})/({nle}, {n * kb_pad})")
-    step = _chunk_span((nle, k, n))
-    for start in range(0, nle, step):
-        stop = min(start + step, nle)
-        values = weights[start:stop].float() * channel_scales[start:stop].unsqueeze(1)
+    for i in range(nle):
+        values = weights[i].float() * channel_scales[i].unsqueeze(0)
         packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
         if nz:
             # Write directly into the final slab while keeping the ABI shape and byte count.
-            payload[start:stop].view(stop - start, k // 32, n, 16).copy_(weight4bit_nz_view(packed))
+            payload[i].view(k // 32, n, 16).copy_(weight4bit_nz_view(packed.unsqueeze(0))[0])
         else:
-            payload[start:stop] = packed
-        scales[start:stop] = scale.reshape(stop - start, n * kb_pad)
+            payload[i] = packed
+        scales[i] = scale.reshape(n * kb_pad)
         if check_exact and not bool(torch.equal(deq, values)):
-            raise AssertionError(f"exact W4A8 table is not E2M1 invariant, experts {start}..{stop - 1}")
+            raise AssertionError(f"exact W4A8 table is not E2M1 invariant, expert {i}")
     return payload.contiguous().view(torch.float4_e2m1fn_x2), scales.contiguous()
 
 
