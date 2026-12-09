@@ -2,17 +2,16 @@
 # Verify the EP==AIV-core-count UDMA dispatch feature on the DeepSeek-v4.1 Flash shape:
 #   precision (--check-exact, zero tolerance) + perf (random & skew routing) + ZBAL_PROF trace.
 #
-# Feature gate (A5): EP == aivNum == 2*ZBAL_DFC_BLOCK_NUM, EP <= 64, balance prefill, non-w2.
+# Feature gate (A5): W4A8 route, EP == aivNum == 2*ZBAL_DFC_BLOCK_NUM, EP <= 64, balance prefill, non-w2.
 # Standard A5 has 56/72 AIV cores, so to make aivNum==EP we launch BLOCK_NUM=EP/2 AIC blocks.
 # This reduces GMM cores too (inherent to triggering the feature on this chip); set BLOCK_NUM=0
 # to use the physical full core count (feature then only fires if EP happens to equal aivNum).
 #
 # Usage:
-#   bash run_dfc_udma_dsv41.sh                      # EP8 single node, e4m3, prefill, feature on
+#   bash run_dfc_udma_dsv41.sh                      # EP8 single node, w4a8, prefill, feature on
 #   EP=16 NODES=2 TOKENS=8192 bash run_dfc_udma_dsv41.sh
 #   EP=64 NODES=8 MASTER_ADDR=<node0-ip> bash run_dfc_udma_dsv41.sh   # multi-node: run on each node with RANK=<idx>
-#   QUANT=int8 bash run_dfc_udma_dsv41.sh           # int8 route
-#   FEATURE=0 bash run_dfc_udma_dsv41.sh            # MTE baseline (feature off) for comparison
+#   QUANT=int8 bash run_dfc_udma_dsv41.sh           # int8 route (keeps the MTE pull: UDMA is W4A8-only)
 #   SKIP_PRECISION=1 bash run_dfc_udma_dsv41.sh     # perf + prof only
 set -euo pipefail
 
@@ -29,10 +28,9 @@ TOPK="${TOPK:-6}"
 EP="${EP:-8}"                       # total ranks = NODES * PPN; must divide EXPERTS, even, <= 64
 NODES="${NODES:-1}"
 TOKENS="${TOKENS:-8192}"
-QUANT="${QUANT:-e4m3}"              # int8 | e4m3 | e5m2 | w4a8
+QUANT="${QUANT:-w4a8}"              # int8 | e4m3 | e5m2 | w4a8 (only w4a8 uses the UDMA token pull)
 MODE="${MODE:-prefill}"             # prefill | decode
-FEATURE="${FEATURE:-1}"             # 1 = UDMA dispatch feature on, 0 = MTE baseline
-BLOCK_NUM="${BLOCK_NUM:-$((EP / 2))}"   # aivNum = 2*BLOCK_NUM; ==EP triggers the feature; 0 = physical full
+BLOCK_NUM="${BLOCK_NUM:-$((EP / 2))}"   # aivNum = 2*BLOCK_NUM; ==EP selects the UDMA token pull; 0 = physical full
 WARMUPS="${WARMUPS:-5}"
 ITERS="${ITERS:-20}"
 SKIP_PRECISION="${SKIP_PRECISION:-0}"
@@ -56,7 +54,6 @@ esac
 mkdir -p "$OUT" "$PROF_DIR"
 
 # ---- feature + prof + runtime env ----
-export ZBAL_DFC_DISPATCH_UDMA="$FEATURE"
 export ZBAL_DFC_BLOCK_NUM="$BLOCK_NUM"
 export ZBAL_DFC_BALANCE="${ZBAL_DFC_BALANCE:-1}"
 export ZBAL_PROF_ENABLE="${ZBAL_PROF_ENABLE:-1}"
@@ -73,9 +70,9 @@ COMMON=(--backend zbal-dfc --hidden "$HIDDEN" --ffn-dim "$FFN" -e "$EXPERTS" -k 
         -p "$PPN" --num-nodes "$NODES" --mode "$MODE" $QUANT_FLAG)
 
 echo "=== DFC UDMA feature verify | dsv4.1 h$HIDDEN f$FFN e$EXPERTS k$TOPK ==="
-echo "EP=$EP NODES=$NODES PPN=$PPN TOKENS=$TOKENS QUANT=$QUANT MODE=$MODE FEATURE=$FEATURE BLOCK_NUM=$BLOCK_NUM"
+echo "EP=$EP NODES=$NODES PPN=$PPN TOKENS=$TOKENS QUANT=$QUANT MODE=$MODE BLOCK_NUM=$BLOCK_NUM"
 echo "aivNum=$((2 * BLOCK_NUM)) (feature fires when == EP=$EP and <=64); OUT=$OUT PROF_DIR=$PROF_DIR"
-echo "env: ZBAL_DFC_DISPATCH_UDMA=$ZBAL_DFC_DISPATCH_UDMA ZBAL_DFC_BLOCK_NUM=$ZBAL_DFC_BLOCK_NUM ZBAL_PROF_ENABLE=$ZBAL_PROF_ENABLE"
+echo "env: ZBAL_DFC_BLOCK_NUM=$ZBAL_DFC_BLOCK_NUM ZBAL_PROF_ENABLE=$ZBAL_PROF_ENABLE"
 
 cd "$HERE"
 

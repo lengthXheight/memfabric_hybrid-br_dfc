@@ -742,13 +742,13 @@ int32_t ZBALOpDispatchFFNCombine(
     info.shmemId = 0; // zbal creates exactly one smem shm per process, so its id is always 0
     const bool udmaSupported = info.dataOpType == ZBAL_DATA_OP_MTE || info.dataOpType == ZBAL_DATA_OP_AIV_UDMA;
     info.weightUdma = udmaSupported && dims.balance && zbal::EnvHelper::DfcWeightUdmaEnabled();
-    // Dispatch token UDMA auto-enables when EP equals the AIV core count (one source rank per core, lane = coreIdx),
-    // within the UDMA lane cap; the device falls back to the MTE pull when the UDMA queues are absent. w2 offload
-    // dedicates the tail lanes to the weight copy, so it keeps MTE.
-    info.dispatchUdma = (ranks == aivNum && ranks <= zbal::dfc::DFC_DISPATCH_UDMA_MAX_EP && !w2OffloadOn &&
-                         zbal::EnvHelper::DfcDispatchUdmaEnabled())
-                            ? 1U
-                            : 0U;
+    // Dispatch tokens of the W4A8 route ride AIV-UDMA when EP equals the AIV core count (one source rank per core,
+    // lane = coreIdx), within the UDMA lane cap. No switch: the route plus the geometry select the path, and the
+    // device falls back to the MTE pull per segment when a lane or peer has no UDMA path. Other routes keep the
+    // striped MTE pull. w2 offload dedicates the tail lanes to the weight copy, so it keeps MTE.
+    const bool w4a8Route = route.id == zbal::quant::RouteId::Mx4A8;
+    info.dispatchUdma =
+        (w4a8Route && ranks == aivNum && ranks <= zbal::dfc::DFC_DISPATCH_UDMA_MAX_EP && !w2OffloadOn) ? 1U : 0U;
     info.combineRelayEnabled =
         zbal::EnvHelper::DfcCombineRelayEnabled(scenarioMode, route.id == zbal::quant::RouteId::Mx8, ranks);
 

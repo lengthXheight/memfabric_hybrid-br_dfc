@@ -45,9 +45,6 @@ public:
     static bool DfcBalanceEnabled(int64_t scenarioMode);
     static bool DfcWorkspaceBalanceEnabled(int64_t scenarioMode);
     static bool DfcWeightUdmaEnabled();
-    /* ZBAL_DFC_DISPATCH_UDMA: dispatch token pull over AIV-UDMA when EP == AIV core count (one source rank per core),
-     * on by default; falls back to the MTE pull when the UDMA queues or a per-core lane are unavailable. A5 only. */
-    static bool DfcDispatchUdmaEnabled();
     /* ZBAL_DFC_BLOCK_NUM: DFC launch block count (AIC blocks; AIV cores = 2x). 0 = use the physical full AIC count.
      * Must not exceed the physical AIC count, since the kernel's cross-core barriers assume resident cores. */
     static uint32_t DfcBlockNum();

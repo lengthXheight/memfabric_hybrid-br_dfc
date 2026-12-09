@@ -3326,14 +3326,18 @@ private:
         const uint64_t tokenBytes = static_cast<uint64_t>(rows) * k;
         const uint64_t scaleBytes = static_cast<uint64_t>(rows) * scaleRow;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
-        // Local rows stay on MTE; a remote rank without a ready UDMA lane also falls back to the MTE pull.
-        if (params.dispatchUdma && dispatchUdmaInfo_ != nullptr && srcRank != static_cast<uint32_t>(params.rank) &&
-            zbal::udma::PeerReady(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx)) {
-            PostTokenRowsUdma(params, tokenDst, tokenSrc, scaleDst, scaleSrc, tokenBytes, scaleBytes, srcRank);
-            if (!udmaAsyncArmed_) {
-                FinishTokenRowsUdma(params);
+        // W4A8 only (the host gate also requires EP == AIV cores). Local rows stay on MTE; a remote rank without a
+        // ready UDMA lane also falls back to the MTE pull.
+        if constexpr (kIsW4A8) {
+            if (params.dispatchUdma && dispatchUdmaInfo_ != nullptr &&
+                srcRank != static_cast<uint32_t>(params.rank) &&
+                zbal::udma::PeerReady(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx)) {
+                PostTokenRowsUdma(params, tokenDst, tokenSrc, scaleDst, scaleSrc, tokenBytes, scaleBytes, srcRank);
+                if (!udmaAsyncArmed_) {
+                    FinishTokenRowsUdma(params);
+                }
+                return;
             }
-            return;
         }
 #endif
         // MTE fallback: copy the dense payload and the scale rows straight to their destinations.
