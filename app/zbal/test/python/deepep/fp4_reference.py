@@ -166,14 +166,22 @@ def quantize_fp4_t(values, axis, need_deq=True):
 
 
 def _fp4_on_host():
-    """Pack on the host when ZBAL_FP4_DEVICE=cpu.
+    """Pack on the host on 950PR (override with ZBAL_FP4_DEVICE=cpu|npu).
 
     950PR aborts inside the torch elementwise chain used by the FP4 encoder
     (rtsFuncGetByEntry driver error:internal error surfaces at a broadcast divide after a
     dozen or so ops, independent of which op it lands on). The bytes are identical on the
-    host; only the speed differs, and packing sits outside the timed region.
+    host; only the speed differs, and packing sits outside the timed region. 950DT (A57)
+    keeps the device path.
     """
-    return os.environ.get("ZBAL_FP4_DEVICE", "").strip().lower() == "cpu"
+    override = os.environ.get("ZBAL_FP4_DEVICE", "").strip().lower()
+    if override in ("cpu", "npu"):
+        return override == "cpu"
+    try:
+        name = torch.npu.get_device_name()
+    except Exception:
+        return False
+    return "950PR" in name
 
 
 def fp4_roundtrip(mat, axis):
