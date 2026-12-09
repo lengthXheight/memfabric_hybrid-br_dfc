@@ -143,10 +143,12 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     if (moeSrcRows < maxOutputSizeU) {
         moeSrcRows = maxOutputSizeU;
     }
-    size_t moeExpandedXSize = Align512(moeSrcRows * (PayloadBytes(K, route.aPayloadBits) + 512));
+    size_t moeExpandedXSize = Align512(moeSrcRows * PayloadBytes(K, route.aPayloadBits));
 
     // MXFP8 e8m0 rows: [moeSrcRows, Align32(Ceil(K/32))] — row stride from the shared DFC layout header.
     size_t mxScaleRow = zbal::dfc::MxScaleTensorRow(K);
+    // Scale source region (split layout): sized by the MX e8m0 row for every route; int8 uses a 4B stride within it.
+    size_t moeExpandedScaleSize = Align512(moeSrcRows * mxScaleRow);
     size_t moeXScale8Size = Align512(moeSrcRows * mxScaleRow);
     size_t moePerTokenScaleSizeW = Align512(moeSrcRows * sizeof(float));
     size_t ptrCombineOutputSize = Align512(maxOutputSizeU * K * sizeof(int16_t));
@@ -220,19 +222,14 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     size_t cocWorkspace = expandedRowIdxSize + moeExpertTokenCountSize + cumsumMMSize * 2 + tokenPerExpertSize +
                           perTokenScale1Size + perTokenScale2Size + cRegionSize + aRegionSize + xScale2Size +
-                          eprCumsumSize + softFlagBaseSize + moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW +
+                          eprCumsumSize + softFlagBaseSize + moeExpandedXSize + moeExpandedScaleSize + moeXScale8Size +
+                          moePerTokenScaleSizeW +
                           ptrCombineOutputSize + planExpertListSize + planListCumsumSize + planEntrySrcCntSize +
                           planEntrySrcOffSize + planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size +
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
                           dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (combineRelayEnabled) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + static_cast<uint32_t>(slotsU));
-    }
-    // Dispatch token UDMA staging: reserved when EP equals the AIV core count (aivNum == 2*aicNum on A5), matching
-    // the host gate so the sized workspace covers the host requirement; the device skips it when the pull stays MTE.
-    if (EP == static_cast<uint32_t>(2 * aicNum) && EP <= zbal::dfc::DFC_DISPATCH_UDMA_MAX_EP && !offload &&
-        EnvHelper::DfcDispatchUdmaEnabled()) {
-        cocWorkspace += Align512(zbal::dfc::DfcDispatchUdmaStageBytes(EP));
     }
 
     size_t initRoutingWorkspace = static_cast<size_t>(M) * topKU * sizeof(float) * 2 * 3 +

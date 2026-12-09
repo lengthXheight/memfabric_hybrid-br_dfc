@@ -11,7 +11,7 @@
 /*!
  * \file moe_gather_dynamic_int8_quant.h
  * \brief Dynamic per-token int8 quant gather stage, tilingKeys 11000/11010: gathers each token row, applies
- *        quantSmooth and its own amax scale, and writes expandedX (int8) plus dynamicQuantScale.
+ *        quantSmooth and its own amax scale, and writes expandedX (dense int8), expandedScale and dynamicQuantScale.
  * \note Rows whose expandedRowIdx is -1 or at/after activateRows are skipped.
  */
 #ifndef MOE_GATHER_DYNAMIC_INT8_QUANT_H
@@ -28,7 +28,7 @@ class MoeGatherDynamicInt8Quant
 public:
     __aicore__ inline MoeGatherDynamicInt8Quant(){};
     __aicore__ inline void Init(GM_ADDR inputX, GM_ADDR quantSmooth, GM_ADDR expandedRowIdx, GM_ADDR expandedX,
-                                GM_ADDR dynamicQuantScale, GM_ADDR workspace,
+                                GM_ADDR expandedScale, GM_ADDR dynamicQuantScale, GM_ADDR workspace,
                                 const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
                                 GM_ADDR sharedScale, bool sharedExpert);
     __aicore__ inline void Process();
@@ -58,6 +58,7 @@ private:
 
     GlobalTensor<T> inputXGm;
     GlobalTensor<int8_t> expandedXGm;
+    GlobalTensor<float> expandedScaleGm_;
     GlobalTensor<int32_t> expandedRowIdxGm;
     GlobalTensor<float> quantSmoothGm;
     GlobalTensor<float> dynamicQuantScaleGm;
@@ -174,7 +175,8 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutXQuant1H(int64_t pro
     int64_t currentLoopStartRow = initialRow / this->k;
     int64_t currentLoopLastRow = (initialRow + this->currentLoopRows - 1) / this->k;
     DataCopyExtParams copyInParams{1, static_cast<uint32_t>(this->cols * sizeof(T)), 0, 0, 0};
-    DataCopyExtParams copyOutParams{1, static_cast<uint32_t>((this->cols + BLOCK_BYTES) * sizeof(int8_t)), 0, 0, 0};
+    DataCopyExtParams copyOutParams{1, static_cast<uint32_t>(this->cols), 0, 0, 0};
+    DataCopyExtParams scaleParams{1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
     DataCopyExtParams smoothParams{1, static_cast<uint32_t>(this->cols * sizeof(float)), 0, 0, 0};
 
     LocalTensor<float> smoothLocal;
@@ -216,8 +218,10 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutXQuant1H(int64_t pro
             if (outIndex == -1 || outIndex >= this->activateRows) {
                 continue;
             }
-            // Scale is placed after the data position
-            DataCopyPad(expandedXGm[outIndex * cols_scale_], outLocal, copyOutParams);
+            // Split layout: dense payload row in expandedX, per-row scale in expandedScale.
+            DataCopyPad(expandedXGm[outIndex * this->cols], outLocal, copyOutParams);
+            DataCopyPad(expandedScaleGm_[outIndex], outLocal[this->cols].template ReinterpretCast<float>(),
+                        scaleParams);
         }
         inputXInQueue.FreeTensor(inLocal);
         inputXOutQueue.FreeTensor(outLocal);
@@ -265,6 +269,8 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutXQuantEH(int64_t pro
 
         LocalTensor<float> quantScaleLocal = scaleOutQueue.DeQue<float>();
         DataCopyPad(dynamicQuantScaleGm[(rowOffset + i)], quantScaleLocal, {1, 4, 0, 0, 0});
+        // Inter-rank scale copy for the split layout.
+        DataCopyPad(expandedScaleGm_[(rowOffset + i)], quantScaleLocal, {1, 4, 0, 0, 0});
 
         LocalTensor<int8_t> outLocal = inputXOutQueue.DeQue<int8_t>();
         DataCopyPad(expandedXGm[(rowOffset + i) * this->cols], outLocal, copyOutParams);
@@ -396,6 +402,8 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutPartialXQuantEH(int6
         quantScaleLocal = scaleOutQueue.DeQue<float>();
 
         DataCopyPad(dynamicQuantScaleGm[(rowOffset + i)], quantScaleLocal, {1, 4, 0, 0, 0});
+        // Inter-rank scale copy for the split layout.
+        DataCopyPad(expandedScaleGm_[(rowOffset + i)], quantScaleLocal, {1, 4, 0, 0, 0});
 
         for (int64_t j = 0; j < this->colLoops; j++) {
             colsTileLength = this->perLoopCols;
@@ -455,6 +463,8 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutPartialXQuant1H(int6
                 continue;
             }
             DataCopyPad(dynamicQuantScaleGm[outIndex], quantScaleLocal, {1, 4, 0, 0, 0});
+            // Inter-rank scale copy for the split layout.
+            DataCopyPad(expandedScaleGm_[outIndex], quantScaleLocal, {1, 4, 0, 0, 0});
             for (int64_t j = 0; j < this->colLoops; j++) {
                 colsTileLength = this->perLoopCols;
                 if (j == this->colLoops - 1) {
@@ -474,8 +484,8 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::CopyOutPartialXQuant1H(int6
 
 template <typename T>
 __aicore__ inline void MoeGatherDynamicInt8Quant<T>::Init(GM_ADDR inputX, GM_ADDR quantSmooth, GM_ADDR expandedRowIdx,
-                                                          GM_ADDR expandedX, GM_ADDR dynamicQuantScale,
-                                                          GM_ADDR workspace,
+                                                          GM_ADDR expandedX, GM_ADDR expandedScale,
+                                                          GM_ADDR dynamicQuantScale, GM_ADDR workspace,
                                                           const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
                                                           GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert)
 {
@@ -510,6 +520,7 @@ __aicore__ inline void MoeGatherDynamicInt8Quant<T>::Init(GM_ADDR inputX, GM_ADD
 
     inputXGm.SetGlobalBuffer((__gm__ T *)inputX);
     expandedXGm.SetGlobalBuffer((__gm__ int8_t *)expandedX);
+    expandedScaleGm_.SetGlobalBuffer((__gm__ float *)expandedScale);
 
     expandedRowIdxGm.SetGlobalBuffer(
         (__gm__ int32_t *)expandedRowIdx + this->blockIdx * this->gatherOutTilingData->perCoreRows,

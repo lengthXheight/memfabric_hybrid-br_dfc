@@ -54,7 +54,7 @@ struct DispatchFFNCombineInfo {
     uint32_t dataOpType;        // combine data path (zbal_data_op_type_t)
     uint32_t shmemId;           // smem shm id the symmetric window was created with (UDMA queue table key)
     uint32_t weightUdma;
-    uint32_t dispatchUdma; // dispatch token pull over AIV-UDMA when EP == AIV cores (one rank/core); reserves staging
+    uint32_t dispatchUdma; // dispatch token pull over AIV-UDMA when EP == AIV cores (one rank/core, split source)
     uint32_t combineRelayEnabled;
     // dfc w2 host offload: GMM2 weights stream
     // from the acc_offload SHARED host pool instead of resident HBM. w1/scale1

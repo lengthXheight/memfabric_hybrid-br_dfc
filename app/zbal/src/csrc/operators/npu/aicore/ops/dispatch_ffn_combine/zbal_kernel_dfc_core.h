@@ -250,7 +250,7 @@ public:
         uint32_t dataOpType = 0;            // combine data path (zbal_data_op_type_t)
         uint32_t shmemId = 0;               // smem shm id backing the AIV-UDMA queue table
         bool weightUdma = false;
-        bool dispatchUdma = false; // EP==AIV cores: pull each core's one source rank over UDMA into per-core staging
+        bool dispatchUdma = false; // EP==AIV cores: pull each core's one source rank over UDMA (split source, direct)
         bool combineRelayEnabled = false;
         uint32_t aivNum = 0;
         DfcW2OffloadPolicy w2;
@@ -513,84 +513,6 @@ private:
             pingpongId = (pingpongId + 1) % BufferNum;
         }
         // [ReduceScatter] 4. Post Interface Sync
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-    }
-
-    // Copy each token row plus trailing 4B scale together, then write them apart; self/remote ranks share this path.
-    template<typename T>
-    CATLASS_DEVICE void CopyGMToGMPerToken(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<float> dstScale,
-                                           AscendC::GlobalTensor<T> src, int32_t rows, int32_t hiddenSize)
-    {
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-
-        constexpr int32_t BufferNum = 2;
-        AscendC::LocalTensor<T> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<T>(0);
-        constexpr int tmpBufferOffset = 96 * 1024; // half of UB
-        AscendC::LocalTensor<T> tmpBuffer2 = resource.ubBuf.template GetBufferByByte<T>(tmpBufferOffset);
-        uint32_t copyInNum = hiddenSize + ALIGN_512;
-        // [ReduceScatter] 2. Pre Interface Sync
-        int pingpongId = 0;
-        for (uint32_t processIndex = 0; processIndex < rows; ++processIndex) {
-            AscendC::TEventID EVENT_ID = pingpongId == 0 ? EVENT_ID0 : EVENT_ID1;
-            AscendC::LocalTensor<T> buf = pingpongId == 0 ? tmpBuffer1 : tmpBuffer2;
-            AscendC::LocalTensor<float> bufScale = buf[hiddenSize].template ReinterpretCast<float>();
-            auto inputOffset = processIndex * copyInNum;
-            auto outputOffset = processIndex * hiddenSize;
-            // [ReduceScatter] 2. Pre Interface Sync
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID);
-            // [ReduceScatter] 3. Start shmem_mte_get_mem_nbi
-            AscendC::DataCopy(buf, src[inputOffset], copyInNum);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID);
-            AscendC::DataCopy(dst[outputOffset], buf, hiddenSize);
-            AscendC::DataCopyPad(dstScale[processIndex], bufScale, {1, 4, 0, 0, 0});
-
-            // [ReduceScatter] 4. Post Interface Sync
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID);
-            pingpongId = (pingpongId + 1) % BufferNum;
-        }
-        // [ReduceScatter] 4. Post Interface Sync
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-    }
-
-    // MXFP8 variant: moe rows keep (e8m0 at Ceil(h,256)*256, stride h+512); payload dense in gmA, e8m0 in gmXScale8.
-    template<typename T>
-    CATLASS_DEVICE void CopyGMToGMPerTokenMx(AscendC::GlobalTensor<T> dst, AscendC::GlobalTensor<int8_t> dstScale8,
-                                             AscendC::GlobalTensor<T> src, int32_t rows, int32_t hiddenSize)
-    {
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-
-        constexpr int32_t BufferNum = 2;
-        AscendC::LocalTensor<T> tmpBuffer1 = resource.ubBuf.template GetBufferByByte<T>(0);
-        constexpr int tmpBufferOffset = 96 * 1024; // half of UB
-        AscendC::LocalTensor<T> tmpBuffer2 = resource.ubBuf.template GetBufferByByte<T>(tmpBufferOffset);
-        uint32_t copyInNum = hiddenSize + ALIGN_512;
-        uint32_t scaleSrcOffset = (static_cast<uint32_t>(hiddenSize) + 255U) / 256U * 256U;
-        uint32_t scaleBytes = (static_cast<uint32_t>(hiddenSize) + 31U) / 32U; // one e8m0 per 32 elements
-        uint32_t scaleBytesAlign = (scaleBytes + 31U) / 32U * 32U;
-        int pingpongId = 0;
-        for (uint32_t processIndex = 0; processIndex < static_cast<uint32_t>(rows); ++processIndex) {
-            AscendC::TEventID EVENT_ID = pingpongId == 0 ? EVENT_ID0 : EVENT_ID1;
-            AscendC::LocalTensor<T> buf = pingpongId == 0 ? tmpBuffer1 : tmpBuffer2;
-            AscendC::LocalTensor<int8_t> bufScale = buf[scaleSrcOffset].template ReinterpretCast<int8_t>();
-            auto inputOffset = processIndex * copyInNum;
-            auto outputOffset = processIndex * static_cast<uint32_t>(hiddenSize);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID);
-            AscendC::DataCopy(buf, src[inputOffset], copyInNum);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID);
-            AscendC::DataCopy(dst[outputOffset], buf, hiddenSize);
-            AscendC::DataCopyPad(dstScale8[processIndex * scaleBytesAlign], bufScale, {1, scaleBytes, 0, 0, 0});
-
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID);
-            pingpongId = (pingpongId + 1) % BufferNum;
-        }
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
@@ -2767,6 +2689,18 @@ private:
                 rankMaxOutputRows_[r] =
                     r == params.rank ? params.maxOutputSize
                                      : static_cast<uint32_t>(metaUb(r * slotDwords + DFC_META_SLOT_MAX_OUTPUT_WORD));
+                // Split source: the scale region follows the dense token region. Derive the peer scale GVA from its
+                // source row count max(maxOutputSize, M*topK), both already exchanged in the meta slot.
+                if (r == params.rank) {
+                    remoteMoeScaleGva_[r] = reinterpret_cast<uint64_t>(workspaceInfo.ptrMoeExpandedScale);
+                } else {
+                    const uint32_t rowTotal =
+                        static_cast<uint32_t>(metaUb(r * slotDwords + DFC_META_SLOT_ROW_TOTAL_WORD));
+                    const uint64_t srcRows = rankMaxOutputRows_[r] > rowTotal ? rankMaxOutputRows_[r] : rowTotal;
+                    remoteMoeScaleGva_[r] =
+                        remoteMoeGva_[r] +
+                        static_cast<uint64_t>(DfcAlign512(static_cast<int64_t>(srcRows * params.problemShape.k())));
+                }
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
                 const uint32_t config =
                     r == params.rank ? RelayLaunchConfig(params)
@@ -3312,66 +3246,74 @@ private:
         return false;
     }
 
-    CATLASS_DEVICE void UnpackTokenRows(Params const &params, AscendC::GlobalTensor<ElementA> src, uint32_t rowStart,
-                                        uint32_t rows)
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+    // Post UDMA READs copying this segment's dense token payload and separate scale rows straight into gmA and the
+    // GMM1 scale table (split source layout: no staging, no unpack). Holds the lane until FinishTokenRowsUdma.
+    CATLASS_DEVICE void PostTokenRowsUdma(Params const &params, __gm__ uint8_t *tokenDst, __gm__ uint8_t *tokenSrc,
+                                          __gm__ uint8_t *scaleDst, __gm__ uint8_t *scaleSrc, uint64_t tokenBytes,
+                                          uint64_t scaleBytes, uint32_t srcRank)
     {
-        const auto hidden = params.problemShape.k();
-        const int64_t offset = params.layoutA.GetOffset(MatrixCoord{rowStart, 0});
-        if constexpr (std::is_same_v<ElementA, fp8_e4m3fn_t> || std::is_same_v<ElementA, fp8_e5m2_t>) {
-            const int64_t scaleOffset = static_cast<int64_t>(rowStart) * MxScaleTensorRow(hidden);
-            CopyGMToGMPerTokenMx(gmA[offset], gmXScale8[scaleOffset], src, static_cast<int32_t>(rows), hidden);
-        } else {
-            CopyGMToGMPerToken(gmA[offset], gmPerTokenScale1[rowStart], src, static_cast<int32_t>(rows), hidden);
-        }
+        constexpr uint32_t kReadChunkBytes = 2U * 1024U * 1024U;
+        zbal::udma::Acquire(dispatchUdmaInfo_, srcRank, coreIdx);
+        uint32_t pending = 0;
+        zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx, tokenDst,
+                                                          tokenSrc, tokenBytes, kReadChunkBytes, pending);
+        zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx, scaleDst,
+                                                          scaleSrc, scaleBytes, kReadChunkBytes, pending);
+        udmaTokenPending_ = true;
+        udmaTokenSrcRank_ = srcRank;
     }
 
-#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
-    // UDMA token pull (EP==AIV cores): bulk-read this segment's packed rows into the core's staging slot, then unpack
-    // locally. One source rank per core, so the lane (= coreIdx) is uncontended; each chunk drains before its unpack.
-    CATLASS_DEVICE void PullTokenRowsUdma(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
-                                          uint32_t rows)
+    // Drain the posted token+scale WQEs and release the lane. No-op when nothing is pending.
+    CATLASS_DEVICE void FinishTokenRowsUdma(Params const &params)
     {
-        const uint64_t rowBytes = (static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512) * sizeof(ElementA);
-        auto *srcBase = reinterpret_cast<__gm__ uint8_t *>(remoteMoeGva_[srcRank]) + srcRow * rowBytes;
-        auto *stage = workspaceInfo.ptrDispatchUdmaStage + coreIdx * zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES;
-        uint32_t rowsPerChunk = static_cast<uint32_t>(zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES / rowBytes);
-        rowsPerChunk = rowsPerChunk == 0 ? 1U : rowsPerChunk;
-        zbal::udma::Acquire(dispatchUdmaInfo_, srcRank, coreIdx);
-        for (uint32_t done = 0; done < rows;) {
-            const uint32_t count = rows - done < rowsPerChunk ? rows - done : rowsPerChunk;
-            const uint64_t bytes = static_cast<uint64_t>(count) * rowBytes;
-            uint32_t pending = 0;
-            zbal::udma::Post<SmemShmUdmaOpcode::UDMA_OP_READ>(
-                params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx, stage, srcBase + done * rowBytes, bytes,
-                static_cast<uint32_t>(zbal::dfc::DFC_DISPATCH_UDMA_STAGE_BYTES), pending);
-            zbal::udma::Drain(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx);
-            // UDMA landed the rows by DMA past L2; bypass L2 on the unpack read so no stale staging line is used.
-            AscendC::GlobalTensor<ElementA> packed;
-            packed.SetGlobalBuffer(reinterpret_cast<__gm__ ElementA *>(stage));
-            packed.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            UnpackTokenRows(params, packed, rowStart + done, count);
-            done += count;
+        if (!udmaTokenPending_) {
+            return;
         }
-        zbal::udma::Release(dispatchUdmaInfo_, srcRank, coreIdx);
+        zbal::udma::Drain(params.shmemId, dispatchUdmaInfo_, udmaTokenSrcRank_, coreIdx);
+        zbal::udma::Release(dispatchUdmaInfo_, udmaTokenSrcRank_, coreIdx);
+        udmaTokenPending_ = false;
     }
 #endif
 
     CATLASS_DEVICE void PullTokenRows(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
                                       uint32_t rows, [[maybe_unused]] uint32_t group)
     {
+        // Split source layout: dense token payload (stride K) and a separate scale region (stride scaleRow), copied
+        // straight to gmA and the GMM1 scale table — no packed-row unpack.
+        const uint64_t k = static_cast<uint64_t>(params.problemShape.k());
+        constexpr bool kMxScale = Gemm::Tile::IsMxFp8Payload<ElementA>::value;
+        const uint64_t scaleRow = kMxScale ? MxScaleTensorRow(k) : sizeof(float);
+        auto *tokenSrc = reinterpret_cast<__gm__ uint8_t *>(remoteMoeGva_[srcRank]) + srcRow * k;
+        auto *tokenDst = reinterpret_cast<__gm__ uint8_t *>(workspaceInfo.ptrA) + rowStart * k;
+        auto *scaleSrc = reinterpret_cast<__gm__ uint8_t *>(remoteMoeScaleGva_[srcRank]) + srcRow * scaleRow;
+        auto *scaleDst = reinterpret_cast<__gm__ uint8_t *>(kMxScale ? workspaceInfo.ptrMoeXScale8
+                                                                     : workspaceInfo.ptrPerTokenScale) +
+                         rowStart * scaleRow;
+        const uint64_t tokenBytes = static_cast<uint64_t>(rows) * k;
+        const uint64_t scaleBytes = static_cast<uint64_t>(rows) * scaleRow;
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
         // Local rows stay on MTE; a remote rank without a ready UDMA lane also falls back to the MTE pull.
         if (params.dispatchUdma && dispatchUdmaInfo_ != nullptr && srcRank != static_cast<uint32_t>(params.rank) &&
             zbal::udma::PeerReady(params.shmemId, dispatchUdmaInfo_, srcRank, coreIdx)) {
-            PullTokenRowsUdma(params, rowStart, srcRow, srcRank, rows);
+            PostTokenRowsUdma(params, tokenDst, tokenSrc, scaleDst, scaleSrc, tokenBytes, scaleBytes, srcRank);
+            if (!udmaAsyncArmed_) {
+                FinishTokenRowsUdma(params);
+            }
             return;
         }
 #endif
-        const uint64_t rowElements = static_cast<uint64_t>(params.problemShape.k()) + ALIGN_512;
-        auto *src = reinterpret_cast<__gm__ ElementA *>(remoteMoeGva_[srcRank]) + srcRow * rowElements;
-        AscendC::GlobalTensor<ElementA> packed;
-        packed.SetGlobalBuffer(src);
-        UnpackTokenRows(params, packed, rowStart, rows);
+        // MTE fallback: copy the dense payload and the scale rows straight to their destinations.
+        AscendC::GlobalTensor<int8_t> tokenDstT;
+        tokenDstT.SetGlobalBuffer(tokenDst);
+        AscendC::GlobalTensor<int8_t> tokenSrcT;
+        tokenSrcT.SetGlobalBuffer(tokenSrc);
+        CopyGMToGM(tokenDstT, tokenSrcT, static_cast<int32_t>(tokenBytes), params.ubMoveNum);
+        AscendC::GlobalTensor<int8_t> scaleDstT;
+        scaleDstT.SetGlobalBuffer(scaleDst);
+        AscendC::GlobalTensor<int8_t> scaleSrcT;
+        scaleSrcT.SetGlobalBuffer(scaleSrc);
+        CopyGMToGM(scaleDstT, scaleSrcT, static_cast<int32_t>(scaleBytes), params.ubMoveNum);
     }
 
     CATLASS_DEVICE void PullTokenSegment(Params const &params, uint32_t rowStart, uint32_t srcRow, uint32_t srcRank,
@@ -3658,6 +3600,11 @@ private:
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 AddDispatchReady(listIdx);
             }
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+            // Defer the token drain so the FP4 weight pack overlaps the UDMA transfer. Skipped when the weight
+            // slab itself rides UDMA (its ready counter is bumped only after the pull) or chunk release is active.
+            udmaAsyncArmed_ = params.dispatchUdma && kIsW4A8 && !chunkRelease && !usedWeightUdma;
+#endif
             for (uint32_t index = pull.firstPeer; index < R; index += pull.peerStride) {
                 const uint32_t peer = pull.PeerAt(index, R);
                 const int32_t rows = srcCnt[listIdx * R + peer];
@@ -3688,6 +3635,32 @@ private:
                 }
             }
             zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_DISPATCH_WORK);
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+            if (params.dispatchUdma && kIsW4A8) {
+                if (udmaTokenPending_) {
+                    // FP4 weight pack runs while the token UDMA is in flight; drain after, then release the group.
+                    OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                    FinishTokenRowsUdma(params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AddDispatchReady(listIdx);
+                } else {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    if (!weightReadyEarly) {
+                        AddDispatchReady(listIdx);
+                    }
+                    if (usedWeightUdma) {
+                        WaitDispatchReady(params, listIdx);
+                    }
+                    OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                }
+                udmaAsyncArmed_ = false;
+                RelayDispatchNotify(params, listIdx);
+                DumpDispatchTokenCount(params, listIdx, rowBase);
+                continue;
+            }
+#endif
             // Settle this lane's MTE3 pulls, then bump the group counter; no grid barrier, so fast lanes move on.
             zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
                                        ZBAL_PROF_DFC_DISPATCH_SYNC);
@@ -5519,12 +5492,11 @@ private:
         GM_ADDR ptrTokenPerExpert;
         GM_ADDR ptrEprCumsum;
         GM_ADDR ptrMoeExpandedX;
+        GM_ADDR ptrMoeExpandedScale;
         GM_ADDR ptrMoeXScale8;
         GM_ADDR ptrMoePerTokenScale;
         GM_ADDR ptrCombineOutput;
         GM_ADDR ptrRelay = nullptr;
-        // Dispatch token UDMA (EP==AIV cores): per-core packed-row staging (coreIdx < EP), bulk-read then unpacked.
-        GM_ADDR ptrDispatchUdmaStage = nullptr;
         __gm__ float *ptrSoftFlagBase;
 
         // Prefill expert-balance plan tables (policy/prefill_planner.hpp).
@@ -5669,9 +5641,17 @@ private:
             if (moeSrcRows < static_cast<int64_t>(params.maxOutputSize)) {
                 moeSrcRows = static_cast<int64_t>(params.maxOutputSize);
             }
+            // Split source layout: dense token payload (stride K) then a separate scale region. The scale region is
+            // sized by the MX e8m0 row for every route; int8 uses a 4B stride within it. Receivers derive the peer
+            // scale GVA as tokenGva + Align512(moeSrcRows*K), so this order/size must match the host/adaptor walk.
             ptrMoeExpandedX = params.ptrWorkspace + workspaceOffset;
             {
-                int64_t sz = moeSrcRows * (params.problemShape.k() + ALIGN_512);
+                int64_t sz = moeSrcRows * params.problemShape.k();
+                workspaceOffset += DfcAlign512(sz);
+            }
+            ptrMoeExpandedScale = params.ptrWorkspace + workspaceOffset;
+            {
+                int64_t sz = moeSrcRows * static_cast<int64_t>(MxScaleTensorRow(params.problemShape.k()));
                 workspaceOffset += DfcAlign512(sz);
             }
 
@@ -5844,17 +5824,12 @@ private:
                 workspaceOffset += DfcAlign512(m64 * n2 * sizeof(ElementD2));
             }
 
-            // Relay region, then the UDMA token staging (EP==AIV cores); both mirror the host total and adaptor walk.
+            // Relay region sits last, mirroring the host total and the adaptor size walk.
             if (params.combineRelayEnabled) {
                 ptrRelay = params.ptrWorkspace + workspaceOffset;
                 const uint32_t relayCap =
                     static_cast<uint32_t>(params.expertPerRank) + (params.balance != 0 ? params.balanceSlots : 0U);
                 workspaceOffset += DfcAlign512(DfcRelayLayout(static_cast<uint32_t>(params.EP)).Bytes(relayCap));
-            }
-            if (params.dispatchUdma) {
-                ptrDispatchUdmaStage = params.ptrWorkspace + workspaceOffset;
-                workspaceOffset +=
-                    DfcAlign512(zbal::dfc::DfcDispatchUdmaStageBytes(static_cast<uint32_t>(params.EP)));
             }
         }
     };
@@ -5930,6 +5905,10 @@ private:
     uint32_t dispatchRecvTokens_[DFC_MAX_EP];
     // Dispatch token UDMA (EP==AIV cores): queue table fetched once before the pull; nullptr keeps the MTE path.
     __gm__ SmemShmAivUdmaInfo *dispatchUdmaInfo_ = nullptr;
+    // Async token UDMA: token+scale WQEs posted and the drain deferred so the FP4 weight pack overlaps the transfer.
+    bool udmaAsyncArmed_ = false;
+    bool udmaTokenPending_ = false;
+    uint32_t udmaTokenSrcRank_ = 0;
 
     WorkspaceInfo workspaceInfo;
     PeermemInfo peermemInfo;
@@ -5960,6 +5939,7 @@ private:
     Layout3D tokenPerExpertLayout;
     ZbalCommContext epZbalContext_;
     uint64_t remoteMoeGva_[DFC_MAX_EP];
+    uint64_t remoteMoeScaleGva_[DFC_MAX_EP];
     uint64_t remoteCombineGva_[DFC_MAX_EP];
     uint32_t rankMaxOutputRows_[DFC_MAX_EP];
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510

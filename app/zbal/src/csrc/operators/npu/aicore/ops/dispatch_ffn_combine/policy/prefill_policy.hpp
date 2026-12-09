@@ -29,8 +29,8 @@ struct PrefillDispatchStage {
         // Shared expert (approach B): reuse the routed int8 quant of x.
         moe_init_routing_quant<ElementD2>(
             reinterpret_cast<GM_ADDR>(params.ptrA), params.expertIdx, params.moeInitRoutingQuantScale,
-            workspaceInfo.ptrMoeExpandedX, workspaceInfo.expandedRowIdx, localTokenPerExpert,
-            params.expertTokensBeforeCapacity,
+            workspaceInfo.ptrMoeExpandedX, workspaceInfo.ptrMoeExpandedScale, workspaceInfo.expandedRowIdx,
+            localTokenPerExpert, params.expertTokensBeforeCapacity,
             nullptr, // dynamicQuantScale: MX consumes the block scale in-row
             reinterpret_cast<GM_ADDR>(reinterpret_cast<__gm__ uint8_t *>(params.ptrWorkspace) + moeWsOff),
             &params.moeInitRoutingQuantTilingData, params.initRoutingQuantTilingKey, workspaceInfo.ptrAShared,

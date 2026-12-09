@@ -369,9 +369,9 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     if (moeSrcRows < static_cast<size_t>(maxOutputSize)) {
         moeSrcRows = static_cast<size_t>(maxOutputSize);
     }
-    // Moe local workspace: quantized tokens + per-token quant scales.
+    // Moe local workspace: dense quantized tokens + a separate scale source region (split layout, no packed tail).
     const uint64_t aRowBytes = zbal::dfc::PayloadBytes(K, route.aPayloadBits);
-    size_t moeExpandedXSize = zbal::dfc::Align512(moeSrcRows * (aRowBytes + 512));
+    size_t moeExpandedXSize = zbal::dfc::Align512(moeSrcRows * aRowBytes);
     // C2 aliases C: the device gates the aliased GMM2 groups behind SwiGLU, so one max region suffices.
     const size_t cRegionSize = ptrCSize > ptrC2Size ? ptrCSize : ptrC2Size;
     // SwiGLU requant rows alias the dispatch-pulled A only while one permuted row (512B-padded stride) stays
@@ -381,6 +381,8 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     const size_t aRegionSize = permutedAliasesA ? aMaxSize : ptrASize + ptrPermutedTokenSize;
     // MXFP8 e8m0 rows; must mirror the device WorkspaceInfo slot. Unused by int8.
     size_t mxScaleRow = zbal::dfc::MxScaleTensorRow(K);
+    // Scale source region (split layout): sized by the MX e8m0 row for every route; int8 uses a 4B stride within it.
+    size_t moeExpandedScaleSize = zbal::dfc::Align512(moeSrcRows * mxScaleRow);
     size_t moeXScale8Size = zbal::dfc::Align512(moeSrcRows * mxScaleRow);
     size_t moePerTokenScaleSizeW = zbal::dfc::Align512(moeSrcRows * sizeof(float));
     // Combine local workspace: dequantized output.
@@ -451,17 +453,14 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
 
     size_t cocWorkspace = expandedRowIdxSize + cumsumMMSize + tokenPerExpertSize + perTokenScale1Size +
                           perTokenScale2Size + cRegionSize + aRegionSize + xScale2Size + eprCumsumSize +
-                          softFlagBaseSize + moeExpandedXSize + moeXScale8Size + moePerTokenScaleSizeW +
+                          softFlagBaseSize + moeExpandedXSize + moeExpandedScaleSize + moeXScale8Size +
+                          moePerTokenScaleSizeW +
                           ptrCombineOutputSize + planExpertListSize + planListCumsumSize + planEntrySrcCntSize +
                           planEntrySrcOffSize + planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size +
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
                           dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (info.combineRelayEnabled != 0) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + slotCnt);
-    }
-    // Dispatch token UDMA staging (EP==AIV cores) sits last in the coc region; mirrors the device walk and adaptor size.
-    if (info.dispatchUdma != 0) {
-        cocWorkspace += zbal::dfc::Align512(zbal::dfc::DfcDispatchUdmaStageBytes(EP));
     }
 
     // initRouting workspace: sort + scatter + flags + reserved

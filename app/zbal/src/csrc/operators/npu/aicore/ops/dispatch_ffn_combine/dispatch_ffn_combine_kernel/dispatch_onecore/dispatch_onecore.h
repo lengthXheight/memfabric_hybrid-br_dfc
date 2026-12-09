@@ -10,7 +10,8 @@
  * See the Mulan PSL v2 for more details.
  */
 
-// Two-pass counting sort on one AIV core (no mrgsort); fullload contract: expandedX stride cols+512, count window.
+// Two-pass counting sort on one AIV core (no mrgsort); fullload contract: dense expandedX (stride cols) + separate
+// float scale rows, count window.
 // Shared expert: the prefill gather mirrors x's routed quant into shared-A; decode quantizes here instead, so this
 // stage writes the same dense [m, K] int8 mirror plus the per-token scale once per token row.
 
@@ -57,6 +58,8 @@ struct DispatchOneCore {
         xTensor.SetGlobalBuffer(xGm);
         GlobalTensor<int8_t> expandedXTensor;
         expandedXTensor.SetGlobalBuffer(expandedXGm);
+        GlobalTensor<float> expandedScaleTensor;
+        expandedScaleTensor.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(workspaceInfo.ptrMoeExpandedScale));
         GlobalTensor<int32_t> expandedRowIdxTensor;
         expandedRowIdxTensor.SetGlobalBuffer(expandedRowIdxGm);
         GlobalTensor<int32_t> windowTensor;
@@ -134,7 +137,9 @@ struct DispatchOneCore {
         }
 
         // Pass 2: quantize each row once, scatter to topK slots; slot->dest uses DataCopyPad (MTE3) for remote reads.
-        DataCopyExtParams xOutParams{1, static_cast<uint32_t>((cols + 32u) * sizeof(int8_t)), 0, 0, 0};
+        // Split source layout: dense int8 payload (stride cols) + a separate float scale row.
+        DataCopyExtParams xOutParams{1, static_cast<uint32_t>(cols * sizeof(int8_t)), 0, 0, 0};
+        DataCopyExtParams scaleOutParams{1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
         int64_t cachedRow = -1;
         {
             uint32_t done = 0;
@@ -175,7 +180,9 @@ struct DispatchOneCore {
                         }
                         cachedRow = srcRow;
                     }
-                    DataCopyPad(expandedXTensor[static_cast<int64_t>(dest) * (cols + 512)], rowI8, xOutParams);
+                    DataCopyPad(expandedXTensor[static_cast<int64_t>(dest) * cols], rowI8, xOutParams);
+                    LocalTensor<float> scaleLocal = rowI8[cols].template ReinterpretCast<float>();
+                    DataCopyPad(expandedScaleTensor[dest], scaleLocal, scaleOutParams);
                 }
                 DataCopyExtParams destOutParams{1, static_cast<uint32_t>(chunk * sizeof(int32_t)), 0, 0, 0};
                 DataCopyPad(expandedRowIdxTensor[done], destLocal, destOutParams);

@@ -12,8 +12,9 @@
 
 /*!
  * \file moe_gather_dynamic_mx_quant.h
- * \brief Dynamic MXFP8 gather stage, tilingKeys 13000/13010 (e4m3) and 14000/14010 (e5m2): fp8 payload followed
- *        by per-32-element e8m0 scales at Ceil(cols,256)*256 with row stride cols+512.
+ * \brief Dynamic MXFP8 gather stage, tilingKeys 13000/13010 (e4m3) and 14000/14010 (e5m2): split inter-rank output,
+ *        dense fp8 rows (stride cols) in expandedX and per-32-element e8m0 rows (stride Align32(ceil(cols/32))) in
+ *        expandedScale; the UB row still packs payload + tail at Ceil(cols,256)*256.
  * \note A5 only: quant:: MicroAPI exists under __DAV_C310__, so the class compiles out on A3, which never routes
  *       13000/14000. smoothType must be SMOOTH_NONE (the kernel traps otherwise). Rows whose expandedRowIdx is -1
  *       or at/after activateRows are skipped.
@@ -36,8 +37,9 @@ class MoeGatherDynamicMxQuant
 public:
     __aicore__ inline MoeGatherDynamicMxQuant(){};
     __aicore__ inline void Init(GM_ADDR inputX, GM_ADDR quantSmooth, GM_ADDR expandedRowIdx, GM_ADDR expandedX,
-                                GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
-                                GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert);
+                                GM_ADDR expandedScale, GM_ADDR workspace,
+                                const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                GM_ADDR sharedScale, bool sharedExpert);
     __aicore__ inline void Process();
 
 private:
@@ -54,6 +56,7 @@ private:
 
     GlobalTensor<T> inputXGm;
     GlobalTensor<int8_t> expandedXGm;
+    GlobalTensor<int8_t> expandedScaleGm_;
     GlobalTensor<int8_t> sharedAGm;
     GlobalTensor<int8_t> sharedScaleGm;
     GlobalTensor<int32_t> expandedRowIdxGm;
@@ -131,10 +134,10 @@ __aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::CopyOutXQuant1H(int64_t
     int64_t currentLoopStartRow = initialRow / this->k;
     int64_t currentLoopLastRow = (initialRow + this->currentLoopRows - 1) / this->k;
     DataCopyExtParams copyInParams{1, static_cast<uint32_t>(this->cols * sizeof(T)), 0, 0, 0};
-    // payload + e8m0 tail in one copy; tail starts at the 256B-aligned scaleUBOffset_.
+    // Inter-rank source is split: dense fp8 payload rows (stride cols) + e8m0 rows (stride scaleTailBytes).
     uint32_t scaleTailBytes = (this->mxScaleNum_ + 31U) / 32U * 32U;
-    uint32_t rowOutBytes = this->scaleUBOffset_ + scaleTailBytes;
-    DataCopyExtParams copyOutParams{1, rowOutBytes, 0, 0, 0};
+    DataCopyExtParams payloadParams{1, static_cast<uint32_t>(this->cols), 0, 0, 0};
+    DataCopyExtParams scaleParams{1, scaleTailBytes, 0, 0, 0};
 
     for (int64_t row = currentLoopStartRow; row <= currentLoopLastRow; row++) {
         LocalTensor<T> inLocal = inputXInQueue.AllocTensor<T>();
@@ -162,7 +165,8 @@ __aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::CopyOutXQuant1H(int64_t
             if (outIndex == -1 || outIndex >= this->activateRows) {
                 continue;
             }
-            DataCopyPad(expandedXGm[outIndex * cols_scale_], outLocal, copyOutParams);
+            DataCopyPad(expandedXGm[outIndex * this->cols], outLocal, payloadParams);
+            DataCopyPad(expandedScaleGm_[outIndex * scaleTailBytes], outLocal[this->scaleUBOffset_], scaleParams);
         }
         inputXInQueue.FreeTensor(inLocal);
         inputXOutQueue.FreeTensor(outLocal);
@@ -171,12 +175,11 @@ __aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::CopyOutXQuant1H(int64_t
 }
 
 template <typename T, typename FP8T>
-__aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::Init(GM_ADDR inputX, GM_ADDR quantSmooth,
-                                                              GM_ADDR expandedRowIdx, GM_ADDR expandedX,
-                                                              GM_ADDR workspace,
-                                                              const MoeInitRoutingQuantTilingData *tilingData,
-                                                              TPipe *tPipe, GM_ADDR sharedA, GM_ADDR sharedScale,
-                                                              bool sharedExpert)
+__aicore__ inline void
+MoeGatherDynamicMxQuant<T, FP8T>::Init(GM_ADDR inputX, GM_ADDR quantSmooth, GM_ADDR expandedRowIdx, GM_ADDR expandedX,
+                                       GM_ADDR expandedScale, GM_ADDR workspace,
+                                       const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                       GM_ADDR sharedScale, bool sharedExpert)
 {
     (void)workspace;
     this->pipe = tPipe;
@@ -209,6 +212,7 @@ __aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::Init(GM_ADDR inputX, GM
 
     inputXGm.SetGlobalBuffer((__gm__ T *)inputX);
     expandedXGm.SetGlobalBuffer((__gm__ int8_t *)expandedX);
+    expandedScaleGm_.SetGlobalBuffer((__gm__ int8_t *)expandedScale);
     expandedRowIdxGm.SetGlobalBuffer(
         (__gm__ int32_t *)expandedRowIdx + this->blockIdx * this->gatherOutTilingData->perCoreRows,
         Align(this->coreRows, sizeof(int32_t)));
@@ -220,7 +224,7 @@ __aicore__ inline void MoeGatherDynamicMxQuant<T, FP8T>::Init(GM_ADDR inputX, GM
     pipe->InitBuffer(inputXInQueue, BUFFER_NUM, align256(2 * AlignBytes(this->cols, sizeof(T))));
     // calc buffer carves maxExp (mxScaleNum uint16) + halfScale (cols uint16); cols*4B covers both.
     pipe->InitBuffer(calcQueue, 1, align256(AlignBytes(this->cols, sizeof(float))));
-    // row out buffer: fp8 payload + 256B-aligned e8m0 tail, stride cols+512 covers it (as int8 row).
+    // row out buffer: fp8 payload + 256B-aligned e8m0 tail packed in UB (GM writes split); sized cols+512.
     pipe->InitBuffer(inputXOutQueue, 1, AlignBytes(this->cols_scale_, sizeof(int8_t)));
 
     // Shared-expert mirror: the shared GMM1 consumes the same MX quantization, so rows land in dense slabs.

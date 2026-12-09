@@ -13,8 +13,9 @@
 
 /*!
  * \file moe_fullload_dynamic_mx_quant.h
- * \brief MXFP8 full-load route, tilingKey 23000 (e4m3) / 24000 (e5m2): fp8 payload followed by per-32-element e8m0
- *        scales located at Ceil(cols,256)*256 with row stride cols+512.
+ * \brief MXFP8 full-load route, tilingKey 23000 (e4m3) / 24000 (e5m2): dense fp8 rows in expandedX (stride cols)
+ *        plus separate e8m0 scale rows in expandedScale (stride Align32(Ceil(cols,32))); the UB row keeps its
+ *        scale tail at Ceil(cols,256)*256.
  * \note A5 only: quant:: MicroAPI exists under __DAV_C310__, so the class compiles out on A3, which never routes
  *       23000/24000. Reached only when IsFullLoad() is true.
  */
@@ -36,10 +37,11 @@ class MoeFullLoadDynamicMxQuant : public MoeSortBase
 {
 public:
     __aicore__ inline MoeFullLoadDynamicMxQuant(){};
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
-                                GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth, GM_ADDR dynamicQuantScale,
-                                GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
-                                GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert);
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedScale,
+                                GM_ADDR expandedRowIdx, GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
+                                GM_ADDR dynamicQuantScale, GM_ADDR workspace,
+                                const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                GM_ADDR sharedScale, bool sharedExpert);
     __aicore__ inline void Process();
 
 private:
@@ -84,6 +86,7 @@ private:
     GlobalTensor<float> quantSmoothGm;
 
     GlobalTensor<int8_t> expandedXGm_;
+    GlobalTensor<int8_t> expandedScaleGm_;
     GlobalTensor<int8_t> sharedAGm_;
     GlobalTensor<int8_t> sharedScaleGm_;
     bool mirrorShared_ = false;
@@ -292,10 +295,10 @@ __aicore__ inline void MoeFullLoadDynamicMxQuant<T, FP8T>::CopyOutXQuant1H()
 
     DataCopyExtParams dataXCopyParams{1, static_cast<uint32_t>(this->cols_ * sizeof(T)), 0, 0, 0};
     DataCopyExtParams smoothCopyParams{1, static_cast<uint32_t>(this->cols_ * sizeof(float)), 0, 0, 0};
-    // payload + e8m0 tail in one copy; tail starts at the 256B-aligned scaleUBOffset_.
+    // Split GM source: dense fp8 payload rows (stride cols) + separate e8m0 scale rows (stride scaleTailBytes).
     uint32_t scaleTailBytes = (mxScaleNum_ + 31U) / 32U * 32U; // Align32, self-contained arithmetic
-    uint32_t rowOutBytes = scaleUBOffset_ + scaleTailBytes;
-    DataCopyExtParams intriParams{1, rowOutBytes, 0, 0, 0};
+    DataCopyExtParams payloadParams{1, static_cast<uint32_t>(this->cols_), 0, 0, 0};
+    DataCopyExtParams scaleParams{1, scaleTailBytes, 0, 0, 0};
 
     LocalTensor<float> smoothLocal;
     if (smoothType == 1) {
@@ -332,7 +335,8 @@ __aicore__ inline void MoeFullLoadDynamicMxQuant<T, FP8T>::CopyOutXQuant1H()
             if (outIndex == -1 || outIndex >= this->activateRows_) {
                 continue;
             }
-            DataCopyPad(expandedXGm_[outIndex * this->cols_scale_], outLocal, intriParams);
+            DataCopyPad(expandedXGm_[outIndex * this->cols_], outLocal, payloadParams);
+            DataCopyPad(expandedScaleGm_[outIndex * scaleTailBytes], outLocal[this->scaleUBOffset_], scaleParams);
         }
 
         xCopyInQueue_.FreeTensor(xLocal);
@@ -343,11 +347,11 @@ __aicore__ inline void MoeFullLoadDynamicMxQuant<T, FP8T>::CopyOutXQuant1H()
 
 template <typename T, typename FP8T>
 __aicore__ inline void
-MoeFullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
-                                         GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
+MoeFullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedScale,
+                                         GM_ADDR expandedRowIdx, GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
                                          GM_ADDR dynamicQuantScale, GM_ADDR workspace,
-                                         const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
-                                         GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert)
+                                         const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                         GM_ADDR sharedScale, bool sharedExpert)
 {
     // MX consumes the block scale in-row; dynamicQuantScale is unused, kept for signature parity with int8 siblings.
     (void)dynamicQuantScale;
@@ -382,6 +386,7 @@ MoeFullLoadDynamicMxQuant<T, FP8T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR e
     expertIdxGm_.SetGlobalBuffer((__gm__ int32_t *)expertIdx, this->tileLength);
 
     expandedXGm_.SetGlobalBuffer((__gm__ int8_t *)expandedX);
+    expandedScaleGm_.SetGlobalBuffer((__gm__ int8_t *)expandedScale);
     expandedRowIdxGm_.SetGlobalBuffer((__gm__ int32_t *)expandedRowIdx, this->tileLength);
     if (this->expertTokensCountOrCumsumFlag > 0) {
         expertTokensCountOrCumsumGm.SetGlobalBuffer((__gm__ int32_t *)expertTokensCountOrCumsum,

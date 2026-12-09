@@ -28,10 +28,11 @@ class MoeFullLoadDynamicInt8Quant : public MoeSortBase
 {
 public:
     __aicore__ inline MoeFullLoadDynamicInt8Quant(){};
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
-                                GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth, GM_ADDR dynamicQuantScale,
-                                GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
-                                GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert);
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedScale,
+                                GM_ADDR expandedRowIdx, GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
+                                GM_ADDR dynamicQuantScale, GM_ADDR workspace,
+                                const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                GM_ADDR sharedScale, bool sharedExpert);
     __aicore__ inline void Process();
 
 private:
@@ -73,6 +74,7 @@ private:
     GlobalTensor<float> quantSmoothGm;
 
     GlobalTensor<int8_t> expandedXGm_;
+    GlobalTensor<float> expandedScaleGm_;
     // Shared expert (approach B): mirror each routed token's int8 row and scale into shared-A.
     GlobalTensor<int8_t> sharedAGm_;
     GlobalTensor<float> sharedScaleGm_;
@@ -286,7 +288,8 @@ __aicore__ inline void MoeFullLoadDynamicInt8Quant<T>::CopyOutXQuant1H()
 
     DataCopyExtParams dataXCopyParams{1, static_cast<uint32_t>(this->cols_ * sizeof(T)), 0, 0, 0};
     DataCopyExtParams smoothCopyParams{1, static_cast<uint32_t>(this->cols_ * sizeof(float)), 0, 0, 0};
-    DataCopyExtParams intriParams{1, static_cast<uint32_t>((this->cols_ + BLOCK_BYTES) * sizeof(int8_t)), 0, 0, 0};
+    DataCopyExtParams payloadParams{1, static_cast<uint32_t>(this->cols_), 0, 0, 0};
+    DataCopyExtParams scaleParams{1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
 
     LocalTensor<float> smoothLocal;
     if (smoothType == 1) {
@@ -323,7 +326,9 @@ __aicore__ inline void MoeFullLoadDynamicInt8Quant<T>::CopyOutXQuant1H()
             if (outIndex == -1 || outIndex >= this->activateRows_) {
                 continue;
             }
-            DataCopyPad(expandedXGm_[outIndex * this->cols_scale_], outLocal, intriParams);
+            DataCopyPad(expandedXGm_[outIndex * this->cols_], outLocal, payloadParams);
+            DataCopyPad(expandedScaleGm_[outIndex], outLocal[this->cols_].template ReinterpretCast<float>(),
+                        scaleParams);
         }
 
         xCopyInQueue_.FreeTensor(xLocal);
@@ -341,10 +346,11 @@ __aicore__ inline void MoeFullLoadDynamicInt8Quant<T>::CopyOutXQuant1H()
 
 template <typename T>
 __aicore__ inline void
-MoeFullLoadDynamicInt8Quant<T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedRowIdx,
-                                     GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth, GM_ADDR dynamicQuantScale,
-                                     GM_ADDR workspace, const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe,
-                                     GM_ADDR sharedA, GM_ADDR sharedScale, bool sharedExpert)
+MoeFullLoadDynamicInt8Quant<T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expandedX, GM_ADDR expandedScale,
+                                     GM_ADDR expandedRowIdx, GM_ADDR expertTokensCountOrCumsum, GM_ADDR quantSmooth,
+                                     GM_ADDR dynamicQuantScale, GM_ADDR workspace,
+                                     const MoeInitRoutingQuantTilingData *tilingData, TPipe *tPipe, GM_ADDR sharedA,
+                                     GM_ADDR sharedScale, bool sharedExpert)
 {
     this->gatherOutTilingData_ = &(tilingData->gatherOutComputeParamsOp);
     // this->blockIdx_ = GetBlockIdx();
@@ -375,6 +381,7 @@ MoeFullLoadDynamicInt8Quant<T>::Init(GM_ADDR x, GM_ADDR expertIdx, GM_ADDR expan
     expertIdxGm_.SetGlobalBuffer((__gm__ int32_t *)expertIdx, this->tileLength);
 
     expandedXGm_.SetGlobalBuffer((__gm__ int8_t *)expandedX);
+    expandedScaleGm_.SetGlobalBuffer((__gm__ float *)expandedScale);
     expandedRowIdxGm_.SetGlobalBuffer((__gm__ int32_t *)expandedRowIdx, this->tileLength);
     if (this->expertTokensCountOrCumsumFlag > 0) {
         // dropless
