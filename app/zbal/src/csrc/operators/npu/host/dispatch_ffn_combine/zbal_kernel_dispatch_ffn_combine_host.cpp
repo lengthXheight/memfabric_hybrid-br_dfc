@@ -430,6 +430,8 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     }
     // Dispatch-ready handshake: one 32B flag block per plan group (device WorkspaceInfo tail).
     const size_t dispatchReadySize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 8 * sizeof(uint32_t));
+    // Weight-ready counters (foreign-slab barrier), same shape as dispatch-ready; mirrors device/adaptor walk.
+    const size_t weightReadySize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 8 * sizeof(uint32_t));
     // Row-chunk ready counters: one 32B block per (plan group, 1024-row chunk); allocated only when balancing.
     const size_t dispatchChunkSize =
         info.balance != 0 ? zbal::dfc::Align512(zbal::dfc::DfcDispatchChunkBytes(maxOutputSize, planListCap)) : 0;
@@ -458,7 +460,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
                           ptrCombineOutputSize + planExpertListSize + planListCumsumSize + planEntrySrcCntSize +
                           planEntrySrcOffSize + planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size +
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
-                          dispatchChunkSize + swigluDoneSize + sharedRegionSize;
+                          weightReadySize + dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (info.combineRelayEnabled != 0) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + slotCnt);
     }

@@ -203,6 +203,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
         balance ? Align512(zbal::dfc::DfcDispatchChunkBytes(maxOutputSizeU, planListCap)) : 0;
     // Dispatch-ready handshake: one 32B flag block per plan group.
     size_t dispatchReadySize = Align512(planListCap * 8 * sizeof(uint32_t));
+    size_t weightReadySize = Align512(planListCap * 8 * sizeof(uint32_t));
     // SwiGLU-chunk counters, then the per-AIC GMM2 progress slots.
     size_t swigluDoneSize = Align512(static_cast<size_t>(zbal::dfc::DFC_SWIGLU_DONE_BYTES)) +
                             Align512(static_cast<size_t>(zbal::dfc::DfcGmm2ProgressBytes(launchedAic)));
@@ -227,7 +228,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
                           ptrCombineOutputSize + planExpertListSize + planListCumsumSize + planEntrySrcCntSize +
                           planEntrySrcOffSize + planKeepRowsSize + planMetaSize + slotW1Size + slotS1Size + slotW2Size +
                           slotS2Size + w2Gmm1StageSize + w2ArriveSize + planGmScratchSize + dispatchReadySize +
-                          dispatchChunkSize + swigluDoneSize + sharedRegionSize;
+                          weightReadySize + dispatchChunkSize + swigluDoneSize + sharedRegionSize;
     if (combineRelayEnabled) {
         cocWorkspace += zbal::dfc::DfcRelayLayout(EP).Bytes(expertPerRank + static_cast<uint32_t>(slotsU));
     }

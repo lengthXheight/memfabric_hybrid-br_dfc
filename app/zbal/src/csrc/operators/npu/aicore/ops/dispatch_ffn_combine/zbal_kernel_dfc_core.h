@@ -582,6 +582,11 @@ private:
         return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrDispatchReady);
     }
 
+    CATLASS_DEVICE __gm__ int32_t *WeightReadyAddr() const
+    {
+        return reinterpret_cast<__gm__ int32_t *>(workspaceInfo.ptrWeightReady);
+    }
+
     // AIC: this core's GMM2 progress slot (rounds retired); one cache line per launched AIC core.
     CATLASS_DEVICE __gm__ uint32_t *Gmm2ProgressAddr() const
     {
@@ -797,6 +802,13 @@ private:
         AddReadyBlock(DispatchReadyAddr() + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS, 1);
     }
 
+    // Weight-slab ready: every lane bumps after its foreign-weight copy slice (non-workers bump too), so the counter
+    // reaching epilogueCoreNum proves the whole slab landed. Decoupled from dispatch-ready (token-ready).
+    CATLASS_DEVICE void AddWeightReady(uint32_t group)
+    {
+        AddReadyBlock(WeightReadyAddr() + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS, 1);
+    }
+
     // Row-chunk ready blocks: one per DFC_DISPATCH_CHUNK_ROWS rows of a plan group, laid out group-major.
     CATLASS_DEVICE __gm__ int32_t *DispatchChunkAddr(Params const &params, uint32_t group, uint32_t chunk) const
     {
@@ -871,6 +883,17 @@ private:
         __gm__ uint32_t *cnt = reinterpret_cast<__gm__ uint32_t *>(DispatchReadyAddr()) +
                                static_cast<int64_t>(group) * DFC_READY_FLAG_INTS;
         // epilogueCoreNum carries the AIV lane count, so it is the exact number of bumps this group needs.
+        const uint32_t want = params.epilogueCoreNum;
+        while (ReadWorkspaceFlag(cnt) != want) {
+            SPIN_WAIT_CYCLES();
+        }
+    }
+
+    // AIV prologue: block until every lane's foreign-weight copy slice landed (slab complete), independent of tokens.
+    CATLASS_DEVICE void WaitWeightReady(Params const &params, uint32_t group) const
+    {
+        __gm__ uint32_t *cnt =
+            reinterpret_cast<__gm__ uint32_t *>(WeightReadyAddr()) + static_cast<int64_t>(group) * DFC_READY_FLAG_INTS;
         const uint32_t want = params.epilogueCoreNum;
         while (ReadWorkspaceFlag(cnt) != want) {
             SPIN_WAIT_CYCLES();
@@ -3601,9 +3624,9 @@ private:
                 AddDispatchReady(listIdx);
             }
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
-            // Defer the token drain so the FP4 weight pack overlaps the UDMA transfer. Skipped when the weight
-            // slab itself rides UDMA (its ready counter is bumped only after the pull) or chunk release is active.
-            udmaAsyncArmed_ = params.dispatchUdma && kIsW4A8 && !chunkRelease && !usedWeightUdma;
+            // Cross-group pipeline: post this group's token UDMA, run the previous group's FP4 prologue while it
+            // transfers, then drain. Weight-ready is a separate signal, so foreign groups pipeline too.
+            udmaAsyncArmed_ = params.dispatchUdma && kIsW4A8;
 #endif
             for (uint32_t index = pull.firstPeer; index < R; index += pull.peerStride) {
                 const uint32_t peer = pull.PeerAt(index, R);
@@ -3638,27 +3661,31 @@ private:
 #if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
             if constexpr (kIsW4A8) {
                 if (params.dispatchUdma) {
-                    if (udmaTokenPending_) {
-                        // FP4 weight pack runs while the token UDMA is in flight; drain after, then release the group.
-                        OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
-                        FinishTokenRowsUdma(params);
-                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                        AddDispatchReady(listIdx);
-                    } else {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
-                        if (!weightReadyEarly) {
-                            AddDispatchReady(listIdx);
-                        }
-                        if (usedWeightUdma) {
-                            WaitDispatchReady(params, listIdx);
-                        }
-                        OfficialLegs::ProduceW4A8Weight(*this, params, listIdx, false, rowBase, prologueStartCore);
+                    // Foreign weight slab ready: every lane bumps after its copy slice (decoupled from token-ready).
+                    if (PlanSlot(params, listIdx) >= 0) {
+                        AddWeightReady(listIdx);
                     }
-                    udmaAsyncArmed_ = false;
+                    // Previous group's FP4 prologue runs while this group's token UDMA is in flight. It waits only
+                    // weight-ready (slab), never dispatch-ready, so there is no cycle back to this lane's token bump.
+                    if (pendingLocal != ~0U) {
+                        if (PlanSlot(params, pendingLocal) >= 0) {
+                            WaitWeightReady(params, pendingLocal);
+                        }
+                        OfficialLegs::ProduceW4A8Weight(*this, params, pendingLocal, false, pendingLocalRow,
+                                                        prologueStartCore);
+                    }
+                    // This group's tokens landed: drain, then publish token-ready. dispatch-ready is purely token
+                    // readiness now; the AIC GMM1 start gate is satisfied before this group's prologue (next iter).
+                    FinishTokenRowsUdma(params);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+                    AddDispatchReady(listIdx);
                     RelayDispatchNotify(params, listIdx);
                     DumpDispatchTokenCount(params, listIdx, rowBase);
+                    // Defer this group's prologue to the next iteration; the tail group is flushed after the loop.
+                    pendingLocal = listIdx;
+                    pendingLocalRow = rowBase;
+                    udmaAsyncArmed_ = false;
                     continue;
                 }
             }
@@ -3709,6 +3736,18 @@ private:
             }
 #endif
         }
+#if defined(ZBAL_ASCEND_NPU_A5) && CATLASS_ARCH == 3510
+        // Pipeline tail: flush the last group's deferred prologue (its token UDMA already drained in the loop).
+        if constexpr (kIsW4A8) {
+            if (params.dispatchUdma && pendingLocal != ~0U) {
+                if (PlanSlot(params, pendingLocal) >= 0) {
+                    WaitWeightReady(params, pendingLocal);
+                }
+                OfficialLegs::ProduceW4A8Weight(*this, params, pendingLocal, false, pendingLocalRow, prologueStartCore);
+                pendingLocal = ~0U;
+            }
+        }
+#endif
         RelayDispatchDrain(params, groups);
         // Tag 2 reports this AIV's foreign weight slices for the launch.
         if (weightCnt != 0 || (coreIdx == 0 && params.profBuf != nullptr)) {
@@ -3782,6 +3821,14 @@ private:
             for (uint32_t off = 0; off < readyInts; off += kZeroChunk) {
                 const uint32_t remain = readyInts - off;
                 AscendC::DataCopy(readyGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
+            }
+
+            // Weight-ready counters: same shape, zero every launch for the foreign-slab barrier.
+            AscendC::GlobalTensor<int32_t> weightReadyGm;
+            weightReadyGm.SetGlobalBuffer(WeightReadyAddr());
+            for (uint32_t off = 0; off < readyInts; off += kZeroChunk) {
+                const uint32_t remain = readyInts - off;
+                AscendC::DataCopy(weightReadyGm[off], zeroUb, remain > kZeroChunk ? kZeroChunk : remain);
             }
 
             // Row-chunk ready counters: zero every launch so the AIC's row-sum wait is fresh.
@@ -5526,6 +5573,10 @@ private:
         // Dispatch-ready handshake (AIV -> AIC): one counter per plan group.
         GM_ADDR ptrDispatchReady;
 
+        // Weight-ready handshake (AIV -> AIV prologue): one counter per plan group, decoupled from dispatch-ready so
+        // the token UDMA can be reordered independently of the foreign weight-slab barrier.
+        GM_ADDR ptrWeightReady;
+
         // Row-chunk handshake (AIV -> AIC): one 32B ready block per 1024-row chunk of each plan group.
         GM_ADDR ptrDispatchChunks;
 
@@ -5781,6 +5832,14 @@ private:
             // Dispatch-ready counters: one counter per plan group. Must mirror the host
             // CalcDispatchFFNCombineWorkspaceSize tail and the adaptor size walk.
             ptrDispatchReady = params.ptrWorkspace + workspaceOffset;
+            {
+                const int64_t listCap =
+                    static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
+                workspaceOffset += DfcAlign512(listCap * DFC_READY_FLAG_INTS * static_cast<int64_t>(sizeof(uint32_t)));
+            }
+
+            // Weight-ready counters mirror the dispatch-ready block; must match host/adaptor sizing.
+            ptrWeightReady = params.ptrWorkspace + workspaceOffset;
             {
                 const int64_t listCap =
                     static_cast<int64_t>(params.expertPerRank) + static_cast<int64_t>(params.balanceSlots);
