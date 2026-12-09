@@ -8,6 +8,8 @@ minutes at hundreds of experts, while the torch path is a single pass over the s
 bandwidth. ``self_check_fp4`` proves the two agree bit for bit.
 """
 
+import os
+
 import numpy as np
 import torch
 
@@ -215,7 +217,13 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
         packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
         if nz:
             # Write directly into the final slab while keeping the ABI shape and byte count.
-            payload[i].view(k // 32, n, 16).copy_(weight4bit_nz_view(packed.unsqueeze(0))[0])
+            dst_nz = payload[i].view(k // 32, n, 16)
+            src_nz = weight4bit_nz_view(packed.unsqueeze(0))[0]
+            if os.environ.get("ZBAL_FP4_DEBUG", "") not in ("", "0") and i == 0:
+                print(f"[fp4] k={k} n={n} payload={tuple(payload.shape)} packed={tuple(packed.shape)} "
+                      f"dst={tuple(dst_nz.shape)}{dst_nz.stride()} src={tuple(src_nz.shape)}{src_nz.stride()}",
+                      flush=True)
+            dst_nz.copy_(src_nz)
         else:
             payload[i] = packed
         scales[i] = scale.reshape(n * kb_pad)
