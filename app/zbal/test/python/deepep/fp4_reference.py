@@ -174,7 +174,8 @@ def fp4_roundtrip(mat, axis):
     """
     out = torch.empty(mat.shape, dtype=torch.float32, device=mat.device)
     for i in range(mat.shape[0]):
-        _, _, deq = quantize_fp4_t(mat[i].detach().float(), axis)
+        # mat[i] is one expert, so the K axis moved from `axis` to `axis - 1` once the leading dim is gone.
+        _, _, deq = quantize_fp4_t(mat[i].detach().float(), axis - 1)
         out[i] = deq
     return out
 
@@ -214,7 +215,8 @@ def prepare_w1_fp4(weights, channel_scales, check_exact=False, payload=None, sca
                          f"scales={tuple(scales.shape)}, expected ({nle}, {n}, {k // 2})/({nle}, {n * kb_pad})")
     for i in range(nle):
         values = weights[i].float() * channel_scales[i].unsqueeze(0)
-        packed, scale, deq = quantize_fp4_t(values, 1, need_deq=check_exact)
+        # One expert is [K, N]: K is axis 0 here (it is axis 1 on the [nle, K, N] bank).
+        packed, scale, deq = quantize_fp4_t(values, 0, need_deq=check_exact)
         if nz:
             # Write directly into the final slab while keeping the ABI shape and byte count.
             dst_nz = payload[i].view(k // 32, n, 16)
