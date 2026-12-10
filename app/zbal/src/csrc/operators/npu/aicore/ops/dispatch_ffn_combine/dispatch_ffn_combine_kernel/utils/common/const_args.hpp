@@ -26,14 +26,13 @@ constexpr static int32_t UB_ALIGN = 32;
 //   SwiGLU -> GMM2   : AIV retired the activated rows of one half; AIC waits before GMM2 reads them. Two per launch.
 //   GMM2 -> Combine  : AIC retired one group's C2; AIV waits before combining those rows. Per group, on one of two
 //                      channels: MX prefill (including Combine Relay) and W2 offload publish per-AIC workspace
-//                      progress slots. Other paths wait on the bank stripes below.
+//                      progress slots. On 3510, INT8 and per-core MX8 recycle mode-4 credits every five nonempty
+//                      groups. W4A8 and 2201 use the reverse-ack bank stripes below when not using GM.
 //
 // The two per-half boundaries fire a fixed two times per launch, so they take a plain id and never need an ack. The
-// GMM2 -> Combine and shared-expert quant boundaries use the reverse ack on 2201: the consumer acks on the *_RV id
-// every DFC_FLAG_REVERSE_DEPTH rounds and the producer's hardware counter restarts (the CANN GMM MAX_REVERSE_DEPTH
-// pattern), so one pair covers any round count. Their sets must stay 1:1 with the waits or the grid hangs.
-// 3510 replaces the group boundaries with mode-4 lanes (DFC_MODE4_LANE_IDS below) and keeps the ids below only for
-// the 2201 build.
+// For the reverse-ack channels, the consumer acks on the reverse ID every DFC_FLAG_REVERSE_DEPTH rounds and the
+// producer's hardware counter restarts (the CANN GMM MAX_REVERSE_DEPTH pattern). Sets and waits must match 1:1.
+// 3510 INT8 and MX8 use mode-4 lanes (DFC_MODE4_LANE_IDS below) for hardware group notifications.
 constexpr uint16_t DFC_DISPATCH_START_FLAG_ID = 11;  // AIV published the launch stamp -> AIC GMM1 may start
 constexpr uint16_t DFC_GMM1_SWIGLU_FLAG_ID = 12;    // AIC GMM1 half retired -> AIV SwiGLU
 constexpr uint16_t DFC_SWIGLU_GMM2_FLAG_ID = 13;    // AIV SwiGLU half retired -> AIC GMM2
@@ -71,12 +70,13 @@ constexpr uint16_t DFC_DISPATCH_BANK_IDS_OFF[DFC_DISPATCH_BANK_PAIRS_OFF][2] = {
 };
 
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-// Mode-4 lanes used by the DFC stage notifications. One lane owns 15 credits per launch, so a boundary never
-// needs a reverse ack. Ids 1/17 are taken by DataCopy(GM->L1) and 8/24 by the W4A8 catlass block sync. The
-// two directions use independent counters on the AIC/AIV, so one numeric id may serve an AIV->AIC and an
-// AIC->AIV boundary at the same time.
+// Mode-4 lanes used by DFC stage notifications. IDs 1/17 are taken by DataCopy(GM->L1), 8/24 by the W4A8 catlass
+// block sync, and 14/30 by the Combine ACK. The two directions have independent counters on the AIC/AIV.
 constexpr uint16_t DFC_MODE4_LANE_IDS[] = {0, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13};
 constexpr uint32_t DFC_MODE4_LANE_COUNT = sizeof(DFC_MODE4_LANE_IDS) / sizeof(DFC_MODE4_LANE_IDS[0]);
+constexpr uint32_t DFC_COMBINE_CREDITS = DFC_FLAG_REVERSE_DEPTH - 1;
+constexpr uint32_t DFC_COMBINE_ACK_INTERVAL = 5;
+static_assert(DFC_COMBINE_ACK_INTERVAL > 0 && DFC_COMBINE_ACK_INTERVAL <= DFC_COMBINE_CREDITS);
 #endif
 
 // Relay notify lag L: a lane finishes pulling group g first and only notifies (g - L) afterwards, so the global

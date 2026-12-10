@@ -40,6 +40,7 @@
 #include "zbal_kernel_dfc_comm.h"
 #include "zbal_kernel_trace.h"
 #include "zbal_kernel_udma_data_op.h"
+#include "dispatch_ffn_combine_kernel/utils/common/combine_flag_bank.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/const_args.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/layout3d.hpp"
 #include "dispatch_ffn_combine_kernel/utils/common/swiglu_chunks.hpp"
@@ -238,7 +239,7 @@ public:
         uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceGatePermille = 1100; // Phase-1 hotness gate, permille of the mean
-        // A5 mode-4 notification lanes (ignored on 2201): rounds inside laneCount*15 use hardware flags, else GM.
+        // A5 mode-4 layout: Dispatch lane count and offsets of the low-count stage notifications.
         uint32_t laneCountDispatch = 0;
         uint32_t laneCountCombine = 0;
         uint32_t laneGmMask = 0;
@@ -362,6 +363,13 @@ public:
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_WAIT);
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         GMM2(params);
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if constexpr (!kIsW4A8) {
+            if (!UseGmm2ProgressSlots(params)) {
+                combineFlags_.DrainAcks();
+            }
+        }
+#endif
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_GMM2_RUN);
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_KERNEL_ALL);
     }
@@ -397,30 +405,27 @@ private:
         }
     }
 
+    CATLASS_DEVICE void InitCombineReverseFlags(Params const &params)
+    {
+        if (!UseGmm2ProgressSlots(params)) {
+            for (uint32_t stripe = 0; stripe < DFC_COMBINE_BANK_PAIRS; ++stripe) {
+                uint16_t dataId = 0;
+                uint16_t ackId = 0;
+                DfcBankPair(DFC_COMBINE_BANK_IDS, stripe, dataId, ackId);
+                combineFlags_[stripe] = ReverseFlag(dataId, ackId);
+            }
+        }
+    }
+
     CATLASS_DEVICE void initBuffer(Params const &params)
     {
         workspaceInfo = WorkspaceInfo(params);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-        // W4A8 keeps the reverse-ack combine channel on 3510; the mode-4 lane rewrite is MX8/int8-only.
         if constexpr (kIsW4A8) {
-            if (!UseGmm2ProgressSlots(params)) {
-                for (uint32_t stripe = 0; stripe < DFC_COMBINE_BANK_PAIRS; ++stripe) {
-                    uint16_t data_id = 0;
-                    uint16_t ack_id = 0;
-                    DfcBankPair(DFC_COMBINE_BANK_IDS, stripe, data_id, ack_id);
-                    combineFlags_[stripe] = ReverseFlag(data_id, ack_id);
-                }
-            }
+            InitCombineReverseFlags(params);
         }
 #else
-        if (!UseGmm2ProgressSlots(params)) {
-            for (uint32_t stripe = 0; stripe < DFC_COMBINE_BANK_PAIRS; ++stripe) {
-                uint16_t data_id = 0;
-                uint16_t ack_id = 0;
-                DfcBankPair(DFC_COMBINE_BANK_IDS, stripe, data_id, ack_id);
-                combineFlags_[stripe] = ReverseFlag(data_id, ack_id);
-            }
-        }
+        InitCombineReverseFlags(params);
 #endif
         if (UseDispatchFlagBank(params)) {
             for (uint32_t stripe = 0; stripe < DispatchBankPairs(params); ++stripe) {
@@ -1082,30 +1087,26 @@ private:
         return W2WorkLaneIdx(params) < params.combineLanes;
     }
 
-    // AIC: one GMM2 round retired. No AIC-side barrier can order a single-core publish (SyncAll<true> is isAIVOnly),
-    // so the slot channel has every core publish its own progress; the flag channel counts the sets per core.
-    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group)
+    // GM progress and reverse flags include empty groups. The ACK5 bank advances only for nonempty groups.
+    CATLASS_DEVICE void ReleaseGmm2Group(Params const &params, uint32_t group, bool notify = true)
     {
-#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-        if constexpr (kIsW4A8) {
-            AscendC::PipeBarrier<PIPE_FIX>();
-            Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(combineFlags_[group % DFC_COMBINE_BANK_PAIRS]);
-        } else if (UseGmm2ProgressSlots(params) || group >= params.laneCountCombine * DFC_LANE_DEPTH) {
-            PublishGmm2Retired(group + 1);
-        } else {
-            AscendC::PipeBarrier<PIPE_FIX>();
-            const uint16_t lane = DFC_MODE4_LANE_IDS[group / DFC_LANE_DEPTH];
-            AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(lane);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(static_cast<uint16_t>(lane + 16));
-        }
-#else
         if (UseGmm2ProgressSlots(params)) {
             PublishGmm2Retired(group + 1);
-        } else {
+            return;
+        }
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+        if constexpr (!kIsW4A8) {
+            if (notify) {
+                AscendC::PipeBarrier<PIPE_FIX>();
+                combineFlags_.Set();
+            }
+        } else
+#endif
+        {
+            (void)notify;
             AscendC::PipeBarrier<PIPE_FIX>();
             Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>(combineFlags_[group % DFC_COMBINE_BANK_PAIRS]);
         }
-#endif
     }
 
     // AIC: block until SwiGLU has published the chunk covering needRow rows. A group may neither read a permuted row
@@ -1229,9 +1230,9 @@ private:
         }
     }
 
-    // One wait per group, on whichever channel this TU uses: the slots need every AIC core past the round, the flag
-    // consumes one round per core set, and syncLoopIdx keeps the cursor monotone across calls.
-    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx)
+    // The cursor advances by plan group. The ACK5 bank advances only when the producer set a flag.
+    CATLASS_DEVICE void CombineWaitGmm2Group(Params const &params, uint32_t targetGroup, int32_t &syncLoopIdx,
+                                            bool notify = true)
     {
         if (syncLoopIdx > static_cast<int32_t>(targetGroup)) {
             return;
@@ -1244,33 +1245,20 @@ private:
 #endif
         } else {
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
-            if constexpr (kIsW4A8) {
+            if constexpr (!kIsW4A8) {
+                if (notify) {
+                    combineFlags_.Wait();
+                }
+            } else
+#endif
+            {
+                (void)notify;
                 while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
                     const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
                     Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(combineFlags_[stripe]);
                     ++syncLoopIdx;
                 }
-            } else {
-                const uint32_t laneCap = params.laneCountCombine * DFC_LANE_DEPTH;
-                while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
-                    const uint32_t group = static_cast<uint32_t>(syncLoopIdx);
-                    if (group < laneCap) {
-                        // The AIC sets lane and lane+16; each AIV subblock waits its own id.
-                        AscendC::CrossCoreWaitFlag<0x4, PIPE_S>(DFC_MODE4_LANE_IDS[group / DFC_LANE_DEPTH]);
-                    } else {
-                        // Tail: the AIC publishes per-core progress instead of setting a lane.
-                        WaitGmm2Retired(params, group + 1U);
-                    }
-                    ++syncLoopIdx;
-                }
             }
-#else
-            while (syncLoopIdx <= static_cast<int32_t>(targetGroup)) {
-                const uint32_t stripe = static_cast<uint32_t>(syncLoopIdx) % DFC_COMBINE_BANK_PAIRS;
-                Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>(combineFlags_[stripe]);
-                ++syncLoopIdx;
-            }
-#endif
         }
         syncLoopIdx = static_cast<int32_t>(targetGroup) + 1;
     }
@@ -1654,7 +1642,7 @@ private:
                                       static_cast<uint64_t>(preCurrentmSum), eid2, static_cast<uint64_t>(slot2 + 1));
             startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
             // Drain the fixpipe, then retire this round on this TU's GMM2->Combine channel.
-            ReleaseGmm2Group(params, groupIdx);
+            ReleaseGmm2Group(params, groupIdx, currentM != 0);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * permStride;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;
@@ -5512,21 +5500,15 @@ private:
 #endif
         for (uint32_t groupIdx = 0; groupIdx < groups; ++groupIdx) {
             uint32_t relay_begin = relay_end;
-            uint32_t currentExpertM = PlanGroupM(params, groupIdx);
-            if (preSrcExpertSum >= params.maxOutputSize) {
-                currentExpertM = 0;
-            } else if (preSrcExpertSum + currentExpertM > params.maxOutputSize) {
-                currentExpertM = params.maxOutputSize - preSrcExpertSum;
-            }
-            // Wait this group's GMM2 round before touching C2. The AIC emits one round per group unconditionally, so
-            // waiting here (once per group, even when this block owns no tile) keeps the flag pair exactly 1:1.
+            const uint32_t currentExpertM = ClippedPlanGroupRows(params, groupIdx, preSrcExpertSum);
+            // All subblocks consume the same nonempty groups on the ACK5 path, even if they own no tile.
             zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(), ZBAL_PROF_DFC_COMBINE_WAIT);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
             if (relayEnabled_ && coreIdx == 0) {
                 relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
             }
 #endif
-            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx);
+            CombineWaitGmm2Group(params, groupIdx, syncLoopIdx, currentExpertM != 0);
 #if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
             if (relayEnabled_ && coreIdx != 0) {
                 relay_end = PrepareRelayCombineGroup(params, groupIdx, relay_budget);
@@ -6016,8 +5998,11 @@ private:
     uint64_t frontPeerWaitCycles_{0};
     uint64_t frontBarrierCycles_{0};
 
-    // Each stripe has its own reverse-ack counter. The slot channel caches the all-AIC progress floor.
+#if defined(CATLASS_ARCH) && CATLASS_ARCH == 3510
+    std::conditional_t<kIsW4A8, ReverseFlag[DFC_COMBINE_BANK_PAIRS], DfcCombineFlagBank> combineFlags_;
+#else
     ReverseFlag combineFlags_[DFC_COMBINE_BANK_PAIRS];
+#endif
     uint32_t gmm2SlotFloor_{0};
     ReverseFlag dispatchFlags_[DFC_DISPATCH_BANK_PAIRS_OFF];
     // The only other reverse-ack pair: the shared-expert quant release runs ahead of its AIC consumer.
