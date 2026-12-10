@@ -34,6 +34,8 @@
 | `ZBAL_COMBINE_BLOCK_DIM`          | MoE combine（normal）kernel启动block数（AIV核数） | 整数，`0`=自动（A5类芯片退避到 `36`，其他平台取满核AIV数）；有效范围 `[1,72]`（不超过A5最大AIV核数），越界报错 |
 | `ZBAL_DFC_COMBINE_LANES`          | DFC combine 参与 fabric 写的 AIV lane 数（仅 MX fp8 prefill 的 AIV-tile combine 路径生效） | 整数，`0`=自动=取满核（默认；a50 EP8 实测减核负收益：hotskew +1.5%、rand +8.6%）；解析为偶数、`[2, aivNum]`；生效路径上超过 aivNum 报错；combine relay 开启或其他路径恒取满 lane |
 | `ZBAL_DFC_BALANCE`                | prefill 专家均衡开关   | 整数；未设或非 0 = 开启（默认），`0` 关闭；decode 恒关；进程启动读一次。行数上界为组行预算的 1.5× 每 rank 均值 |
+| `ZBAL_DFC_BALANCE_SLOTS`          | 每 rank 可接收的外来专家数 | 缺省或 `auto` 沿用默认预算。显式值为正整数，受外来专家数、planner 临时区容量和计划表拷贝长度约束。仅在 prefill 专家均衡开启时生效 |
+
 
 ## Memory / Allocator
 

@@ -65,6 +65,10 @@ struct CommGroupExchangeInfo {
     uint16_t groupId = UINT16_MAX; /* group id */
     uint16_t myWorldRankId = 0;    /* rank id in the world */
     uint16_t myGroupRankId = 0;    /* rank id in the group */
+    int64_t dfcBalanceSlots = 0;
+    uint32_t dfcBalanceCopyRows = 0;
+    uint32_t dfcBalanceLocalMin = 0;
+    uint32_t dfcBalanceGatePermille = 0;
 
     friend std::ostream &operator<<(std::ostream &os, const CommGroupExchangeInfo &info)
     {

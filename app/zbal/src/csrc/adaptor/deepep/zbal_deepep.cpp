@@ -55,11 +55,14 @@ static int64_t DfcBalanceMaxOutputSize(int64_t rowBound, int64_t epRankSize)
     return (num + den - 1) / den;
 }
 
-// Prefetch slot budget; lockstep with the device policy and the host tiling: the provable worst case for one
-// receiver under forced migration (see EnvHelper::DfcBalanceSlotCnt).
-static uint32_t DfcBalanceSlotCnt(uint32_t R, uint32_t expertPerRank)
+static uint32_t ResolveDfcSlots(int64_t ranks, int64_t epr, bool balance)
 {
-    return EnvHelper::DfcBalanceSlotCnt(R, expertPerRank);
+    uint32_t slots = 0;
+    if (!EnvHelper::ResolveDfcBalanceSlots(static_cast<uint32_t>(ranks), static_cast<uint32_t>(epr),
+                                          EnvHelper::DfcBalanceSlotsSetting(balance), slots)) {
+        throw std::invalid_argument("dispatch_ffn_combine: invalid " ENV_NAME_DFC_BALANCE_SLOTS " or plan geometry");
+    }
+    return slots;
 }
 
 // 32B window padding, lockstep with BalanceWindowInts in policy/prefill_planner.hpp.
@@ -94,7 +97,8 @@ static void CheckDfcW2Grid(uint32_t aicNum)
 
 static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLocalExperts,
                                                      int64_t epRankSize, int64_t topK, int64_t maxOutputSize,
-                                                     uint32_t aicNum, bool balance, const zbal::quant::Route &route,
+                                                     uint32_t aicNum, bool balance, uint32_t balanceSlots,
+                                                     const zbal::quant::Route &route,
                                                      bool combineRelayEnabled, bool offload = false)
 {
     using zbal::dfc::Align128;
@@ -155,7 +159,7 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
 
     /* Prefill expert-balance plan tables + weight prefetch slots */
     // remain infos and migrate In infos of current rank experts
-    size_t planListCap = static_cast<size_t>(expertPerRank) + DfcBalanceSlotCnt(EP, expertPerRank);
+    size_t planListCap = static_cast<size_t>(expertPerRank) + balanceSlots;
 
     //// plan table size
     // 4-num tuple. (1)expertId (2)rowBase:expert gmm output write to local offset
@@ -169,10 +173,9 @@ static size_t ComputeDispatchFFNCombineWorkspaceSize(int64_t bs, int64_t h, int6
     size_t planEntrySrcOffSize = Align512(planListCap * EP * sizeof(int32_t));
     // every expert remain rows in current rank
     size_t planKeepRowsSize = Align512(static_cast<size_t>(expertPerRank) * sizeof(int32_t));
-    // plan meta: 2 used fields (magic, listLen) + 6 pad words - the GM copy is a
-    // 32B block, and the 512B-rounded slot is unchanged either way
+    // Plan metadata, including the device status, occupies one 32-byte block.
     size_t planMetaSize = Align512(8 * sizeof(int32_t));
-    size_t slotsU = balance ? static_cast<size_t>(DfcBalanceSlotCnt(EP, expertPerRank)) : 0; // slot count
+    size_t slotsU = balance ? static_cast<size_t>(balanceSlots) : 0;
     // dfc w2 offload: one private w2/s2 slot per planned group; the legacy
     // balanceSlots array still serves w1/s1 and the non-offload path.
     const bool w2On = offload && balance;
@@ -275,8 +278,7 @@ static void CheckDfcWorkspaceShape(int64_t bs, int64_t h, int64_t ffnDim, int64_
 }
 
 // Row capacity the workspace is sized for. With balance on, maxOutputSize is the caller's group-wide row budget
-// (tokens x topk x EP) and the launch reserves 1.5x its per-rank mean; the device forced-migration phase keeps
-// every rank under that ceiling, so a launch never truncates rows.
+// (tokens x topk x EP) and the launch reserves 1.5x its per-rank mean. The device clips excess rows.
 static int64_t ResolveDfcWorkspaceRows(int64_t cap, int64_t maxOutputSize, bool balance, int64_t epRankSize)
 {
     constexpr int64_t u32Max = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
@@ -329,6 +331,7 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
     CheckDfcWorkspaceShape(bs, h, ffnDim, numLocalExperts, epRankSize, topk);
     const int64_t cap = bs * topk;
     const bool balance = EnvHelper::DfcWorkspaceBalanceEnabled(scenarioMode);
+    const uint32_t slots = ResolveDfcSlots(epRankSize, numLocalExperts, balance);
     const int64_t rows = ResolveDfcWorkspaceRows(cap, maxOutputSize, balance, epRankSize);
 
     uint32_t aicNum = QueryDfcAicNum(bs, h, ffnDim);
@@ -347,7 +350,8 @@ int64_t GetDfcWorkspaceSize(int64_t bs, int64_t h, int64_t ffnDim, int64_t numLo
     const bool relayEnabled = EnvHelper::DfcCombineRelayEnabled(scenarioMode, route.id != zbal::quant::RouteId::Mx4A8,
                                                                 static_cast<uint32_t>(epRankSize));
     const size_t bytes = ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffnDim, numLocalExperts, epRankSize, topk, rows,
-                                                                aicNum, balance, route, relayEnabled, w2Offload != 0);
+                                                                 aicNum, balance, slots, route, relayEnabled,
+                                                                 w2Offload != 0);
     return static_cast<int64_t>((bytes + kDfcWorkspaceAlignBytes - 1) / kDfcWorkspaceAlignBytes *
                                 kDfcWorkspaceAlignBytes);
 }
@@ -1091,12 +1095,17 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     int64_t bs = x.size(0);
     int64_t h = x.size(1);
     int64_t ep_rank_size = static_cast<int64_t>(num_ranks);
-    int64_t num_local_experts = num_experts / ep_rank_size;
+    int64_t num_local_experts = weight1.size(0);
     int64_t topk = expert_ids.size(1);
+    ZBAL_CHECK_S(ep_rank_size > 0 && num_experts > 0 && num_experts % ep_rank_size == 0 &&
+                     num_experts / ep_rank_size == num_local_experts,
+                 "DFC expert count does not match weight1, rankId=", rank, ", numExperts=", num_experts,
+                 ", epRankSize=", ep_rank_size, ", expertsPerRank=", num_local_experts);
+    const uint32_t slots = ResolveDfcSlots(ep_rank_size, num_local_experts, balance);
 
     if (balance) {
         // max_output_size is the group row budget (tokens x topk x EP); Resolve reserves 1.5x its per-rank mean
-        // and rejects bounds that cannot cover bs*topk. The forced-migration phase keeps every rank under it.
+        // and rejects bounds that cannot cover bs*topk.
         const int64_t cap = bs * topk;
         max_output_size = ResolveDfcWorkspaceRows(cap, max_output_size, balance, ep_rank_size);
     }
@@ -1118,7 +1127,7 @@ std::tuple<at::Tensor, at::Tensor> Buffer::dispatch_ffn_combine(
     // workspace and the host tiling must agree on this split.
     int64_t workspaceBytes = static_cast<int64_t>(
         ComputeDispatchFFNCombineWorkspaceSize(bs, h, ffn_dim, num_local_experts, ep_rank_size, topk, max_output_size,
-                                               aic_num, balance, route, relayEnabled, w2OffloadOn));
+                                                aic_num, balance, slots, route, relayEnabled, w2OffloadOn));
     // Resident workspace, sized once: a fresh >1GB symmetric map/unmap per launch is far too slow.
     at::Tensor &workspace = EnsureDfcWorkspace(workspaceBytes);
     workspaceBytes = dfcWorkspaceBytes_;

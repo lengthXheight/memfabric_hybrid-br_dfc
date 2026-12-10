@@ -9,12 +9,16 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include <charconv>
+#include <limits>
+#include <string_view>
+
 #include "zbal_env_helper.h"
+#include "zbal_dfc_layout.h"
 #include "zbal_functions.h"
 #include "zbal_init_state.h"
 #include "zbal_logger.h"
 #if defined(ZBAL_ASCEND_NPU_A5)
-#include "zbal_dfc_layout.h"
 #include "zbal_sma_config.h"
 #endif
 
@@ -48,6 +52,7 @@ void EnvHelper::Initialize() noexcept
     OP_DEFAULT_STREAM = (Func::GetEnv<uint32_t>(ENV_NAME_OP_DEFUALT_STREAM, 0) == 1);
     DFC_BALANCE = ReadDfcBalanceEnv();
     // Read at startup; the accessor caches on first use so an earlier workspace-size query sees the same value.
+    (void)DfcBalanceSlotsSetting(DFC_BALANCE);
     (void)DfcBalanceCopyRows();
     (void)DfcBalanceLocalMin();
     (void)DfcBalanceGatePermille();
@@ -149,7 +154,82 @@ uint32_t EnvHelper::DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRan
     return best > 0 ? best : 1U;
 }
 
+int64_t EnvHelper::ParseDfcBalanceSlots(const char *value) noexcept
+{
+    if (value == nullptr || std::string_view(value) == "auto") {
+        return DFC_BALANCE_SLOTS_AUTO;
+    }
+    const std::string_view text(value);
+    const char *end = text.data() + text.size();
+    uint32_t slots = 0;
+    const auto parsed = std::from_chars(text.data(), end, slots);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || slots == 0) {
+        return DFC_BALANCE_SLOTS_INVALID;
+    }
+    return slots;
+}
 
+int64_t EnvHelper::DfcBalanceSlotsSetting(bool balanceEnabled) noexcept
+{
+    static const int64_t setting = ParseDfcBalanceSlots(std::getenv(ENV_NAME_DFC_BALANCE_SLOTS));
+    return balanceEnabled ? setting : DFC_BALANCE_SLOTS_DISABLED;
+}
+
+// Mirrors the UB tables in BalanceMakePlanLayout.
+static uint64_t DfcBalancePlanUbBytes(uint32_t ranks, uint32_t epr, uint32_t slots)
+{
+    const uint64_t experts = static_cast<uint64_t>(ranks) * epr;
+    const uint64_t groups = static_cast<uint64_t>(epr) + slots;
+    const auto bytes = [](uint64_t count) { return dfc::Align32(count * sizeof(int32_t)); };
+    return bytes(8) + bytes(ranks) * 5 + bytes(ranks * ranks) * 2 + bytes(experts) * 3 + bytes(experts + 1) +
+           bytes(epr) * 2 + bytes(groups * 4) * 2 + bytes(groups) * 6 + bytes(groups * ranks) * 2 + bytes(32);
+}
+
+bool EnvHelper::ResolveDfcBalanceSlots(uint32_t ranks, uint32_t epr, int64_t setting, uint32_t &slots) noexcept
+{
+    if (ranks == 0 || ranks > dfc::kMaxEpRanks || epr == 0) {
+        ZBAL_LOG_ERROR("Invalid DFC slot geometry, epRankSize=" << ranks << ", expertsPerRank=" << epr);
+        return false;
+    }
+    if (setting == DFC_BALANCE_SLOTS_DISABLED) {
+        slots = DfcBalanceSlotCnt(ranks, epr);
+        return true;
+    }
+
+    const uint64_t experts = static_cast<uint64_t>(ranks) * epr;
+    if (experts > dfc::kBalanceMaxExperts) {
+        ZBAL_LOG_ERROR("DFC balance expert count exceeds " << dfc::kBalanceMaxExperts << ", numExperts=" << experts
+                                                          << ", epRankSize=" << ranks);
+        return false;
+    }
+    const uint32_t maxSlots = (ranks - 1) * epr;
+    if (setting < DFC_BALANCE_SLOTS_AUTO || setting > maxSlots) {
+        ZBAL_LOG_ERROR(ENV_NAME_DFC_BALANCE_SLOTS " requires auto or a positive integer up to the foreign expert count"
+                       << ", setting=" << setting << ", maxSlots=" << maxSlots << ", epRankSize=" << ranks
+                       << ", expertsPerRank=" << epr);
+        return false;
+    }
+    // The planner's two foreign-candidate scratch arrays each have this many int32 elements.
+    const uint64_t scratchSlots = dfc::Align32(ranks * ranks * sizeof(int32_t)) / sizeof(int32_t);
+    if (setting > static_cast<int64_t>(scratchSlots)) {
+        ZBAL_LOG_ERROR(ENV_NAME_DFC_BALANCE_SLOTS " exceeds planner candidate capacity, balanceSlots="
+                       << setting << ", scratchSlots=" << scratchSlots << ", epRankSize=" << ranks
+                       << ", expertsPerRank=" << epr);
+        return false;
+    }
+    slots = setting == DFC_BALANCE_SLOTS_AUTO ? DfcBalanceSlotCnt(ranks, epr) : static_cast<uint32_t>(setting);
+    const uint64_t groups = static_cast<uint64_t>(epr) + slots;
+    const uint64_t ubBytes = DfcBalancePlanUbBytes(ranks, epr, slots);
+    constexpr uint64_t maxCopyBytes = std::numeric_limits<uint16_t>::max();
+    if (ubBytes > dfc::kBalanceUbBytes || groups * ranks * sizeof(int32_t) > maxCopyBytes ||
+        groups * 4 * sizeof(int32_t) > maxCopyBytes) {
+        ZBAL_LOG_ERROR("DFC balance plan exceeds UB or table copy capacity, epRankSize=" << ranks
+                       << ", expertsPerRank=" << epr << ", balanceSlots=" << slots << ", planUbBytes=" << ubBytes
+                       << ", maxUbBytes=" << dfc::kBalanceUbBytes << ", maxCopyBytes=" << maxCopyBytes);
+        return false;
+    }
+    return true;
+}
 
 uint32_t EnvHelper::ClampDfcBalanceCopyRows(uint32_t raw)
 {

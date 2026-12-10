@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include "kernel_tiling/kernel_tiling.h"
+#include "zbal_dfc_layout.h"
 #include "dispatch_ffn_combine_kernel/moe_init_routing_quant/shared/moe_init_routing_quant_tiling_struct.h"
 
 namespace ZbalCam {
@@ -33,7 +34,7 @@ struct DispatchFFNCombineInfo {
     uint32_t epRankId;
     uint32_t listLen;
     uint32_t balance;        // ZBAL_DFC_BALANCE: 0 = identity plan, 1 = expert migration on (prefill only)
-    uint32_t balanceSlots;   // foreign-expert prefetch slots (forced-migration worst case), plan table + slabs
+    uint32_t balanceSlots;   // resolved foreign-expert prefetch budget for plan tables and weight slabs
     uint32_t balanceCopyRows;   // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS, 256-row aligned)
     uint32_t balanceLocalMin;   // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN)
     uint32_t balanceGatePermille; // Phase-1 hotness gate permille of the mean (default 1100)
@@ -127,7 +128,7 @@ constexpr uint32_t DFC_META_SLOT_ROW_TOTAL_WORD = DFC_META_SLOT_RELAY_CONFIG_WOR
 constexpr uint32_t DFC_META_SLOT_FLAG_WORD = DFC_META_SLOT_ROW_TOTAL_WORD + 1;
 static_assert((DFC_META_SLOT_FLAG_WORD + 1) * sizeof(uint32_t) <= DFC_STATE_META_SLOT_SIZE);
 
-constexpr uint32_t DFC_MAX_EP = 128;
+constexpr uint32_t DFC_MAX_EP = zbal::dfc::kMaxEpRanks;
 constexpr uint32_t DFC_STATE_RELAY_READY_STRIDE = 64;
 constexpr uint64_t DFC_STATE_RELAY_READY_OFFSET = DFC_STATE_DISPATCH_GVA_OFFSET + DFC_MAX_EP * DFC_STATE_META_SLOT_SIZE;
 constexpr uint32_t DFC_STATE_RELAY_ACK_STRIDE = 32;

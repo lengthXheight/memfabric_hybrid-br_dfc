@@ -31,6 +31,13 @@ namespace dfc {
 
 constexpr uint32_t kW2CopyAivs = 8U;
 constexpr int32_t kW2CopyChunkBytes = 8 * 1024;
+constexpr uint32_t kMaxEpRanks = 128;
+constexpr uint32_t kBalanceMaxExperts = 2048;
+#if defined(ZBAL_ASCEND_NPU_A5)
+constexpr uint32_t kBalanceUbBytes = 248 * 1024;
+#else
+constexpr uint32_t kBalanceUbBytes = 192 * 1024;
+#endif
 
 // Round up to a multiple of alignment; alignment is a power of two in every call site.
 ZBAL_DFC_LAYOUT_FN uint64_t AlignUpTo(uint64_t value, uint64_t alignment)

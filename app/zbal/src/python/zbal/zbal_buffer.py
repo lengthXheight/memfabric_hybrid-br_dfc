@@ -799,8 +799,9 @@ class Buffer:
             topk_weights: per-token expert weights.
             max_output_size: with balance on (prefill), the group-wide row budget
                 (bs * topk * ep_rank_size); the launch reserves 1.5x its per-rank mean
-                and forced migration keeps every rank under that ceiling. With balance
-                off (decode), reserved max number of output tokens per rank.
+                rounded up to whole rows. Routed rows still above that capacity
+                after migration contribute zero to the output. With balance off,
+                this is the reserved maximum row count per rank.
             num_experts: total number of MoE experts.
             quant_mode: 1 = INT8 (default), 6 = W4A8; FP8 is selected by weight dtype.
             swiglu_limit: W4A8-only SwiGLU clamp, 0 disables it.

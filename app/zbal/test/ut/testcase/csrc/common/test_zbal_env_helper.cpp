@@ -229,6 +229,35 @@ TEST_F(TestZBALEnvHelper, DfcBalanceSlotCntDegenerateGroups)
     EXPECT_EQ(EnvHelper::DfcBalanceSlotCnt(2, 1), 1u);
 }
 
+TEST_F(TestZBALEnvHelper, ParseDfcBalanceSlots)
+{
+    EXPECT_EQ(EnvHelper::ParseDfcBalanceSlots(nullptr), DFC_BALANCE_SLOTS_AUTO);
+    EXPECT_EQ(EnvHelper::ParseDfcBalanceSlots("auto"), DFC_BALANCE_SLOTS_AUTO);
+    EXPECT_EQ(EnvHelper::ParseDfcBalanceSlots("8"), 8);
+    for (const char *invalid : {"", "0", "-1", "8x", " 8", "4294967296"}) {
+        EXPECT_EQ(EnvHelper::ParseDfcBalanceSlots(invalid), DFC_BALANCE_SLOTS_INVALID) << invalid;
+    }
+}
+
+TEST_F(TestZBALEnvHelper, ResolveDfcBalanceSlots)
+{
+    uint32_t slots = 0;
+    ASSERT_TRUE(EnvHelper::ResolveDfcBalanceSlots(8, 32, DFC_BALANCE_SLOTS_AUTO, slots));
+    EXPECT_EQ(slots, 30u);
+    ASSERT_TRUE(EnvHelper::ResolveDfcBalanceSlots(8, 32, DFC_BALANCE_SLOTS_DISABLED, slots));
+    EXPECT_EQ(slots, 30u);
+    ASSERT_TRUE(EnvHelper::ResolveDfcBalanceSlots(8, 32, 8, slots));
+    EXPECT_EQ(slots, 8u);
+    ASSERT_TRUE(EnvHelper::ResolveDfcBalanceSlots(8, 32, 32, slots));
+    EXPECT_EQ(slots, 32u);
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(8, 32, DFC_BALANCE_SLOTS_INVALID, slots));
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(8, 32, 225, slots)); // 224 foreign experts
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(1, 32, 1, slots)); // No foreign experts
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(2, 32, 9, slots)); // Foreign-candidate scratch
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(128, 16, 100, slots)); // UB capacity
+    EXPECT_FALSE(EnvHelper::ResolveDfcBalanceSlots(64, 32, 224, slots)); // Table copy length
+}
+
 TEST_F(TestZBALEnvHelper, ClampDfcBalanceCopyRowsBoundaries)
 {
     // 0 keeps the 2048 default; the value is 256-row aligned and clamped into [256, 8192].

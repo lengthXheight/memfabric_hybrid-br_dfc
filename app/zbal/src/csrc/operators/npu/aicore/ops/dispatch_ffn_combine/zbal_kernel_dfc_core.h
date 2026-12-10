@@ -234,7 +234,7 @@ public:
         int32_t ubMoveNum;
         uint64_t moeWorkspaceOffset = 0; // moe scratch offset from ptrWorkspace
         uint32_t balance = 0;            // ZBAL_DFC_BALANCE via tiling: 0 = identity plan, 1 = expert migration on
-        uint32_t balanceSlots = 0;       // foreign-expert prefetch slots (forced-migration worst case via tiling)
+        uint32_t balanceSlots = 0;       // foreign-expert prefetch budget via tiling
         uint32_t balanceCopyRows = 2048; // Phase-1 slice rows (ZBAL_DFC_BALANCE_COPY_ROWS via tiling)
         uint32_t balanceLocalMin = 2048; // rows a shed expert keeps at home (ZBAL_DFC_BALANCE_LOCAL_MIN via tiling)
         uint32_t balanceGatePermille = 1100; // Phase-1 hotness gate, permille of the mean
@@ -4139,10 +4139,8 @@ private:
         // Reuse the Dispatch placement and group ordering with the already all-gathered counts.
         BalanceLoadCounts(tokenPerExpert, gmPrefix, ub, layout, ranks, epr);
         BalanceSeedAlloc(gmAlloc, ub, layout, ranks, epr);
-        bool overflow = false;
         BalanceCopyPlacement(gmAlloc, ub, layout, ranks, epr, slots, params.balanceCopyRows,
-                             params.balanceLocalMin,
-                             params.balanceGatePermille, rankMaxOutputRows_, overflow);
+                             params.balanceLocalMin, params.balanceGatePermille, rankMaxOutputRows_);
         uint32_t max_groups = 0;
         for (uint32_t src = 0; src < ranks; ++src) {
             BalanceBuildAllocMe(gmAlloc, ub, layout, ranks, epr, src);
@@ -5076,6 +5074,13 @@ private:
             SharedDequantOut(params, gmm2SyncIdx);
         }
 
+        if constexpr (ScenarioPolicy::kExpertBalance) {
+            if (params.balance != 0 &&
+                reinterpret_cast<__gm__ const int32_t *>(workspaceInfo.ptrPlanMeta)[BALANCE_PLAN_META_DROPPED] != 0) {
+                ClearDroppedCombineRows(params);
+            }
+        }
+
         // Drain all pipes before the done flag: SyncAll does not fence async MTE3, per-(rank, subblock) flags do.
         zbal::ZBAL_PROF_START_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
                                    ZBAL_PROF_DFC_COMBINE_DONE_BARRIER);
@@ -5286,6 +5291,52 @@ private:
         }
         zbal::ZBAL_PROF_STOP_LANE(params.profBuf, params.profTracePerCore, ProfLane(),
                                   ZBAL_PROF_DFC_SHARED_ACCUM);
+    }
+
+    // Kept and dropped rows are disjoint in each source's expanded order. Zero only the dropped ranges before
+    // publishing Combine completion so unpermute cannot read their contents from an earlier launch.
+    CATLASS_DEVICE void ClearDroppedCombineRows(Params const &params)
+    {
+        constexpr uint32_t kZeroWords = 4096;
+        constexpr uint32_t kZeroBytes = kZeroWords * sizeof(int32_t);
+        const uint32_t ranks = static_cast<uint32_t>(params.EP);
+        const uint32_t groups = PlanGroupCount(params);
+        const uint64_t rowBytes = static_cast<uint64_t>(params.problemShape.k()) * sizeof(ElementD2);
+        auto *entries = PlanEntries();
+        const auto *srcCounts = reinterpret_cast<__gm__ const int32_t *>(workspaceInfo.ptrPlanEntrySrcCnt);
+        const auto *srcOffsets = reinterpret_cast<__gm__ const int32_t *>(workspaceInfo.ptrPlanEntrySrcOff);
+
+        AscendC::PipeBarrier<PIPE_ALL>();
+        auto zeros = resource.ubBuf.template GetBufferByByte<int32_t>(0);
+        AscendC::Duplicate(zeros, int32_t{0}, kZeroWords);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        auto zeroBytes = zeros.template ReinterpretCast<uint8_t>();
+        for (uint32_t group = coreIdx; group < groups; group += coreNum) {
+            const uint32_t groupBase = entries[group * BALANCE_ENTRY_WORDS + BALANCE_ENTRY_WORD_ROW_BASE];
+            uint32_t remaining = ClippedPlanGroupRows(params, group, groupBase);
+            if (remaining == BalanceEntryRows(entries, group)) {
+                continue;
+            }
+            for (uint32_t peer = 0; peer < ranks; ++peer) {
+                const uint32_t idx = group * ranks + peer;
+                const uint32_t rows = static_cast<uint32_t>(srcCounts[idx]);
+                const uint32_t kept = min(remaining, rows);
+                remaining -= kept;
+                if (kept == rows) {
+                    continue;
+                }
+                const uint64_t dstRow = static_cast<uint64_t>(srcOffsets[idx]) + kept;
+                const uint64_t bytes = static_cast<uint64_t>(rows - kept) * rowBytes;
+                AscendC::GlobalTensor<uint8_t> dst;
+                dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(remoteCombineGva_[peer]) + dstRow * rowBytes);
+                dst.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                for (uint64_t offset = 0; offset < bytes; offset += kZeroBytes) {
+                    const auto count = static_cast<uint16_t>(min(bytes - offset, static_cast<uint64_t>(kZeroBytes)));
+                    AscendC::DataCopyPad(dst[offset], zeroBytes, AscendC::DataCopyParams{1, count, 0, 0});
+                }
+            }
+        }
     }
 
     // Poll the own state window until all slotCount contiguous 32B slots at baseOffset carry this launch's flag.

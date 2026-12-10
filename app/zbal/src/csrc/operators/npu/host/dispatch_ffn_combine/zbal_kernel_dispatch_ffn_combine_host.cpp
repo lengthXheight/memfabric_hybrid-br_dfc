@@ -161,47 +161,10 @@ constexpr uint32_t MB_SIZE = 1024 * 1024;
 constexpr uint32_t SYSTEM_NEED_WORKSPACE = 16 * MB_SIZE;
 constexpr uint32_t TOKEN_DTYPE_BYTE_SIZE = 2;
 constexpr uint32_t FLAGSTRIDE = 16;
-// Usable UB budget: 248KB on A5 (256KB gross minus the 8KB VF stack), 192KB on A3.
-#if defined(ZBAL_ASCEND_NPU_A5)
-constexpr uint64_t UB_BUDGET_LIMIT = 248 * 1024;
-#else
-constexpr uint64_t UB_BUDGET_LIMIT = 192 * 1024;
-#endif
-// Prefetch slot budget; lockstep with the device policy and the adaptor copy: the provable worst case for one
-// receiver under forced migration (30 at EP=8/epr=32), see EnvHelper::DfcBalanceSlotCnt.
-static inline uint32_t BalanceSlotCnt(uint32_t R, uint32_t expertPerRank)
-{
-    return zbal::EnvHelper::DfcBalanceSlotCnt(R, expertPerRank);
-}
-
 // Mirrors BalanceWindowInts in policy/prefill_planner.hpp.
 static inline uint64_t BalanceWindowInts(uint64_t ints)
 {
     return (ints + 7) & ~static_cast<uint64_t>(7);
-}
-
-// Mirrors BalanceMakePlanLayout in policy/prefill_planner.hpp step for step
-static inline uint64_t BalanceResidentPlanInts(uint64_t r, uint64_t epr)
-{
-    const uint64_t e = r * epr;
-    const uint64_t listCap = epr + BalanceSlotCnt(static_cast<uint32_t>(r), static_cast<uint32_t>(epr));
-    uint64_t offset = 8;                          // meta
-    offset += BalanceWindowInts(r) * 5;           // homeLoad .. loadAcc
-    offset += BalanceWindowInts(r * r) * 2;       // migMatrix, slotQuota
-    offset += BalanceWindowInts(e);               // expertCnt
-    offset += BalanceWindowInts(epr) * 2;         // remaining, keepRows
-    offset += BalanceWindowInts(listCap * 4);     // expertList
-    offset += BalanceWindowInts(listCap) * 2;     // listCumsum, g0List
-    offset += BalanceWindowInts(e);               // allocBlk, one owner block staged from the GM alloc matrix
-    offset += BalanceWindowInts(e + 1);           // prefixRow, one rank's prefix row staged from GM
-    offset += BalanceWindowInts(e);               // allocMe
-    offset += BalanceWindowInts(32);              // acc32
-    offset += BalanceWindowInts(listCap * r) * 2; // stagingSrc, stagingOff
-    offset += BalanceWindowInts(listCap * 4);     // entryScratch
-    offset += BalanceWindowInts(listCap);         // entryReady
-    offset += BalanceWindowInts(listCap) * 2;     // entryOrder, entryUsed
-    offset += BalanceWindowInts(listCap);         // entryCum, rank-major source offset
-    return offset;
 }
 
 // Call view shared by the validators: shape facts plus the balance token and exchange meta window.
@@ -257,25 +220,13 @@ int32_t ValidateCommon(const zbal_tensor_info_t &x, const zbal_tensor_info_t &w1
         -1);
     ZBAL_VALIDATE_RETURN(counts.dataType == ZBAL_DATA_TYPE_INT32,
                          "DFC invalid expertTokenNums dtype=" << counts.dataType, -1);
-    ZBAL_VALIDATE_RETURN(d.ranks > 0 && d.experts > 0 && d.experts % d.ranks == 0,
-                         "DFC invalid experts/ranks, experts=" << d.experts << ", ranks=" << d.ranks, -1);
-    // Capacity contracts: every plan / flag / state table must fit its budget before tiling sizes it.
-    ZBAL_VALIDATE_RETURN(!d.balance || d.experts <= 2048,
-                         "DFC numExperts=" << d.experts << " exceeds 2048, balance=" << d.balance, -1);
-    if (d.balance) {
-        // Mirrors BalanceMakePlanLayout in policy/prefill_planner.hpp
-        const uint64_t balanceEpr = static_cast<uint64_t>(d.experts) / d.ranks;
-        const uint64_t ints = BalanceResidentPlanInts(d.ranks, balanceEpr);
-        ZBAL_VALIDATE_RETURN(ints * sizeof(int32_t) <= UB_BUDGET_LIMIT,
-                             "DFC balance plan does not fit the decision kernel UB, ints="
-                                 << ints << " bytes=" << ints * sizeof(int32_t) << " numExperts=" << d.experts
-                                 << " epRankSize=" << d.ranks << ", set ZBAL_DFC_BALANCE=0 for identity",
-                             -1);
-    }
-    const uint32_t totalExperts = d.epr * d.ranks;
-    ZBAL_VALIDATE_RETURN(d.ranks <= DFC_MAX_EP && totalExperts * sizeof(int32_t) <= DFC_STATE_CNT_GEN_OFFSET,
+    const uint64_t totalExperts = static_cast<uint64_t>(d.epr) * d.ranks;
+    ZBAL_VALIDATE_RETURN(d.ranks > 0 && d.experts > 0 && totalExperts == static_cast<uint64_t>(d.experts),
+                          "DFC expert count does not match weight1, numExperts=" << d.experts
+                              << ", epRankSize=" << d.ranks << ", expertsPerRank=" << d.epr, -1);
+    ZBAL_VALIDATE_RETURN(d.ranks <= DFC_MAX_EP && totalExperts <= DFC_STATE_CNT_GEN_OFFSET / sizeof(int32_t),
                          "DFC EP/epr exceed, EP=" << d.ranks << ", epr=" << d.epr, -1);
-    ZBAL_VALIDATE_RETURN(DfcStateWindowNeed(d.ranks, totalExperts) <= d.metaWindowBytes,
+    ZBAL_VALIDATE_RETURN(DfcStateWindowNeed(d.ranks, static_cast<uint32_t>(totalExperts)) <= d.metaWindowBytes,
                          "DFC EP/E make meta exceed, EP=" << d.ranks << ", E=" << totalExperts, -1);
     // Every 0x2 channel now reuses a fixed id pair (reverse ack), so the group count is bounded by the plan-table UB
     // budget and the expert caps above, not by the flag-id table. No extra check is needed here.
@@ -389,7 +340,7 @@ static size_t CalcDispatchFFNCombineWorkspaceSize(DispatchFFNCombineTilingData &
     size_t ptrCombineOutputSize = zbal::dfc::Align512(static_cast<size_t>(maxOutputSize) * K * sizeof(int16_t));
 
     // Balance plan tables + prefetch slots; must mirror the device WorkspaceInfo and the adaptor Compute copy.
-    const uint32_t balanceSlots = BalanceSlotCnt(EP, expertPerRank);
+    const uint32_t balanceSlots = info.balanceSlots;
     uint32_t planListCap = expertPerRank + balanceSlots;
     size_t planExpertListSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * 4 * sizeof(int32_t));
     size_t planListCumsumSize = zbal::dfc::Align512(static_cast<size_t>(planListCap) * sizeof(int32_t));
@@ -525,7 +476,8 @@ int32_t ZBALOpDispatchFFNCombine(
     const zbal_tensor_info_t *probs, const zbal_tensor_info_t *output, const zbal_tensor_info_t *expertTokenNums,
     const zbal_tensor_info_t *workspace, int64_t maxOutputSize, int64_t numExperts, int64_t quantMode,
     bool isTransposeB, bool isWeightNz, void *tilingDevBuf, const std::string &groupName, aclrtStream stream,
-    const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes, bool needTilingCopy, int64_t scenarioMode,
+    const CommGroupInfo &epGroupInfo, int64_t flags, int64_t workspaceBytes, uint32_t balanceSlots,
+    bool needTilingCopy, int64_t scenarioMode,
     float swigluLimit, const zbal_tensor_info_t *sharedWeight1, const zbal_tensor_info_t *sharedScale1,
     const zbal_tensor_info_t *sharedWeight2, const zbal_tensor_info_t *sharedScale2, const DfcW2OffloadConfig *offload)
 {
@@ -546,6 +498,13 @@ int32_t ZBALOpDispatchFFNCombine(
     int32_t validateRet = ValidateCommon(*x, *weight1, *expertIds, *probs, *output, *expertTokenNums, dims);
     if (validateRet != 0) {
         return validateRet;
+    }
+    if (dims.balance) {
+        const uint64_t sourceRows = static_cast<uint64_t>(dims.m) * dims.topK;
+        ZBAL_VALIDATE_RETURN(maxOutputSize > 0 && maxOutputSize <= UINT32_MAX &&
+                                 static_cast<uint64_t>(maxOutputSize) >= sourceRows,
+                             "DFC balance row capacity must cover local routing rows, rankId=" << epRankId
+                                 << ", capacityRows=" << maxOutputSize << ", sourceRows=" << sourceRows, -1);
     }
     switch (route.id) {
         case zbal::quant::RouteId::Mx4A8:
@@ -718,7 +677,7 @@ int32_t ZBALOpDispatchFFNCombine(
     info.listLen = 1;
     info.balance = dims.balance ? 1U : 0U;
     // Slot budget sizes the prefetch slabs, plan tables and ready counters on device; one value feeds all three.
-    info.balanceSlots = BalanceSlotCnt(ranks, expertPerRank);
+    info.balanceSlots = balanceSlots;
     // Phase-1 slice geometry; both values reach the device planner through tiling, so one build can be A/B'd from
     // the launcher without a rebuild.
     info.balanceCopyRows = zbal::EnvHelper::DfcBalanceCopyRows();
@@ -780,7 +739,7 @@ int32_t ZBALOpDispatchFFNCombine(
 
     // A5 mode-4 lane budget: rounds inside laneCount*15 use hardware flags, the tail falls back to GM.
     // The choice is a launch-level constant; the device never reshapes the layout mid-launch.
-    // Size by the forced-migration worst case (epr + balanceSlots): the planner may migrate up to its own ceiling,
+    // Size by the configured plan capacity (epr + balanceSlots): the planner may migrate up to its own ceiling,
     // so one rank can hold every slot its prefetch budget allows.
     const uint32_t planRounds = expertPerRank + (info.balance != 0U ? info.balanceSlots : 0U);
     // Any MX fp8 TU may distribute Combine output in AIV tiles; over-constraining the combine lanes there is safe.
@@ -809,7 +768,7 @@ int32_t ZBALOpDispatchFFNCombine(
     optiling::MoeInitRoutingQuantTilingBase initRoutingTiler;
     int64_t scaleDim0 = 0; // no smooth-quant scale; the MX kernel relies on smoothType == SMOOTH_NONE
     // The routing tiler sizes its queues from the same platform UB budget.
-    int64_t ubSize = static_cast<int64_t>(UB_BUDGET_LIMIT);
+    int64_t ubSize = static_cast<int64_t>(zbal::dfc::kBalanceUbBytes);
     int64_t expertNum = static_cast<int64_t>(totalExperts);
     int64_t activeNum = 0;
     int64_t expertTokensCountOrCumsumFlag = 2;

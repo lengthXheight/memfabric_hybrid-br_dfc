@@ -23,6 +23,7 @@
 #define ENV_NAME_HCCL_OP                  "ZBAL_HCCL_OP"
 #define ENV_NAME_OP_DEFUALT_STREAM        "ZBAL_OP_DEFUALT_STREAM"
 #define ENV_NAME_DFC_BALANCE              "ZBAL_DFC_BALANCE"
+#define ENV_NAME_DFC_BALANCE_SLOTS        "ZBAL_DFC_BALANCE_SLOTS"
 #define ENV_NAME_DFC_BALANCE_COPY_ROWS    "ZBAL_DFC_BALANCE_COPY_ROWS"
 #define ENV_NAME_DFC_BALANCE_LOCAL_MIN    "ZBAL_DFC_BALANCE_LOCAL_MIN"
 #define ENV_NAME_DFC_BALANCE_GATE_PM      "ZBAL_DFC_BALANCE_GATE_PERMILLE"
@@ -30,6 +31,10 @@
 #define ENV_NAME_DFC_COMBINE_LANES        "ZBAL_DFC_COMBINE_LANES"
 
 namespace zbal {
+
+constexpr int64_t DFC_BALANCE_SLOTS_DISABLED = -2;
+constexpr int64_t DFC_BALANCE_SLOTS_INVALID = -1;
+constexpr int64_t DFC_BALANCE_SLOTS_AUTO = 0;
 
 struct DfcW2OffloadConfig {
     uint64_t poolW2Gva;
@@ -56,6 +61,9 @@ public:
     static uint32_t ResolveDfcCombineLanes(uint32_t raw, uint32_t aivNum);
     /* Provable worst-case foreign-expert prefetch slots for one receiver under forced migration. */
     static uint32_t DfcBalanceSlotCnt(uint32_t epRankSize, uint32_t expertPerRank);
+    static int64_t ParseDfcBalanceSlots(const char *value) noexcept;
+    static int64_t DfcBalanceSlotsSetting(bool balanceEnabled) noexcept;
+    static bool ResolveDfcBalanceSlots(uint32_t ranks, uint32_t epr, int64_t setting, uint32_t &slots) noexcept;
     /* Phase-1 slice width in rows: smaller slices spread a hot expert over more receivers and quantise the
      * receivers' residual load less coarsely. 256-row aligned, [256, 8192], default 2048. */
     static uint32_t DfcBalanceCopyRows();

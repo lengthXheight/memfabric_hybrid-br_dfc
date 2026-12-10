@@ -45,6 +45,7 @@
 | `MF_HCOM_PREPOST_SIZE` | 无                            | HCOM预投递大小，设置后覆盖默认值。                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `MF_HCOM_MAX_SEND_RECV_DATA_CNT` | 无                            | HCOM最大发送接收数据计数，设置后覆盖默认值。                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `ZBAL_OFF_W2_RATIO` | 100 | dfc w2 卸载比例（0-100），跨 rank group 始终从宿主池读取。尾部 `ceil(groups*ratio/100)` 个 group 也从宿主池读取，其余读本地 HBM。ratio<100 时调用方必须保留真实 w2/scale2。ratio=0 时本地 group 读本地权重，跨 rank group 仍走宿主池和卸载同步路径。按通用环境变量解析规则读取。解析失败时使用默认值，读取到大于 100 的值时拒绝登记。在 `Buffer.prepare_host_w2` 登记时读取并固定。要求启用 `ZBAL_DFC_BALANCE`（非 0）。卸载比例参与 tiling cache key。 |
+| `ZBAL_DFC_BALANCE_SLOTS` | `auto` | 每 rank 的 Prefill 外来专家权重槽预算。正整数指定预算，`auto` 沿用默认公式。[配置约束](../../app/zbal/doc/user_guide/env.md#moe--deepep) |
 
 ## 构建时环境变量
 

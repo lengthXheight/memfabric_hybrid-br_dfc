@@ -11,6 +11,7 @@
  */
 #include "zbal_comm_group_id.h"
 #include "zbal_bootstrap_default.h"
+#include "zbal_env_helper.h"
 
 namespace zbal {
 namespace operators {
@@ -78,11 +79,12 @@ ZResult AutoReleaseGroupId::Acquire()
     /* set exchange info */
     exchangeInfo.myWorldRankId = workRankId_;
     exchangeInfo.myGroupRankId = rankId_;
+    exchangeInfo.dfcBalanceSlots = EnvHelper::DfcBalanceSlotsSetting(EnvHelper::DfcBalanceEnabled(0));
+    exchangeInfo.dfcBalanceCopyRows = EnvHelper::DfcBalanceCopyRows();
+    exchangeInfo.dfcBalanceLocalMin = EnvHelper::DfcBalanceLocalMin();
+    exchangeInfo.dfcBalanceGatePermille = static_cast<uint32_t>(EnvHelper::DfcBalanceGatePermille());
 
-    /* clean */
-    std::vector<CommGroupExchangeInfo> tmpGatherGroupInfo;
-    tmpGatherGroupInfo.clear();
-    tmpGatherGroupInfo.reserve(rankSize_);
+    std::vector<CommGroupExchangeInfo> tmpGatherGroupInfo(rankSize_);
 
     ZBAL_LOG_DEBUG("Exchange id by bootstrap for rank " << rankId_);
     /* do all gather to exchange id and rank info */

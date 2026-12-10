@@ -474,9 +474,9 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
     // 8192 slots cover every token count a long serving run produces; past that the LRU recycles instead of failing.
     static constexpr uint32_t kMaxSlots = 8192;
     // One key for every route:
-    // routeId, tokenCount, balance, maxOutputSize, scenarioMode, swigluLimit bits, sharedExpert flag, w2 ratio;
+    // Route, token count, balance geometry, row capacity, scenario, SwiGLU limit, shared expert and W2 ratio;
     // the pair tail carries the offload pool addresses.
-    using SlotKey = std::pair<std::array<int64_t, 8>, std::array<uint64_t, 2>>;
+    using SlotKey = std::pair<std::array<int64_t, 10>, std::array<uint64_t, 2>>;
 
     // base of kMaxSlots × sizeof(TilingData) device buffer
     void *devBuf = nullptr;
@@ -508,9 +508,10 @@ struct DispatchFFNCombineTilingState : public OpTilingBase {
 // Fills the key with only the dimensions the route's tiling depends on. sharedExpert rides its own key slot so a
 // shared-expert launch and a routed-only launch on the same shape never share a cached tiling.
 static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::Route &route, int64_t tokenCount,
-                                                             int64_t balance, int64_t maxOutputSize,
-                                                             int64_t scenarioMode, float swigluLimit,
-                                                             const DfcW2OffloadConfig *offload, int64_t sharedExpert)
+                                                           bool balance, uint32_t slots, uint32_t epr,
+                                                           int64_t maxOutputSize, int64_t scenarioMode,
+                                                           float swigluLimit, const DfcW2OffloadConfig *offload,
+                                                           int64_t sharedExpert)
 {
     const int64_t routeId = static_cast<int64_t>(route.id);
     uint32_t limitBits = 0;
@@ -520,23 +521,52 @@ static DispatchFFNCombineTilingState::SlotKey MakeDfcSlotKey(const zbal::quant::
     const int64_t ratio = offload ? offload->ratio : 0;
     const std::array<uint64_t, 2> pool{offload ? offload->poolW2Gva : 0, offload ? offload->poolS2Gva : 0};
     const int64_t tilingScenario = route.dedicatedTilingKey ? scenarioMode : 0;
-    return {{routeId, tokenCount, balance, maxOutputSize, tilingScenario, static_cast<int64_t>(limitBits), sharedExpert,
-             ratio},
+    return {{routeId, tokenCount, balance, slots, epr, maxOutputSize, tilingScenario, limitBits, sharedExpert, ratio},
             pool};
 }
 
+// Every rank reconstructs the full plan, so all ranks must agree on its placement settings.
+static bool CheckDfcBalanceGroup(const std::vector<CommGroupExchangeInfo> &peers, const CommGroupInfo &group,
+                                 bool balance, uint32_t slots, uint32_t epr)
+{
+    const int64_t expected = balance ? static_cast<int64_t>(slots) : DFC_BALANCE_SLOTS_DISABLED;
+    const int64_t defaultSlots = EnvHelper::DfcBalanceSlotCnt(group.groupSize, epr);
+    const uint32_t copyRows = EnvHelper::DfcBalanceCopyRows();
+    const uint32_t localMin = EnvHelper::DfcBalanceLocalMin();
+    const uint32_t gate = static_cast<uint32_t>(EnvHelper::DfcBalanceGatePermille());
+    for (const auto &peer : peers) {
+        const int64_t peerSlots = peer.dfcBalanceSlots == DFC_BALANCE_SLOTS_AUTO ? defaultSlots : peer.dfcBalanceSlots;
+        if (peerSlots != expected) {
+            ZBAL_LOG_AND_SET_LAST_ERROR("DFC balance slot budget differs across EP ranks, rankId="
+                << group.myGroupRank << ", peerRankId=" << peer.myGroupRankId << ", balanceSlots=" << expected
+                << ", peerBalanceSlots=" << peerSlots << ", expertsPerRank=" << epr << ", epRankSize="
+                << group.groupSize);
+            return false;
+        }
+        if (balance && (peer.dfcBalanceCopyRows != copyRows || peer.dfcBalanceLocalMin != localMin ||
+                        peer.dfcBalanceGatePermille != gate)) {
+            ZBAL_LOG_AND_SET_LAST_ERROR("DFC balance placement settings differ across EP ranks, rankId="
+                << group.myGroupRank << ", peerRankId=" << peer.myGroupRankId << ", copyRows=" << copyRows
+                << ", peerCopyRows=" << peer.dfcBalanceCopyRows << ", localMinRows=" << localMin
+                << ", peerLocalMinRows=" << peer.dfcBalanceLocalMin << ", gatePermille=" << gate
+                << ", peerGatePermille=" << peer.dfcBalanceGatePermille);
+            return false;
+        }
+    }
+    return true;
+}
+
 static int32_t ResolveDfcTilingSlot(DispatchFFNCombineTilingState &tiling, const zbal::quant::Route &route,
-                                    const zbal_tensor_info_t *x, int64_t maxOut, int64_t scenarioMode,
-                                    float swigluLimit, const DfcW2OffloadConfig *offload, int64_t sharedExpert,
-                                    uint32_t &slotIdx, bool &needTilingCopy,
-                                    DispatchFFNCombineTilingState::SlotKey &slotKey)
+                                    const zbal_tensor_info_t *x, bool balance, uint32_t slots, uint32_t epr,
+                                    int64_t maxOut, int64_t scenarioMode, float swigluLimit,
+                                    const DfcW2OffloadConfig *offload, int64_t sharedExpert, uint32_t &slotIdx,
+                                    bool &needTilingCopy, DispatchFFNCombineTilingState::SlotKey &slotKey)
 {
     using State = DispatchFFNCombineTilingState;
-    const int64_t balance = zbal::EnvHelper::DfcBalanceEnabled(scenarioMode) ? 1 : 0;
     slotIdx = 0;
     needTilingCopy = true;
-    slotKey = MakeDfcSlotKey(route, static_cast<int64_t>(x->shape[0]), balance, maxOut, scenarioMode, swigluLimit,
-                             offload, sharedExpert);
+    slotKey = MakeDfcSlotKey(route, x->shape[0], balance, slots, epr, maxOut, scenarioMode, swigluLimit, offload,
+                           sharedExpert);
 
     auto it = tiling.keyToSlot.find(slotKey);
     if (it != tiling.keyToSlot.end()) {
@@ -579,6 +609,17 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     const zbal_tensor_info_t *sharedWeight2, const zbal_tensor_info_t *sharedScale2,
     const DfcW2OffloadConfig *offload) noexcept
 {
+    const auto &group = GetMetaInfo();
+    const bool balance = EnvHelper::DfcBalanceEnabled(scenarioMode);
+    const uint32_t epr = weight1->shape[0];
+    uint32_t slots = 0;
+    if (!EnvHelper::ResolveDfcBalanceSlots(group.groupSize, epr, EnvHelper::DfcBalanceSlotsSetting(balance), slots)) {
+        return Z_INVALID_PARAM;
+    }
+    if (scenarioMode == 0 && !CheckDfcBalanceGroup(uniqueGroupId_.GatheredGroupInfo(), group, balance, slots, epr)) {
+        return Z_INVALID_PARAM;
+    }
+
     // dfc w2 offload carries a different tiling (pool bases, copy-lane split,
     // ratio), so it owns a separate tiling-cache state.
     auto &tiling = opTilings_.GetOrCreate<DispatchFFNCombineTilingState>(offload != nullptr ? "dispatch_ffn_combine_w2"
@@ -601,8 +642,8 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     DispatchFFNCombineTilingState::SlotKey slotKey{};
     const zbal::quant::Route route = zbal::quant::RouteOf(quantMode, zbal::quant::WeightKindOf(weight1->dataType));
     const int64_t sharedExpert = (sharedWeight1 != nullptr) ? 1 : 0;
-    int32_t ret = ResolveDfcTilingSlot(tiling, route, x, maxOutputSize, scenarioMode, swigluLimit, offload,
-                                       sharedExpert, slotIdx, needTilingCopy, slotKey);
+    int32_t ret = ResolveDfcTilingSlot(tiling, route, x, balance, slots, epr, maxOutputSize, scenarioMode, swigluLimit,
+                                       offload, sharedExpert, slotIdx, needTilingCopy, slotKey);
     if (ret != 0) {
         return ret;
     }
@@ -611,7 +652,7 @@ int32_t NpuCommunicatorBase::LaunchDispatchFFNCombine(
     void *slotAddr = static_cast<uint8_t *>(tiling.devBuf) + static_cast<size_t>(slotIdx) * tilingSize;
     ret = ZBALOpDispatchFFNCombine(x, weight1, weight2, expertIds, scale1, scale2, probs, output, expertTokenNums,
                                    workspace, maxOutputSize, numExperts, quantMode, isTransposeB, isWeightNz, slotAddr,
-                                   options_.name, stream, GetMetaInfo(), flags, workspaceBytes, needTilingCopy,
+                                    options_.name, stream, group, flags, workspaceBytes, slots, needTilingCopy,
                                    scenarioMode, swigluLimit, sharedWeight1, sharedScale1, sharedWeight2, sharedScale2,
                                    offload);
 

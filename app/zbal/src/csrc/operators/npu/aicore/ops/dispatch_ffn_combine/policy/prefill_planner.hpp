@@ -16,6 +16,7 @@
 #define ZBAL_DFC_POLICY_PREFILL_PLANNER_H
 
 #include "kernel_operator.h"
+#include "zbal_dfc_layout.h"
 
 namespace ZbalCam {
 
@@ -25,19 +26,13 @@ constexpr uint32_t BALANCE_ENTRY_WORD_EXPERT = 0;
 constexpr uint32_t BALANCE_ENTRY_WORD_ROW_BASE = 1;
 constexpr uint32_t BALANCE_ENTRY_WORD_ROWS = 2;
 constexpr uint32_t BALANCE_ENTRY_WORD_SLOT = 3;
-#if defined(ZBAL_ASCEND_NPU_A5)
-constexpr uint64_t BALANCE_UB_LIMIT = 248 * 1024;
-#else
-constexpr uint64_t BALANCE_UB_LIMIT = 192 * 1024;
-#endif
-// Prefetch slot budget S = how many foreign experts this rank may hold at once. The launch carries the provable
-// forced-migration worst case (EnvHelper::DfcBalanceSlotCnt), and plan tables plus prefetch slabs size from it.
+constexpr uint32_t BALANCE_PLAN_META_DROPPED = 2;
 
 // Every window offset is rounded up to 32B by BalanceWindowInts. The two bulk tables (the R*E alloc matrix and the
 // R*(E+1) per-rank count prefixes) live in the workspace GM scratch; UB keeps one alloc block and one prefix row and
 // stages them on demand, which is what keeps EP=64 inside the decision-kernel budget.
 struct BalancePlanLayout {
-    uint32_t meta;               // 8 words: [0]=magic [1]=listLen [2]=overflow, 3..7 pad (32B GM copy)
+    uint32_t meta;               // 8 words: magic, listLen, dropped local rows, padding (32B GM copy)
     uint32_t homeLoad;           // R
     uint32_t balance;            // R
     uint32_t maxLoadBeforeSlice; // R    largest load that leaves room for one incoming slice
@@ -255,11 +250,11 @@ CATLASS_DEVICE void BalanceSeedAlloc(AscendC::GlobalTensor<int32_t> &gmAlloc, As
 // some rank still exceeds it, its hottest expert keeps being sliced to the least loaded receiver with room, one
 // batch-scaled copyRows = average/epr slice per step. A receiver already holding the expert needs no new prefetch
 // slot; a new one must stay inside the slot budget. A mover always keeps one row of an expert, so every compute
-// group stays non-empty. Rows are moved, never truncated: if the ceiling cannot be met the overflow flag is raised.
+// group stays non-empty. The plan retains the full routing map so Combine can clear the rows clipped by execution.
 CATLASS_DEVICE void BalanceCopyPlacement(AscendC::GlobalTensor<int32_t> &gmAlloc, AscendC::LocalTensor<int32_t> &ub,
                                          const BalancePlanLayout &L, uint32_t R, uint32_t epr, uint32_t slots,
                                          uint32_t sliceRows, uint32_t localMin, uint32_t gatePermille,
-                                         const uint32_t *rankMaxOutputRows, bool &overflow)
+                                         const uint32_t *rankMaxOutputRows)
 {
     // Slice width and the home floor come from the launcher (ZBAL_DFC_BALANCE_COPY_ROWS / _LOCAL_MIN); a narrower
     // slice spreads one hot expert over more receivers and quantises the residual load less coarsely. The outlier
@@ -463,7 +458,7 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::GlobalTensor<int32_t> &gmAlloc
             best = d;
         }
         if (best == R) {
-            break; // nothing left to move: the ceiling scan below flags the launch
+            break; // no eligible receiver for this expert
         }
         // One batch-scaled slice per step, capped by what the mover still needs to shed, the receiver's room and
         // the rows the expert keeps at home.
@@ -486,13 +481,6 @@ CATLASS_DEVICE void BalanceCopyPlacement(AscendC::GlobalTensor<int32_t> &gmAlloc
     }
     if (stagedDirty && stagedBlk != UINT32_MAX) {
         BalanceStoreAllocBlock(gmAlloc, stagedBlk, allocStride, ub, L.allocBlk, E);
-    }
-
-    overflow = false;
-    for (uint32_t d = 0; d < R; d++) {
-        if (static_cast<uint32_t>(ub(L.loadAcc + d)) > rankMaxOutputRows[d]) {
-            overflow = true;
-        }
     }
 }
 
@@ -765,7 +753,7 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
 {
     (void)balance; // budget rule: fixed-width slices, the old tk slicing is gone
     const BalancePlanLayout L = BalanceMakePlanLayout(R, epr, slots);
-    if (static_cast<uint64_t>(L.totalInts) * sizeof(int32_t) > BALANCE_UB_LIMIT) {
+    if (static_cast<uint64_t>(L.totalInts) * sizeof(int32_t) > zbal::dfc::kBalanceUbBytes) {
         // No plan written: no fallback once balance != 0; host UB gate rejects these launches, defensive only.
         return;
     }
@@ -791,13 +779,11 @@ CATLASS_DEVICE void BalanceDecideAndWritePlan(AscendC::GlobalTensor<int32_t> &to
 
     // Phase 1: iterative hottest-first migration, each (mover, expert) pair shed once in sliceRows-row slices to
     // receivers that stay within the mean; a rank below the hotness gate never sheds.
-    // Phase 2: forced migration enforces the per-rank workspace ceiling regardless of Phase 1; rows are
-    // moved, never dropped, and the overflow flag reports a ceiling that could not be met.
+    // Phase 2: forced migration tries to fit the remaining rows within each rank's workspace ceiling.
     BALANCE_PHASE(2);
-    bool planOverflows = false;
-    BalanceCopyPlacement(gmAlloc, ub, L, R, epr, slots, sliceRows, localMin, gatePermille, rankMaxOutputRows,
-                         planOverflows);
-    ub.SetValue(L.meta + 2, planOverflows ? 1 : 0);
+    BalanceCopyPlacement(gmAlloc, ub, L, R, epr, slots, sliceRows, localMin, gatePermille, rankMaxOutputRows);
+    const int64_t excess = static_cast<int64_t>(ub(L.loadAcc + me)) - rankMaxOutputRows[me];
+    ub.SetValue(L.meta + BALANCE_PLAN_META_DROPPED, excess > 0 ? static_cast<int32_t>(excess) : 0);
 
     BALANCE_PHASE(3);
     BalanceBuildAllocMe(gmAlloc, ub, L, R, epr, me);
