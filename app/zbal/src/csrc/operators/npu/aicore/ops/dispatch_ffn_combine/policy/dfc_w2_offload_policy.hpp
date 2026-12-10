@@ -29,6 +29,7 @@
 
 #include <cstdint>
 
+#include "catlass/catlass.hpp"
 #include "zbal_dfc_layout.h"
 
 namespace ZbalCam {
@@ -39,6 +40,9 @@ struct DfcW2OffloadPolicy {
     uint64_t poolW2Gva = 0; // this rank's host-pool w2 region base
     uint64_t poolS2Gva = 0; // this rank's host-pool scale2 region base
 
+    // These helpers run on AIC/AIV even with offload disabled. Keep device-qualified: a host-only call can make
+    // the optimized kernel body unreachable in the CANN split-core build.
+    CATLASS_HOST_DEVICE
     bool On() const
     {
         return enabled != 0;
@@ -47,6 +51,7 @@ struct DfcW2OffloadPolicy {
     // Copy lanes occupy the last four AIC blocks; both subblocks of those
     // blocks copy, so a copy block never runs compute work and a compute block
     // keeps both of its subblocks for the pull / SwiGLU / combine stripes.
+    CATLASS_HOST_DEVICE
     uint32_t CopyBlockNum(uint32_t launchedAivNum) const
     {
         const uint32_t blockNum = launchedAivNum / 2u;
@@ -54,17 +59,20 @@ struct DfcW2OffloadPolicy {
         return On() && copyBlocks < blockNum ? copyBlocks : 0U;
     }
 
+    CATLASS_HOST_DEVICE
     uint32_t WorkBlockNum(uint32_t launchedAivNum) const
     {
         return launchedAivNum / 2u - CopyBlockNum(launchedAivNum);
     }
 
+    CATLASS_HOST_DEVICE
     uint32_t CopyAivNum(uint32_t launchedAivNum) const
     {
         return 2u * CopyBlockNum(launchedAivNum);
     }
 
     // Compute AIV lanes = launched lanes - 2 * copy blocks.
+    CATLASS_HOST_DEVICE
     uint32_t WorkAivNum(uint32_t launchedAivNum) const
     {
         return 2u * WorkBlockNum(launchedAivNum);
@@ -73,6 +81,7 @@ struct DfcW2OffloadPolicy {
     // True when laneIdx belongs to a tail copy block. The flat AIV id is
     // block + sub * blockNum, so both subblock planes of the tail blocks match.
     // Disabled offload never reports a copy lane.
+    CATLASS_HOST_DEVICE
     bool IsCopyLane(uint32_t launchedAivNum, uint32_t laneIdx) const
     {
         if (CopyBlockNum(launchedAivNum) == 0U) {
@@ -85,6 +94,7 @@ struct DfcW2OffloadPolicy {
 
     // Copy-lane index in [0, 2 * copyBlocks): (block - workBlockNum) * 2 + sub.
     // The arrival counter and the copy stripe both use this local id.
+    CATLASS_HOST_DEVICE
     uint32_t CopyLaneIdx(uint32_t launchedAivNum, uint32_t laneIdx) const
     {
         const uint32_t blockNum = launchedAivNum / 2u;
@@ -98,6 +108,7 @@ struct DfcW2OffloadPolicy {
     // The token pull and the SwiGLU epilogue stripe over this dense range, so
     // every compute lane carries the same share no matter where the copy blocks
     // sit. Only valid on compute lanes.
+    CATLASS_HOST_DEVICE
     uint32_t WorkLaneIdx(uint32_t launchedAivNum, uint32_t laneIdx) const
     {
         if (!On() || launchedAivNum < 2u) {
@@ -115,6 +126,7 @@ struct DfcW2OffloadPolicy {
     // the trailing ceil(groups * ratio / 100) window. The trailing window lets
     // GMM2 start on the head groups straight from HBM while the copy lanes fill
     // the later slots, instead of blocking the first group on the pool copy.
+    CATLASS_HOST_DEVICE
     bool UseSlot(uint32_t groupIdx, int32_t slot, uint32_t groups) const
     {
         if (!On()) {

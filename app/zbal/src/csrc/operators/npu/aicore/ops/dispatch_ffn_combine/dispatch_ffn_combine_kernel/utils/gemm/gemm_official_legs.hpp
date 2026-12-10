@@ -329,7 +329,7 @@ struct Legs {
                          reinterpret_cast<__gm__ half *>(kernel.workspaceInfo.ptrC2) + gmGroupOffsetC,
                          singleMTile, kernel.coreIdx, kernel.coreNum, startCoreIdx, true,
                          L1Shape::M, L1Shape::N, params.expertPerRank);
-            kernel.ReleaseGmm2Group(params, groupIdx);
+            kernel.ReleaseGmm2Group(params, groupIdx, currentM != 0);
             preCurrentmSum += currentM;
             gmGroupOffsetA += static_cast<int64_t>(currentM) * kTotal;
             gmGroupOffsetC += static_cast<int64_t>(currentM) * nTotal;

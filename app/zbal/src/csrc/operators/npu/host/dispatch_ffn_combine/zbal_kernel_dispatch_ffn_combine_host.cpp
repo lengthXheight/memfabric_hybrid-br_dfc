@@ -778,13 +778,12 @@ int32_t ZBALOpDispatchFFNCombine(
     info.sharedW2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedWeight2->data) : 0;
     info.sharedS2Gva = sharedOn ? reinterpret_cast<uintptr_t>(sharedScale2->data) : 0;
 
-    // A5 mode-4 lane budget: rounds inside laneCount*15 use hardware flags, the tail falls back to GM.
-    // The choice is a launch-level constant; the device never reshapes the layout mid-launch.
+    // A5 Dispatch mode-4 lane budget: rounds inside laneCount*15 use flags, the tail falls back to GM.
+    // Outside W4A8, GMM2->Combine uses ACK5 or GM and needs no lane budget by plan length.
     // Size by the forced-migration worst case (epr + balanceSlots): the planner may migrate up to its own ceiling,
     // so one rank can hold every slot its prefetch budget allows.
     const uint32_t planRounds = expertPerRank + (info.balance != 0U ? info.balanceSlots : 0U);
-    // Any MX fp8 TU may distribute Combine output in AIV tiles; over-constraining the combine lanes there is safe.
-    const bool perCoreCombine = !(route.id == zbal::quant::RouteId::Mx8 || info.w2Offload != 0U);
+    const bool perCoreCombine = w4a8Route && info.w2Offload == 0U;
     const DfcLaneConfig laneConfig = DfcChooseLaneConfig(planRounds, info.sharedExpert != 0U, perCoreCombine);
     info.laneCountDispatch = laneConfig.dispatchLanes;
     info.laneCountCombine = laneConfig.combineLanes;
